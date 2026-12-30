@@ -66,7 +66,8 @@ static bool commit(vr_db_transaction **tx,vr_error *e){
 }
 int vr_sau_publish_admit_draft(vr_db_pool *db,bool enabled,const char *m,const char *p,const char *json,size_t n,
     const atomic_bool *cancel,char **response,vr_error *e){
-    if(!response)return 500;*response=NULL;
+    if(!response)return 500;
+    *response=NULL;
     if(!enabled){hold(e,"conflict: SAU browser worker/outbox dispatch not explicitly enabled");return 409;}
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
     bool ok=begin(db,m,cancel,&tx,&r,e);vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
@@ -99,10 +100,13 @@ static bool lock_ledgers(vr_db_transaction *tx,const vr_sau_draft_work *w,vr_db_
         query(tx,"SELECT id FROM outbox_events WHERE id=$1::uuid FOR UPDATE",1,(const char *const[]){w->event},r,e)&&vr_db_result_rows(*r)==1U&&
         query(tx,"SELECT id FROM operation_inbox WHERE operation_key=$1 FOR UPDATE",1,(const char *const[]){w->key},r,e)&&vr_db_result_rows(*r)==1U;
 }
+#if defined(VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE) && VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE == 1
 static bool claim_registry_authority(void){return false;}
+#endif
 static bool claim_impl(vr_db_pool *db,bool enabled,const char *m,unsigned timeout,const atomic_bool *cancel,
     vr_sau_draft_claim_result *result,vr_sau_draft_work *w,vr_sau_claim_capture_hook capture,void *context,vr_error *e){
-    if(!result||!w)return false;*result=VR_SAU_DRAFT_HOLD;memset(w,0,sizeof(*w));
+    if(!result||!w)return false;
+    *result=VR_SAU_DRAFT_HOLD;memset(w,0,sizeof(*w));
     if(!enabled||timeout<1U||timeout>14400U)return hold(e,"SAU native worker not qualified");
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false,yes=false;
     if(!begin(db,m,cancel,&tx,&r,e))goto done;
@@ -163,12 +167,13 @@ static bool claim_impl(vr_db_pool *db,bool enabled,const char *m,unsigned timeou
        !changed(tx,"UPDATE publish_jobs SET lease_owner=$2,lease_until=now()+($3::bigint*interval '1 second'),heartbeat_at=now(),updated_at=now() WHERE id=$1::uuid",3,j,&r,e)||
        !changed(tx,"UPDATE outbox_events SET status='native_running',lease_owner=$2,lease_until=now()+($3::bigint*interval '1 second'),heartbeat_at=now(),attempt_count=attempt_count+1,updated_at=now() WHERE id=$1::uuid",3,ev,&r,e)||
        !active(cancel)||!marker_tx(tx,m,&r,e)||
-       (capture&&w->account_valid&&(!claim_registry_authority()||!capture(context,tx,m,w,e)||!active(cancel)))||
+       (capture&&w->account_valid&&(!capture(context,tx,m,w,e)||!active(cancel)))||
        !commit(&tx,e))goto done;
     *result=VR_SAU_DRAFT_CLAIMED;ok=true;
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
-    if(!ok||*result!=VR_SAU_DRAFT_CLAIMED)memset(w,0,sizeof(*w));return ok;
+    if(!ok||*result!=VR_SAU_DRAFT_CLAIMED)memset(w,0,sizeof(*w));
+    return ok;
 }
 bool vr_sau_publish_claim_draft(vr_db_pool *db,bool enabled,const char *m,unsigned timeout,const atomic_bool *cancel,
     vr_sau_draft_claim_result *result,vr_sau_draft_work *w,vr_error *e){
@@ -183,9 +188,36 @@ bool vr_sau_publish_claim_with_capture_draft(vr_db_pool *db,bool enabled,const c
 #endif
     return hold(e,"SAU exact process claim registry authority unavailable");
 }
+#if defined(VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER) && VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER == 1
+/* The isolated observer gets only the proof captured inside this exact
+ * claim transaction. No registry hook or executable is supplied by callers. */
+static bool capture_observed(void *context,vr_db_transaction *tx,const char *marker,
+    const vr_sau_draft_work *work,vr_error *error){
+    return vr_sau_worker_claim_capture_draft(tx,marker,work,context,error);
+}
+
+bool vr_sau_publish_next_observed_draft(vr_db_pool *db,const char *marker,unsigned timeout,
+    const atomic_bool *cancel,vr_sau_draft_claim_result *result,vr_sau_draft_work *work,
+    vr_sau_worker_claim_proof **proof,vr_error *error){
+    if(!result||!work||!proof||*proof||!timeout||timeout>14400U)return false;
+    *result=VR_SAU_DRAFT_HOLD;
+    memset(work,0,sizeof(*work));
+    size_t count=0;
+    if(!vr_sau_publish_recover_ack_draft(db,marker,cancel,&count,error)||
+       !vr_sau_publish_recover_expired_draft(db,marker,cancel,&count,error))return false;
+    if(!claim_impl(db,true,marker,timeout,cancel,result,work,capture_observed,proof,error)){
+        vr_sau_worker_claim_proof_free(*proof);
+        *proof=NULL;
+        return false;
+    }
+    return true;
+}
+#endif
 bool vr_sau_publish_media_snapshot_draft(vr_db_pool *db,const char *m,const vr_sau_draft_work *w,
     const atomic_bool *cancel,bool *owned,vr_error *e){
-    if(!owned)return false;*owned=false;if(!work_ok(w)||(*w->batch&&!batch_enabled()))return hold(e,"SAU work identity not qualified");
+    if(!owned)return false;
+    *owned=false;
+    if(!work_ok(w)||(*w->batch&&!batch_enabled()))return hold(e,"SAU work identity not qualified");
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false,yes=false;
     if(!begin(db,m,cancel,&tx,&r,e)||!lock_parent(tx,w,&r,e)||!lock_ledgers(tx,w,&r,e))goto done;
     const char *p[]={w->job,w->task,w->owner};
@@ -215,8 +247,9 @@ bool vr_sau_publish_start_draft(const vr_sau_draft_work *w,vr_error *e){
 
 /* Only before-start failure and expired-owner uncertainty are representable.
  * Never synthesize submitted/published or a platform receipt. */
-bool vr_sau_publish_finish_draft(vr_db_pool *db,const char *m,const vr_sau_draft_work *w,vr_sau_draft_outcome outcome,
-    const atomic_bool *cancel,vr_error *e){
+static bool finish_impl(vr_db_pool *db,const char *m,const vr_sau_draft_work *w,vr_sau_draft_outcome outcome,
+    const atomic_bool *cancel,bool *recovered,vr_error *e){
+    if(recovered)*recovered=false;
     if(!work_ok(w)||(*w->batch&&!batch_enabled()))return hold(e,"SAU finalization requires qualified nonbatch lease");
     bool expired=outcome==VR_SAU_DRAFT_EXPIRED;
     const char *message=NULL,*state=expired?"unknown":"failed",*parent=expired?"publishing":"failed";
@@ -235,15 +268,19 @@ bool vr_sau_publish_finish_draft(vr_db_pool *db,const char *m,const vr_sau_draft
      * before-start failure cannot overwrite even one started marker. */
     if(!pred(tx,"SELECT EXISTS(SELECT 1" JOIN " WHERE e.id=$1::uuid AND j.id=$2::uuid AND j.task_id=$3::uuid "
        " AND j.account_id IS NOT DISTINCT FROM $4::uuid AND j.batch_id IS NOT DISTINCT FROM $9::uuid AND j.platform::text=$7 "
-       " AND j.operation_key=$6 AND j.state::text='submitting' AND j.lease_owner=$5 AND e.lease_owner=$5 AND i.lease_owner=$5 "
-       " AND j.lease_until IS NOT NULL AND e.lease_until IS NOT NULL AND i.lease_until IS NOT NULL "
-       " AND e.status='native_running' AND e.delivered_at IS NULL AND e.event_type='publish.dispatch' AND e.aggregate_type='publish_job' "
-       " AND e.task_name='social_publisher.process_job' AND e.args_json->'args'=jsonb_build_array(j.id::text) "
-       " AND i.runtime_engine='" ENGINE "' AND i.status='processing' AND i.lease_token IS NULL AND i.completed_at IS NULL AND i.request_json->>'job_id'=j.id::text "
-       " AND COALESCE(j.external_id,'')='' AND COALESCE(j.external_url,'')='' AND COALESCE(j.bvid,'')='' AND COALESCE(j.aid,'')='' "
-       " AND NOT EXISTS(SELECT 1 FROM outbox_events dup WHERE dup.operation_key=e.operation_key AND dup.id<>e.id) "
-       " AND (CASE WHEN $8::boolean THEN j.lease_until<=now() AND e.lease_until<=now() AND i.lease_until<=now() "
-       " ELSE j.started_at IS NULL AND i.started_at IS NULL AND j.finished_at IS NULL AND NOT j.upload_active AND j.upload_progress=0 END))",9,params,&r,&yes,e)||!yes)goto done;
+       " AND j.operation_key=$6 AND j.lease_owner=$5 AND " VR_SAU_RUNNING_FENCE
+       " AND (CASE WHEN $8::boolean THEN " VR_SAU_ALL_EXPIRED
+       " ELSE j.lease_until IS NOT NULL AND e.lease_until IS NOT NULL AND i.lease_until IS NOT NULL "
+       " AND j.started_at IS NULL AND i.started_at IS NULL AND j.finished_at IS NULL AND NOT j.upload_active AND j.upload_progress=0"
+       " AND j.response_json IS NULL AND i.result_json IS NULL AND i.finished_at IS NULL"
+       " AND e.attempt_count=1 AND i.attempt_count=1 AND COALESCE(e.args_json->'kwargs','{}'::jsonb)='{}'::jsonb END))",
+       9,params,&r,&yes,e))goto done;
+    if(!yes){
+        /* Another worker may have settled or renewed since the scan. Only
+         * recovery can skip this candidate. Direct finishes still fail. */
+        ok=recovered!=NULL&&active(cancel);
+        goto done;
+    }
     const char *pj[]={w->job,w->owner,state,message,w->task,*w->account?w->account:NULL,w->key,w->platform,expired?"true":"false",*w->batch?w->batch:NULL};
     if(!active(cancel)||!changed(tx,"WITH receipt AS MATERIALIZED (SELECT jsonb_build_object('driver','sau','runtime','rust','returncode',NULL::integer,'timed_out',false,"
       "'started',$9::boolean,'message',$4::text,'receipt_verified',false) AS value) UPDATE publish_jobs SET state=$3::publish_state,"
@@ -271,11 +308,17 @@ bool vr_sau_publish_finish_draft(vr_db_pool *db,const char *m,const vr_sau_draft
         if(!query(tx,"UPDATE tasks SET status=$2::task_status,error_code=$3,error_message=$4,updated_at=now() WHERE id=$1::uuid AND status::text NOT IN ('published','canceled')",4,tp,&r,e))goto done;
     }
     if(!active(cancel)||!marker_tx(tx,m,&r,e)||!commit(&tx,e))goto done;
+    if(recovered)*recovered=true;
     ok=true;
 done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 }
+bool vr_sau_publish_finish_draft(vr_db_pool *db,const char *m,const vr_sau_draft_work *w,vr_sau_draft_outcome outcome,
+    const atomic_bool *cancel,vr_error *e){
+    return finish_impl(db,m,w,outcome,cancel,NULL,e);
+}
 bool vr_sau_publish_recover_ack_draft(vr_db_pool *db,const char *m,const atomic_bool *cancel,size_t *count,vr_error *e){
-    if(!count)return false;*count=0;
+    if(!count)return false;
+    *count=0;
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;unsigned long n=0;
     if(!begin(db,m,cancel,&tx,&r,e)||
        !query(tx,"WITH settled AS (SELECT e.id" JOIN " WHERE t.runtime_owner='rust' AND " VR_SAU_TERMINAL_ACK_FENCE
@@ -286,16 +329,18 @@ bool vr_sau_publish_recover_ack_draft(vr_db_pool *db,const char *m,const atomic_
 done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 }
 bool vr_sau_publish_recover_expired_draft(vr_db_pool *db,const char *m,const atomic_bool *cancel,size_t *count,vr_error *e){
-    if(!count)return false;*count=0;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
+    if(!count)return false;
+    *count=0;
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
     vr_sau_draft_work items[32]={0};bool ok=false;size_t n=0;
     if(!begin(db,m,cancel,&tx,&r,e)||
        !query(tx,"SELECT e.id::text,j.id::text,j.task_id::text,j.account_id::text,j.batch_id::text,j.platform::text,j.operation_key,j.lease_owner "
-         JOIN " WHERE e.task_name='social_publisher.process_job' AND e.status='native_running' AND e.lease_until<=now() "
-         " AND j.state::text='submitting' AND j.lease_until<=now() AND j.lease_owner=e.lease_owner "
-         " AND j.lease_owner LIKE '" ENGINE ":%' AND i.runtime_engine='" ENGINE "' AND i.status='processing' AND i.lease_owner=e.lease_owner "
-         " AND i.lease_until<=now() AND i.lease_token IS NULL AND i.request_json->>'job_id'=j.id::text "
-         " AND COALESCE(j.external_id,'')='' AND COALESCE(j.external_url,'')='' AND COALESCE(j.bvid,'')='' AND COALESCE(j.aid,'')='' "
-         " ORDER BY e.lease_until LIMIT 32",0,NULL,&r,e))goto done;
+         JOIN " WHERE " VR_SAU_RUNNING_FENCE " AND " VR_SAU_ALL_EXPIRED
+         /* Filter unsupported rows before LIMIT so they cannot hide a
+          * recoverable delivery or abort the entire pass at work_ok(). */
+         " AND j.lease_owner ~ '^" ENGINE ":[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' "
+         " AND ($1::boolean OR j.batch_id IS NULL) ORDER BY e.lease_until,e.id LIMIT 32",
+         1,(const char *const[]){batch_enabled()?"true":"false"},&r,e))goto done;
     n=vr_db_result_rows(r);if(n>32U)goto done;
     for(size_t i=0;i<n;++i){
         vr_sau_draft_work *w=&items[i];char *outputs[]={w->event,w->job,w->task,w->account,w->batch,w->platform,w->key,w->owner};
@@ -314,9 +359,9 @@ done:
     for(size_t i=0;i<n;++i){
         /* Historical recovery has no generation. Batch uses the same
          * qualified owned terminal transaction; never reacquire lease. */
-        if(*items[i].batch&&!batch_enabled())continue;
-        if(!active(cancel)||!vr_sau_publish_finish_draft(db,m,&items[i],VR_SAU_DRAFT_EXPIRED,cancel,e))return false;
-        ++*count;
+        bool recovered;
+        if(!active(cancel)||!finish_impl(db,m,&items[i],VR_SAU_DRAFT_EXPIRED,cancel,&recovered,e))return false;
+        if(recovered)++*count;
     }
     return true;
 }

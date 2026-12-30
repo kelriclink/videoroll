@@ -9,9 +9,9 @@
 /* Internal continuation of the original Rust Prepared boundary, never a
  * wire/request schema. Caller must derive these fields from the original
  * normalization, selected credential fingerprint and approved review,
- * shared-storage/account checks and media probe. No HTTP path supplies
- * these values directly. Until those preparation paths are qualified the
- * existing HTTP guards remain the only active handlers.
+ * media references, and the checks required by the issuing API. No HTTP
+ * path supplies these values directly. The V1 Bilibili preparation path
+ * calls this boundary for the direct route and the single-task action.
  *
  * No credentials, model call, browser, process launch or dispatch is
  * implemented here. It writes durable intents for the existing Worker.

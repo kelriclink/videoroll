@@ -31,6 +31,8 @@ bool vr_dictionary_import_persist_core(vr_db_pool *db,const char *fields,size_t 
                       char **response,vr_error *error);
 /* Bounded partial multipart HTTP worker: body and boundary are already
  * authenticated/limited by reactor admission. All FS/DB work off reactor. */
+/* Shared header validation for the first field of a model upload. */
+int vr_multipart_model_file_header(const char *headers, size_t length, const char **detail);
 bool vr_dictionary_import_boundary(const char *media,char boundary[71]);
 int vr_dictionary_import_http_core(vr_db_pool *db,pthread_mutex_t *lane,const char *boundary,
                                    const char *body,size_t length,const atomic_bool *cancelled,char **response,vr_error *error);

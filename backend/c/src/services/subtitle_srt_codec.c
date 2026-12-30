@@ -31,6 +31,11 @@ static yyjson_val *last(yyjson_val *obj,const char *name){
     return r;
 }
 static bool number(yyjson_val *v,uint64_t *out){
+    if(yyjson_is_num(v)){
+        if(out&&!yyjson_is_uint(v))return false;
+        if(out)*out=yyjson_get_uint(v);
+        return true;
+    }
     const char *s=yyjson_get_raw(v);size_t n=yyjson_get_len(v),i=0U,digits=0U,fraction=0U;
     bool neg=false,decimal=false;uint64_t magnitude=0U;
     if(!s||!n)return false;
@@ -195,6 +200,25 @@ static int parse_codec(span data,yyjson_mut_doc *d,yyjson_mut_val **body,vr_erro
 done:
     free(normalized);free(text.s);return status;
 }
+bool vr_subtitle_parse_srt(const char *raw,size_t length,char **cues,size_t *cue_bytes,vr_error *error){
+    *cues=NULL;*cue_bytes=0;
+    if(length>OUTPUT_MAX){fail(error,400,"render SRT too large");return false;}
+    for(int32_t i=0;i<(int32_t)length;){
+        UChar32 cp;U8_NEXT((const uint8_t*)raw,i,(int32_t)length,cp);
+        if(cp<0){fail(error,400,"render SRT is not UTF-8");return false;}
+    }
+    yyjson_mut_doc *out=yyjson_mut_doc_new(NULL);
+    if(!out){fail(error,500,"unable to allocate SRT cues");return false;}
+    yyjson_mut_val *body=NULL;
+    if(parse_codec((span){raw,length},out,&body,error)==200){
+        yyjson_mut_doc_set_root(out,body);
+        *cues=yyjson_mut_write(out,0,cue_bytes);
+        if(!*cues)fail(error,500,"unable to encode SRT cues");
+    }
+    yyjson_mut_doc_free(out);
+    return *cues!=NULL;
+}
+
 static bool optional(yyjson_val *v){return !v||yyjson_is_null(v);}
 static bool typed_cue(yyjson_val *row,cue *c){
     if(!yyjson_is_obj(row)||!number(last(row,"start_ms"),&c->start)||!number(last(row,"end_ms"),&c->end))return false;
@@ -262,6 +286,21 @@ alloc_error:
 done:
     free(cues);free(out.s);return status;
 }
+bool vr_subtitle_write_srt(yyjson_val *rows,char **srt,size_t *length,vr_error *error){
+    *srt=NULL;*length=0;
+    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);
+    if(!doc){fail(error,500,"unable to allocate SRT document");return false;}
+    yyjson_mut_val *body=NULL;
+    if(write_codec(rows,false,doc,&body,error)==200){
+        size_t n=yyjson_mut_get_len(body);
+        *srt=malloc(n+1U);
+        if(*srt){memcpy(*srt,yyjson_mut_get_str(body),n+1U);*length=n;}
+        else fail(error,500,"unable to copy SRT output");
+    }
+    yyjson_mut_doc_free(doc);
+    return *srt!=NULL;
+}
+
 int vr_subtitle_srt_codec(const char *raw,size_t length,char **response,vr_error *error){
     *response=NULL;
     if(length>INPUT_MAX)return fail(error,503,"synthetic SRT input exceeds qualified bounds");

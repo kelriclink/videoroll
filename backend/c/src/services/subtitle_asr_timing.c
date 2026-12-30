@@ -32,7 +32,7 @@ static size_t partition(const timing *spans,size_t n,uint64_t edge,bool end){
 /* Same ordered passes as Rust: local range refinement, collision correction
  * for originally disjoint neighbors only, then all-or-nothing validation. */
 bool vr_asr_timing_refine(timing *cues,size_t count,const timing *spans,size_t ns,uint64_t end_limit){
-    if(count>MAX_CUES||ns>MAX_SPANS||(!cues&&count)||(!spans&&ns))return false;
+    if(count>MAX_CUES||ns>250000U||(!cues&&count)||(!spans&&ns))return false;
     if(!ns||!count)return true;
     timing *original=malloc(count*sizeof(*original));
     if(!original)return false;
@@ -137,13 +137,15 @@ static int tuple_compare(const void *aa,const void *bb){
  * start when both lie just beyond duration. */
 typedef bool (*timing_uint_reader)(yyjson_val *,uint64_t *);
 static bool parse_spans(yyjson_val *value,uint64_t offset,uint64_t duration,timing *spans,size_t *count,timing_uint_reader read_uint){
-    if(!count||!spans)return false;*count=0U;yyjson_val *available=last(value,"available"),*rows=last(value,"spans");
+    if(!count||!spans)return false;
+    *count=0U;yyjson_val *available=last(value,"available"),*rows=last(value,"spans");
     if(!yyjson_is_bool(available)||!yyjson_get_bool(available)||!yyjson_is_arr(rows)||yyjson_arr_size(rows)>MAX_SPANS)return false;
     yyjson_val *row;size_t i,n;
     yyjson_arr_foreach(rows,i,n,row){
         uint64_t a,b;
         if(!read_uint(last(row,"start_ms"),&a)||!read_uint(last(row,"end_ms"),&b)||a>=b||b>add(duration,50U))return false;
         b=min(b,duration);
+        if(a>=b)return false;
         if(offset>UINT64_MAX-a||offset>UINT64_MAX-b)return false;
         spans[i]=(timing){offset+a,offset+b};
     }

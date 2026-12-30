@@ -9,7 +9,6 @@
 #include <string.h>
 #include <unicode/utf8.h>
 
-#if defined(VR_WITH_BILI_NAMED_CONTROL) && VR_WITH_BILI_NAMED_CONTROL == 1
 /* Canonical UUID only; never broaden active path admission. */
 static bool canonical_uuid(const char *in,char out[37]) {
     if(!in||strlen(in)!=36U)return false;
@@ -24,6 +23,7 @@ static bool canonical_uuid(const char *in,char out[37]) {
 static int refusal(vr_error *e,int status,vr_error_code code,const char *detail) {
     vr_error_set(e,code,"%s",detail);return status;
 }
+#if defined(VR_WITH_BILI_NAMED_CONTROL) && VR_WITH_BILI_NAMED_CONTROL == 1
 static bool decimal_mid(const char *s,size_t n,int64_t *out) {
     size_t i=0U;uint64_t value=0U;
     if(!s||!n)return false;
@@ -42,11 +42,6 @@ static bool decimal_mid(const char *s,size_t n,int64_t *out) {
 
 int vr_bilibili_named_account_disable(vr_db_pool *db,const char *account_id,
                                       char **response,vr_error *error) {
-#if !defined(VR_WITH_BILI_NAMED_CONTROL) || VR_WITH_BILI_NAMED_CONTROL != 1
-    (void)db;(void)account_id;if(response)*response=NULL;
-    vr_error_set(error,VR_ERROR_UNAVAILABLE,"named Bilibili account control is not qualified");
-    return 501;
-#else
     static const char lock_account[]=
         "SELECT name FROM accounts WHERE id=$1::uuid AND platform='bilibili'::platform FOR UPDATE";
     static const char flight[]=
@@ -99,7 +94,6 @@ done:
     if(status!=200){free(*response);*response=NULL;}
     if(status==500&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_INTERNAL,"invalid named account disable receipt");
     return status;
-#endif
 }
 
 int vr_bilibili_named_check_fingerprint(const char *cookie,size_t n,bool rotated,

@@ -1,9 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
-#include "videoroll/bilibili_direct_prepare.h"
+#include "bilibili_direct_private.h"
 #include "bili_worker_credential_sink.h"
+#include "bili_p2_owner.h"
 #include "videoroll/bilibili_prepared_meta.h"
 #include "videoroll/agent_verification.h"
 #include "videoroll/crypto.h"
+#include "videoroll/curl_runtime.h"
 #include "videoroll/management.h"
 #include "videoroll/secret_compat.h"
 #include <errno.h>
@@ -17,11 +19,10 @@
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
 #include <yyjson.h>
+#include <curl/curl.h>
 #if defined(VR_WITH_BILI_NAMED_CHECK) && VR_WITH_BILI_NAMED_CHECK == 1 && defined(VR_WITH_BILI_NAMED_CONTROL) && VR_WITH_BILI_NAMED_CONTROL == 1
 #include "videoroll/bilibili_account_control.h"
-#include "videoroll/curl_runtime.h"
 #include "videoroll/json.h"
-#include <curl/curl.h>
 #include <time.h>
 #endif
 #define LIMIT (16U*1024U)
@@ -81,6 +82,9 @@ static int fail(vr_error *e,int status,const char *message){
     vr_error_set(e,status==400?VR_ERROR_INVALID_ARGUMENT:status==409?VR_ERROR_CONFLICT:
         status==500?VR_ERROR_INTERNAL:VR_ERROR_UNAVAILABLE,"%s",message);return status;
 }
+static int p2_upstream(vr_error *err){
+    return fail(err,502,"upstream temporarily unavailable");
+}
 static int decoded(span raw,secret *out,bool translation_checked,vr_error *e){
     if(!vr_secret_compat_decode(raw.s,raw.n,&out->s,&out->n,e))
         return e&&e->code==VR_ERROR_INVALID_ARGUMENT?400:e&&e->code==VR_ERROR_OUT_OF_MEMORY?500:502;
@@ -91,6 +95,7 @@ static int decoded(span raw,secret *out,bool translation_checked,vr_error *e){
     return 200;
 }
 static yyjson_val *last(yyjson_val *root,const char *name){
+    if(!yyjson_is_obj(root))return NULL;
     yyjson_val *k,*v,*found=NULL;size_t idx,n,len=strlen(name);
     yyjson_obj_foreach(root,idx,n,k,v)if(yyjson_get_len(k)==len&&!memcmp(yyjson_get_str(k),name,len))found=v;
     return found;
@@ -119,14 +124,18 @@ static bool copy(secret *out,span v){
     out->s=malloc(v.n+1U);if(!out->s)return false;
     memcpy(out->s,v.s,v.n);out->s[v.n]=0;out->n=v.n;return true;
 }
-typedef struct {const char *expected_fingerprint,*expected_binding;vr_bili_worker_credential_consumer use;void *context;} sink;
+typedef struct {
+    const char *expected_fingerprint,*expected_binding;
+    vr_bili_worker_credential_consumer use;
+    void *context;
+    bool archive_read;
+} sink;
 /* No trusted Worker registry authority has been minted. Independent
  * fail-closed even when the development macro is explicitly enabled. */
 static bool qualified_wire_registry_authority(void){return false;}
 static bool use_credential(const sink *target,span cookie,span csrf,const char *fingerprint,vr_error *e){
     if(!target)return true;
-#if defined(VR_ENABLE_QUALIFIED_BILI_WIRE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_WIRE_BRIDGE == 1
-    if(!qualified_wire_registry_authority()||!target->use||!cookie.n||!csrf.n||
+    if((!target->archive_read&&!qualified_wire_registry_authority())||!target->use||!cookie.n||!csrf.n||
        ((fingerprint||target->expected_fingerprint)&&(!fingerprint||!target->expected_fingerprint||strcmp(fingerprint,target->expected_fingerprint))))return false;
     size_t length=8U+cookie.n+csrf.n;if(length>2U*LIMIT+8U)return false;
     unsigned char *bytes=malloc(length);if(!bytes)return false;
@@ -138,9 +147,6 @@ static bool use_credential(const sink *target,span cookie,span csrf,const char *
     ok=ok&&(!target->expected_binding||!strcmp(target->expected_binding,binding))&&
        target->use(target->context,cookie.s,cookie.n,csrf.s,csrf.n,binding,e);
     vr_crypto_clear(binding,sizeof(binding));return ok;
-#else
-    (void)cookie;(void)csrf;(void)fingerprint;(void)e;return false;
-#endif
 }
 static bool row_sha(vr_db_result *r,size_t col,char out[65],bool allow_absent){
     const char *v=vr_db_result_value(r,0,col,NULL);if(!v)return false;
@@ -149,17 +155,26 @@ static bool row_sha(vr_db_result *r,size_t col,char out[65],bool allow_absent){
     for(size_t i=0;i<64;i++)if(!((v[i]>='0'&&v[i]<='9')||(v[i]>='a'&&v[i]<='f')))return false;
     memcpy(out,v,65);return true;
 }
-static int default_credential(vr_db_pool *db,const vr_config *cfg,const sink *target,char bound[65],vr_error *e){
-    if(target&&(bound||!qualified_wire_registry_authority()))return fail(e,501,"default worker credential consumer not qualified");
+static int default_credential(vr_db_pool *db,vr_db_transaction *tx,const vr_config *cfg,const sink *target,char bound[65],vr_error *e){
+    if(target&&(bound||(!target->archive_read&&!qualified_wire_registry_authority())))return fail(e,501,"default worker credential consumer not qualified");
     /* Qualify entire stored Value before projecting only three credential
      * fields. Existing stored origin and startup fallback precedence match. */
-    static const char sql[]="WITH raw AS (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='bilibili.auth'),'{}'::jsonb) AS value,EXISTS(SELECT 1 FROM app_settings WHERE key='bilibili.auth') AS present)"
+    static const char sql[]="WITH credential AS (SELECT value_json FROM app_settings WHERE key='bilibili.auth'),"
+      " raw AS (SELECT COALESCE((SELECT value_json FROM credential),'{}'::jsonb) AS value,EXISTS(SELECT 1 FROM credential) AS present)"
       " SELECT CASE WHEN octet_length(value::text)<=2097152 AND NOT jsonb_path_exists(value,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
       " AND NOT jsonb_path_exists(value,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))')"
       " THEN jsonb_build_object('cookie_enc',value->'cookie_enc','sessdata_enc',value->'sessdata_enc','bili_jct_enc',value->'bili_jct_enc')::text END, CASE WHEN NOT $1::boolean THEN NULL WHEN NOT present THEN 'absent' WHEN octet_length(value::text)<=2097152 THEN encode(sha256(convert_to(value::text,'UTF8')),'hex') END FROM raw";
     vr_db_result *row=NULL;yyjson_doc *doc=NULL;
     secret cookie={0},sess={0},jct={0},csrf={0},jsonbuf={0};int status=500;
-    if(!vr_db_query_params(db,sql,1,(const char *const[]){bound?"true":"false"},&row,e))goto done;
+    const char *params[]={bound?"true":"false"};
+    if(tx){
+        /* Keep the stored credential stable for this one observation. */
+        vr_db_result *lock=NULL;
+        bool locked=vr_db_transaction_query(tx,"SELECT key FROM app_settings WHERE key='bilibili.auth' FOR SHARE",0,NULL,&lock,e);
+        vr_db_result_free(lock);
+        if(!locked)goto done;
+        if(!vr_db_transaction_query(tx,sql,1,params,&row,e))goto done;
+    }else if(!vr_db_query_params(db,sql,1,params,&row,e))goto done;
     size_t n=0;const char *raw=vr_db_result_value(row,0,0,&n);
     if(!raw||n>JSON_LIMIT||!(doc=secret_doc((span){raw,n},&jsonbuf))){status=fail(e,501,"Bilibili credential record exceeds qualified bounds");goto done;}
     yyjson_val *o=yyjson_doc_get_root(doc);
@@ -192,7 +207,7 @@ static int default_credential(vr_db_pool *db,const vr_config *cfg,const sink *ta
         token=csrf.n?view(csrf):(span){cfg->native_bilibili_csrf?cfg->native_bilibili_csrf:"",cfg->native_bilibili_csrf?strlen(cfg->native_bilibili_csrf):0};
     }
     status=csrf_valid(token)?200:fail(e,400,"Bilibili CSRF token invalid");
-    if(status==200&&!use_credential(target,canonical,token,NULL,e))status=fail(e,409,"Bilibili worker credential binding changed");
+    if(status==200&&!use_credential(target,canonical,token,NULL,e))status=fail(e,409,"Bilibili credential binding changed");
     if(status==200&&bound&&!row_sha(row,1,bound,true))status=fail(e,501,"Bilibili auth row digest not qualified");
 done:
     clear(&cookie);clear(&sess);clear(&jct);clear(&csrf);
@@ -216,10 +231,11 @@ static bool col(vr_db_result *r,size_t i,const char *expected){
 static int selected_credential(vr_db_pool *db,vr_db_transaction *tx,bool lock_row,const char *account,
     char digest[65],secret *transport_cookie,char row_token[16],const sink *target,char bound[65],vr_error *e){
 #if !defined(VR_WITH_BILI_NAMED_CHECK) || VR_WITH_BILI_NAMED_CHECK != 1 || !defined(VR_WITH_BILI_NAMED_CONTROL) || VR_WITH_BILI_NAMED_CONTROL != 1
-    if(tx||lock_row||transport_cookie||row_token)return fail(e,501,"named Bilibili account check is not qualified");
+    if((tx&&(!target||!target->archive_read))||lock_row||transport_cookie||row_token)
+        return fail(e,501,"named Bilibili account check is not qualified");
 #endif
     if(lock_row&&!tx)return fail(e,501,"selected account row lock is not qualified");
-    if(target&&(tx||lock_row||transport_cookie||row_token||bound||!qualified_wire_registry_authority()))
+    if(target&&((!target->archive_read&&(tx||!qualified_wire_registry_authority()))||lock_row||transport_cookie||row_token||bound))
         return fail(e,501,"selected account worker credential consumer not qualified");
     if(bound&&(tx||lock_row||transport_cookie||row_token||target))
         return fail(e,501,"selected account bound credential mode is not qualified");
@@ -235,7 +251,7 @@ static int selected_credential(vr_db_pool *db,vr_db_transaction *tx,bool lock_ro
     static const char bound_sql[]=", CASE WHEN platform::text='bilibili' AND is_active AND octet_length(secrets_encrypted)<=16384 THEN encode(sha256(convert_to(jsonb_build_array(secrets_encrypted,rotated_at AT TIME ZONE 'UTC')::text,'UTF8')),'hex') END";
     char statement[sizeof(sql)+sizeof(bound_sql)+96U];
     int written=snprintf(statement,sizeof(statement),"%s%s FROM accounts WHERE id=$1::uuid%s",
-        sql,row_token?", xmin::text":bound?bound_sql:"",lock_row?" FOR UPDATE":"");
+        sql,row_token?", xmin::text":bound?bound_sql:"",lock_row?" FOR UPDATE":target&&target->archive_read?" FOR SHARE":"");
     if(written<0||(size_t)written>=sizeof(statement))goto done;
     if(tx){
         if(!vr_db_transaction_query(tx,statement,1,&account,&row,e))goto done;
@@ -299,7 +315,7 @@ static int selected_credential(vr_db_pool *db,vr_db_transaction *tx,bool lock_ro
     }
     if(status==200&&transport_cookie&&!copy(transport_cookie,canonical))
         status=fail(e,500,"allocation failed");
-    if(status==200&&!use_credential(target,canonical,token,digest,e))status=fail(e,409,"Bilibili worker credential binding changed");
+    if(status==200&&!use_credential(target,canonical,token,digest,e))status=fail(e,409,"Bilibili credential binding changed");
     if(status==200&&bound&&!row_sha(row,5,bound,false))status=fail(e,501,"Bilibili credential row digest not qualified");
 done:
     if(status!=200){
@@ -311,22 +327,164 @@ done:
     clear(&outer);clear(&cookie);clear(&explicit_csrf);clear(&final_cookie);clear(&final_csrf);
     yyjson_doc_free(doc);clear(&jsonbuf);vr_db_result_free(row);return status;
 }
-int vr_bili_prepared_credential_fingerprint(vr_db_pool *db,const vr_config *cfg,
+typedef struct {
+    int64_t aid,p2_cid,p1_cid;
+    const char *bvid;
+    const atomic_bool *cancel;
+    int observed_status;
+    vr_error observed_error;
+    char *body;
+    size_t length;
+} p2_owner_request;
+static size_t p2_owner_collect(char *data,size_t size,size_t count,void *opaque){
+    p2_owner_request *request=opaque;
+    if(size&&count>SIZE_MAX/size)return 0;
+    size_t n=size*count;
+    if(n>JSON_LIMIT-request->length)return 0;
+    char *body=realloc(request->body,request->length+n+1U);
+    if(!body)return 0;
+    request->body=body;memcpy(body+request->length,data,n);
+    request->length+=n;body[request->length]=0;return n;
+}
+static int p2_owner_progress(void *opaque,curl_off_t total,curl_off_t now,curl_off_t upload,curl_off_t sent){
+    (void)total;(void)now;(void)upload;(void)sent;
+    p2_owner_request *request=opaque;
+    return request->cancel&&atomic_load(request->cancel)?1:0;
+}
+static bool p2_owner_number(yyjson_val *value,int64_t expected){
+    return (yyjson_is_sint(value)&&yyjson_get_sint(value)==expected)||
+           (expected>=0&&yyjson_is_uint(value)&&yyjson_get_uint(value)==(uint64_t)expected);
+}
+static bool p2_rate_limited(yyjson_val *message){
+    static const char *const markers[]={"请求频率过高","投稿过于频繁","上传过快","上传视频过快"};
+    if(!yyjson_is_str(message))return false;
+    const char *text=yyjson_get_str(message),*end=text+yyjson_get_len(message);
+    while(text<end){
+        for(size_t i=0;i<sizeof(markers)/sizeof(markers[0]);i++)
+            if(strstr(text,markers[i]))return true;
+        const char *nul=memchr(text,0,(size_t)(end-text));
+        if(!nul)break;
+        text=nul+1;
+    }
+    return false;
+}
+static int p2_owner_validate(p2_owner_request *request,yyjson_val *root,vr_error *err){
+    yyjson_val *data=last(root,"data"),*archive=last(data,"archive"),*videos=last(data,"videos");
+    if(!p2_owner_number(last(root,"code"),0)||!archive||!videos||
+       p2_rate_limited(last(root,"message"))||p2_rate_limited(last(root,"msg")))
+        return p2_upstream(err);
+    if(!p2_owner_number(last(archive,"aid"),request->aid)||!yyjson_is_arr(videos))
+        return fail(err,409,"conflict: owner archive identity mismatch");
+    yyjson_val *bvid=last(archive,"bvid");
+    if(request->p1_cid&&(!p2_owner_number(last(yyjson_arr_get(videos,0),"cid"),request->p1_cid)||
+       (request->bvid&&yyjson_is_str(bvid)&&!same((span){yyjson_get_str(bvid),yyjson_get_len(bvid)},(span){request->bvid,strlen(request->bvid)}))))
+        return fail(err,409,"conflict: historical P1 owner-side identity mismatch");
+    if(yyjson_arr_size(videos)==1U)
+        return fail(err,409,"conflict: author-side archive does not have the expected P2 CID");
+    if(yyjson_arr_size(videos)!=2U||!p2_owner_number(last(yyjson_arr_get(videos,1),"cid"),request->p2_cid))
+        return fail(err,409,"conflict: owner archive has unexpected parts; do not overwrite or append P3");
+    return 200;
+}
+static bool p2_owner_get(void *opaque,const char *cookie,size_t cookie_length,
+                        const char *csrf,size_t csrf_length,const char binding[65],vr_error *error){
+    (void)csrf;(void)csrf_length;(void)binding;(void)error;
+    p2_owner_request *request=opaque;
+    vr_error *err=&request->observed_error;
+    CURL *easy=NULL;struct curl_slist *headers=NULL;yyjson_doc *doc=NULL;
+    char *header_cookie=NULL,url[128];long code=0;
+    request->observed_status=502;
+    if(p2_owner_progress(request,0,0,0,0)||!vr_curl_runtime_init(NULL))goto done;
+    int length=snprintf(url,sizeof(url),"https://member.bilibili.com/x/vupre/web/archive/view?aid=%" PRId64,request->aid);
+    if(length<=0||(size_t)length>=sizeof(url))goto done;
+    header_cookie=malloc(cookie_length+1U);
+    if(!header_cookie)goto done;
+    memcpy(header_cookie,cookie,cookie_length);header_cookie[cookie_length]=0;
+    easy=curl_easy_init();headers=curl_slist_append(NULL,"Origin: https://member.bilibili.com");
+    if(!easy||!headers||
+       curl_easy_setopt(easy,CURLOPT_URL,url)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_PROTOCOLS_STR,"https")!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_HTTPGET,1L)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_FOLLOWLOCATION,0L)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_PROXY,"")!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_SSL_VERIFYPEER,1L)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_SSL_VERIFYHOST,2L)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_NOSIGNAL,1L)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_TIMEOUT_MS,8000L)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_CONNECTTIMEOUT_MS,2500L)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_NOPROGRESS,0L)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_XFERINFOFUNCTION,p2_owner_progress)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_XFERINFODATA,request)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_MAXFILESIZE_LARGE,(curl_off_t)JSON_LIMIT)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_COOKIE,header_cookie)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_HTTPHEADER,headers)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_REFERER,"https://member.bilibili.com/")!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_USERAGENT,"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36")!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_WRITEFUNCTION,p2_owner_collect)!=CURLE_OK||
+       curl_easy_setopt(easy,CURLOPT_WRITEDATA,request)!=CURLE_OK||
+       curl_easy_perform(easy)!=CURLE_OK||
+       curl_easy_getinfo(easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK||code<200||code>=300||
+       !request->body||!(doc=yyjson_read(request->body,request->length,0)))goto done;
+    request->observed_status=p2_owner_validate(request,yyjson_doc_get_root(doc),err);
+done:
+    if(easy)curl_easy_cleanup(easy);
+    curl_slist_free_all(headers);
+    vr_secret_compat_free(header_cookie,cookie_length);
+    yyjson_doc_free(doc);
+    vr_secret_compat_free(request->body,request->length);
+    request->body=NULL;
+    if(request->cancel&&atomic_load(request->cancel))
+        request->observed_status=fail(err,503,"P2 resolution interrupted");
+    else if(request->observed_status!=200&&!err->message[0])p2_upstream(err);
+    return request->observed_status==200;
+}
+int vr_bili_p2_owner_matches(vr_db_pool *db,vr_db_transaction *tx,const vr_config *cfg,
+    int64_t aid,int64_t p2_cid,int64_t p1_cid,const char *p1_bvid,const char *account,
+    const char *fingerprint,const char *binding,const atomic_bool *cancel,vr_error *err){
+    if(!cfg->native_bilibili_allowed)return p2_upstream(err);
+    const char *base=cfg->native_bilibili_api_base;
+    if(base&&strcmp(base,"https://member.bilibili.com")&&strcmp(base,"https://member.bilibili.com/"))
+        return fail(err,400,"invalid input: P2 creator archive verification requires the official HTTPS origin");
+    if(!tx||aid<=0||p2_cid<=0||(account&&!fingerprint))
+        return fail(err,409,"conflict: P2 archive verification identity is incomplete");
+    p2_owner_request request={.aid=aid,.p2_cid=p2_cid,.p1_cid=p1_cid,.bvid=p1_bvid,.cancel=cancel};
+    sink target={fingerprint,binding,p2_owner_get,&request,true};
+    char digest[65]={0};
+    int status=account?selected_credential(db,tx,false,account,digest,NULL,NULL,&target,NULL,err):
+        default_credential(db,tx,cfg,&target,NULL,err);
+    vr_crypto_clear(digest,sizeof(digest));
+    if(request.observed_status&&request.observed_status!=200){
+        if(err)*err=request.observed_error;
+        return request.observed_status;
+    }
+    if(status==502||status==501)return p2_upstream(err);
+    if(err&&(status==400||status==409)){
+        vr_error reason=*err;
+        vr_error_set(err,reason.code,"%s: %s",status==400?"invalid input":"conflict",reason.message);
+    }
+    return status;
+}
+int vr_bili_prepared_credential_fingerprint_v1(vr_db_pool *db,const vr_config *cfg,
     const char *account,bool *has,char output[65],vr_error *e){
     if(!output||!has)return fail(e,500,"internal server error");
     output[0]=0;*has=false;
-#if !defined(VR_ENABLE_QUALIFIED_BILIBILI_PREPARE) || VR_ENABLE_QUALIFIED_BILIBILI_PREPARE != 1
-    return fail(e,501,"Bilibili direct preparation is not enabled");
-#endif
     if(!db||!cfg)return fail(e,500,"internal server error");
-    int status=account?selected_credential(db,NULL,false,account,output,NULL,NULL,NULL,NULL,e):default_credential(db,cfg,NULL,NULL,e);
+    int status=account?selected_credential(db,NULL,false,account,output,NULL,NULL,NULL,NULL,e):default_credential(db,NULL,cfg,NULL,NULL,e);
     if(status==200&&account)*has=true;
     if(status!=200)output[0]=0;
     return status;
 }
+int vr_bili_prepared_credential_fingerprint(vr_db_pool *db,const vr_config *cfg,
+    const char *account,bool *has,char output[65],vr_error *e){
+#if !defined(VR_ENABLE_QUALIFIED_BILIBILI_PREPARE) || VR_ENABLE_QUALIFIED_BILIBILI_PREPARE != 1
+    if(!output||!has)return fail(e,500,"internal server error");
+    output[0]=0;*has=false;
+    return fail(e,501,"Bilibili direct preparation is not enabled");
+#else
+    return vr_bili_prepared_credential_fingerprint_v1(db,cfg,account,has,output,e);
+#endif
+}
 #if defined(VR_WITH_BILI_NAMED_CHECK) && VR_WITH_BILI_NAMED_CHECK == 1 && defined(VR_WITH_BILI_NAMED_CONTROL) && VR_WITH_BILI_NAMED_CONTROL == 1
-/* The only named-account credential transport in this source: a fixed
- * official HTTPS member endpoint, no environment override or callback. */
+/* Named-account profile checks use a fixed official HTTPS member endpoint. */
 typedef struct {const atomic_bool *cancel,*stopping;int64_t deadline;} named_check_control;
 typedef struct {char *body;size_t length;} named_check_capture;
 static int64_t named_now(void){
@@ -564,8 +722,8 @@ int vr_bili_worker_consume_credential(vr_db_pool *db,const vr_config *cfg,const 
         " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($1::text))",1,&marker,&r,e)&&
         vr_db_result_rows(r)==1U&&col(r,0,"t");vr_db_result_free(r);
     if(!qualified)return fail(e,409,"Bilibili Worker private credential marker missing");
-    sink target={fingerprint,binding,consumer,ctx};char digest[65]={0};
-    int status=account?selected_credential(db,NULL,false,account,digest,NULL,NULL,&target,NULL,e):default_credential(db,cfg,&target,NULL,e);
+    sink target={fingerprint,binding,consumer,ctx,false};char digest[65]={0};
+    int status=account?selected_credential(db,NULL,false,account,digest,NULL,NULL,&target,NULL,e):default_credential(db,NULL,cfg,&target,NULL,e);
     vr_crypto_clear(digest,sizeof(digest));return status;
 #endif
 }
@@ -578,7 +736,7 @@ int vr_bili_prepared_credential_fingerprint_bound_draft(vr_db_pool *db,const vr_
 #else
     int authority=vr_publish_media_direct_scope_verify_draft(scope,db,cfg,task,cancel,e);if(authority!=200)return authority;
     *has=false;
-    int status=account?selected_credential(db,NULL,false,account,output,NULL,NULL,NULL,bound,e):default_credential(db,cfg,NULL,bound,e);
+    int status=account?selected_credential(db,NULL,false,account,output,NULL,NULL,NULL,bound,e):default_credential(db,NULL,cfg,NULL,bound,e);
     if(status==200&&account)*has=true;
     if(status!=200){output[0]=0;bound[0]=0;}
     return status;

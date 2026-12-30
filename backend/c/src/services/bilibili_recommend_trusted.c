@@ -78,7 +78,7 @@ int vr_bili_recommend_request_preflight(const char *body,size_t length,bool *pla
     if(in.text.s){vr_crypto_clear(in.text.s,in.text.n);free(in.text.s);}
     return status;
 }
-
+#include "bilibili_recommend_v1.inc"
 #endif
 
 /* No normal target enables this; no endpoint, provider ID or pin has a default.

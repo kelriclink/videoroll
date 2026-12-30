@@ -28,9 +28,25 @@ static bool fixture_root(const char *root){
 }
 int main(int argc,char **argv){
     static const char entries[]="format=duration,format_name,bit_rate:stream=codec_type,codec_name,width,height,pix_fmt,bits_per_raw_sample,avg_frame_rate,r_frame_rate,bit_rate";
-    const char *root=getenv("VR_SAU_FIXTURE_ROOT"),*path=argc==8?argv[7]:NULL;
-    if(argc!=8||strcmp(argv[1],"-v")||strcmp(argv[2],"error")||strcmp(argv[3],"-show_entries")||
-       strcmp(argv[4],entries)||strcmp(argv[5],"-of")||strcmp(argv[6],"json")||!fixture_root(root))return 8;
+    const char *root=getenv("VR_SAU_FIXTURE_ROOT"),*path=NULL;
+    static const char formats[]="mov,mp4,m4a,3gp,3g2,mj2,matroska,webm";
+    char descriptor_path[256];
+    bool descriptor=argc==12;
+    if(!fixture_root(root)||(argc!=8&&!descriptor)||strcmp(argv[1],"-v")||strcmp(argv[2],"error"))return 8;
+    if(descriptor){
+        if(strcmp(argv[3],"-protocol_whitelist")||strcmp(argv[4],"file")||
+           strcmp(argv[5],"-format_whitelist")||strcmp(argv[6],formats)||strcmp(argv[7],"-show_entries")||
+           strcmp(argv[8],"format=duration:stream=codec_type")||strcmp(argv[9],"-of")||
+           strcmp(argv[10],"json")||strcmp(argv[11],"/proc/self/fd/0"))return 8;
+        ssize_t used=readlink("/proc/self/fd/0",descriptor_path,sizeof(descriptor_path)-1U);
+        if(used<=0||(size_t)used>=sizeof(descriptor_path)-1U)return 9;
+        descriptor_path[used]=0;
+        path=descriptor_path;
+    }else{
+        if(strcmp(argv[3],"-show_entries")||strcmp(argv[4],entries)||strcmp(argv[5],"-of")||
+           strcmp(argv[6],"json"))return 8;
+        path=argv[7];
+    }
     size_t n=strlen(root);
     static const char middle[]="/v2/render/",suffix[]="/fixture.mp4";
     if(strlen(path)!=n+sizeof(middle)-1U+36U+sizeof(suffix)-1U||
@@ -49,15 +65,21 @@ int main(int argc,char **argv){
     if(task<0)goto done;
     file=openat(task,"fixture.mp4",O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
     if(file<0||fstat(file,&st)||!S_ISREG(st.st_mode)||st.st_size!=(off_t)(sizeof(VIDEO)-1U))goto done;
+    if(descriptor){
+        struct stat input;
+        if(fstat(STDIN_FILENO,&input)||!S_ISREG(input.st_mode)||st.st_dev!=input.st_dev||
+           st.st_ino!=input.st_ino||st.st_size!=input.st_size)goto done;
+    }
+    int source=descriptor?STDIN_FILENO:file;
     char buf[sizeof(VIDEO)];size_t pos=0;
     while(pos<sizeof(VIDEO)-1U){
-        ssize_t got=read(file,buf+pos,sizeof(VIDEO)-1U-pos);
+        ssize_t got=read(source,buf+pos,sizeof(VIDEO)-1U-pos);
         if(got<0&&errno==EINTR)continue;
         if(got<=0)goto done;
         pos+=(size_t)got;
     }
     ssize_t extra;
-    do{extra=read(file,buf+pos,1);}while(extra<0&&errno==EINTR);
+    do{extra=read(source,buf+pos,1);}while(extra<0&&errno==EINTR);
     if(extra!=0||memcmp(buf,VIDEO,sizeof(VIDEO)-1U))goto done;
     puts("{\"format\":{\"duration\":\"1.0\"},\"streams\":[{\"codec_type\":\"video\"}]}");rc=0;
 done:

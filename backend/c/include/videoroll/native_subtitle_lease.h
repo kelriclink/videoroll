@@ -1,14 +1,28 @@
 #ifndef VIDEOROLL_NATIVE_SUBTITLE_LEASE_H
 #define VIDEOROLL_NATIVE_SUBTITLE_LEASE_H
 #include "videoroll/db.h"
+#include "videoroll/config.h"
 typedef struct {
     char job_id[37], workflow_id[37], task_id[37], lease_token[37];
     char operation_key[1021]; /* VARCHAR(255), UTF-8 up to four bytes per character */
     int32_t attempts, max_attempts, generation;
-} vr_native_subtitle_lease;
+} vr_native_stage_lease;
+typedef vr_native_stage_lease vr_native_subtitle_lease;
+bool vr_native_render_fail(vr_db_pool *db,const vr_native_stage_lease *lease,
+    const char *message,vr_error *error);
 /* Explicit single-stage scope only. No dispatch, media or auto-start. */
 bool vr_native_subtitle_claim(vr_db_pool *db,const char *task,const char *workflow,
     unsigned seconds,vr_native_subtitle_lease *lease,bool *claimed,vr_error *error);
+typedef bool (*vr_subtitle_admit)(vr_db_transaction *tx,void *context,bool *eligible,vr_error *error);
+bool vr_native_subtitle_claim_external(vr_db_pool *db,const char *task,const char *workflow,
+    unsigned seconds,vr_subtitle_admit admit,void *context,vr_native_subtitle_lease *lease,
+    bool *claimed,vr_error *error);
+bool vr_subtitle_external_policy(vr_db_transaction *tx,const char *workflow,
+    const vr_config *config,bool *parallel,vr_error *error);
+bool vr_native_subtitle_render_policy(vr_db_transaction *tx,const char *workflow,vr_error *error);
+/* Caller holds the Task, Workflow, Job and mirror locks and has validated all artifacts. */
+bool vr_native_subtitle_finish_tx(vr_db_transaction *tx,const vr_native_subtitle_lease *lease,
+    const char *receipt,bool silent,vr_error *error);
 bool vr_native_subtitle_heartbeat(vr_db_pool *db,const char *job,const char *token,
     unsigned seconds,bool *held,vr_error *error);
 /* Called only for ordinary classified failure; not suspend or infrastructure deferral. */
@@ -63,4 +77,7 @@ void vr_native_subtitle_fixture_owned_log_finish(vr_native_subtitle_fixture_owne
  * Verifies bounded snapshot/SRT/optional ASS proof; no generation/registration. */
 bool vr_native_subtitle_complete_snapshot(vr_db_pool *db,const char *storage_root,
     const vr_native_subtitle_lease *lease,vr_error *error);
+/* Recover one registered snapshot. Claim, mirror and handoff commit together. */
+bool vr_native_subtitle_snapshot_tick(vr_db_pool *db,const char *root,const char *task,
+    const char *workflow,unsigned seconds,bool *settled,vr_error *error);
 #endif

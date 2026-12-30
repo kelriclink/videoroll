@@ -27,12 +27,12 @@ NOT_FOUND=(404,'application/json',{'detail':'Not Found'})
 UNAUTHORIZED=(401,'application/json',{'detail':'not authorized'})
 
 
-def request(port,path,headers=None):
+def request(port,path,headers=None,method='GET'):
     conn=http.client.HTTPConnection('127.0.0.1',port,timeout=10)
     try:
-        conn.request('GET',path,headers=headers or {})
+        conn.request(method,path,headers=headers or {})
         r=conn.getresponse();data=r.read();media=r.getheader('content-type')
-        return r.status,media,json.loads(data) if media=='application/json' else data
+        return r.status,media,json.loads(data) if media=='application/json' and method!='HEAD' else data
     finally:conn.close()
 
 
@@ -95,6 +95,11 @@ def run(api,service,ids):
         exact(service,'/youtube/sources',auth,expected)
     for path in ('/youtube/sources/'+ids[0],'/youtube/unknown','/youtube/scan','/youtube/ingest','/subtitle/settings','/bilibili/auth/me'):
         exact(service,path,INTERNAL,NOT_FOUND)
+    for port in service:
+        assert request(port,'/health')==(200,'application/json',{'status':'ok'})
+        assert request(port,'/health',method='HEAD')==(404,'application/json',b'')
+        assert request(port,'/health',method='POST')==NOT_FOUND
+        assert request(port,'/youtube/sources/'+ids[0],INTERNAL,'HEAD')==(404,'application/json',b'')
     assert snapshot()==before
     print(f'PASS {count} browser/standalone GET list semantics, normal wildcard refusal and auth/HMAC isolation cases; read-only rows unchanged',flush=True)
     blockers=[]

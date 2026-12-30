@@ -52,12 +52,20 @@ typedef struct {
     bool social_publish_allowed;
     bool sau_login_cancel_allowed;
     bool sau_external_checker;
+    bool sau_external_publisher;
+    bool sau_external_login;
+    bool sau_native_import;
+    const char *sau_login_browser_url;
     bool native_bilibili_subtitles;
     bool source_scanner_enabled;
     bool remote_renderer_enabled;
     bool compat_writes_allowed;
     /* Optional exclusive filesystem listener; role TCP bind must be absent. */
     const char *http_socket_path;
+    /* Only the desktop authorizer uses the configured local proxy UID. */
+    uint32_t desktop_proxy_uid;
+    /* Zero disables both qualified SAU account DELETE routes. */
+    uint32_t sau_account_delete_proxy_uid;
 } vr_config;
 
 /* Environment strings are borrowed and must not be changed after load. */
@@ -68,7 +76,10 @@ bool vr_config_socket_path_valid(const char *path);
 bool vr_config_load_egress(vr_config *config, vr_error *error);
 /* Standalone read-only social publisher. No browser/check/login/publish. */
 bool vr_config_load_sau_readonly(vr_config *config, vr_error *error);
+/* Standalone noVNC authorization role. Requires a private filesystem socket. */
+bool vr_config_load_desktop_authorizer(vr_config *config, vr_error *error);
 bool vr_config_validate_internal_service(const vr_config *config, vr_error *error);
+bool vr_config_validate_service_bind(const vr_config *config,vr_error *error);
 bool vr_config_internal_service_secret(const vr_config *config, char *output,
                                       size_t output_capacity, vr_error *error);
 

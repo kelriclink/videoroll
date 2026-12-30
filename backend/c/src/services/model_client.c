@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "videoroll/model_client.h"
+#include "model_client_private.h"
 #include "videoroll/curl_runtime.h"
 #include "videoroll/crypto.h"
 #include "videoroll/management.h"
@@ -266,6 +266,15 @@ static bool loopback_endpoint(const char *s){
     okay=okay&&!strncmp(s,"http://127.0.0.1:",17U);
     curl_free(scheme);curl_free(host);curl_free(user);curl_free(pass);if(u)curl_url_cleanup(u);return okay;
 }
+static bool configured_endpoint(const char *s){
+    CURLU *u=curl_url();char *scheme=NULL,*host=NULL;
+    bool ok=u&&curl_url_set(u,CURLUPART_URL,s,CURLU_DISALLOW_USER)==CURLUE_OK&&
+        curl_url_get(u,CURLUPART_SCHEME,&scheme,0)==CURLUE_OK&&
+        curl_url_get(u,CURLUPART_HOST,&host,0)==CURLUE_OK&&
+        (!strcmp(scheme,"https")||(!strcmp(scheme,"http")&&
+         (!strcmp(host,"127.0.0.1")||!strcasecmp(host,"localhost"))));
+    curl_free(scheme);curl_free(host);if(u)curl_url_cleanup(u);return ok;
+}
 static void release_transfer(vr_model_client *c){
     if(c->added){curl_multi_remove_handle(c->multi,c->easy);c->added=false;}
     if(c->easy){curl_easy_cleanup(c->easy);c->easy=NULL;}
@@ -281,15 +290,17 @@ static bool add_header(vr_model_client *c,const char *line){
     if(!p)return false;
     c->headers=p;return true;
 }
-bool vr_model_client_start_with_accept(const char *url,const char *token,size_t token_length,const char *body,
-                                       size_t body_length,size_t max,uint64_t timeout,bool accept_sse,
+static bool start(const char *url,const char *token,size_t token_length,const char *body,
+                                       size_t body_length,size_t max,uint64_t timeout,bool accept_sse,bool configured,
                                        vr_model_client **out,vr_error *e){
     *out=NULL;
     if(!url||!body||!body_length||body_length>MAX_BODY||!max||max>MAX_BODY||!timeout||timeout>1200000U||
        token_length>16384U||(token_length&&(!token||memchr(token,0,token_length)||memchr(token,'\r',token_length)||memchr(token,'\n',token_length))))
         return fail(e,VR_ERROR_INVALID_ARGUMENT,"invalid model request");
     if(!vr_curl_runtime_init(e))return false;
-    if(!loopback_endpoint(url))return fail(e,VR_ERROR_INVALID_ARGUMENT,"isolated model transport requires numeric loopback");
+    if(configured?!configured_endpoint(url):!loopback_endpoint(url))
+        return fail(e,VR_ERROR_INVALID_ARGUMENT,configured?"configured model endpoint requires HTTPS or loopback":
+            "isolated model transport requires numeric loopback");
     vr_model_client *c=calloc(1,sizeof(*c));
     if(!c)return fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate model request");
     c->max_bytes=max;c->started=now_ms();c->request_length=body_length;
@@ -307,7 +318,9 @@ bool vr_model_client_start_with_accept(const char *url,const char *token,size_t 
         if(!ok)goto setup_error;
     }
 #define SET(option,value) do{if(curl_easy_setopt(c->easy,option,value)!=CURLE_OK)goto setup_error;}while(0)
-    SET(CURLOPT_URL,url);SET(CURLOPT_PROTOCOLS_STR,"http");SET(CURLOPT_REDIR_PROTOCOLS_STR,"http");
+    SET(CURLOPT_URL,url);SET(CURLOPT_PROTOCOLS_STR,configured?"https,http":"http");
+    SET(CURLOPT_NETRC,(long)CURL_NETRC_IGNORED);
+    SET(CURLOPT_SSL_VERIFYPEER,1L);SET(CURLOPT_SSL_VERIFYHOST,2L);
     SET(CURLOPT_FOLLOWLOCATION,0L);SET(CURLOPT_PROXY,"");SET(CURLOPT_NOSIGNAL,1L);
     SET(CURLOPT_POST,1L);SET(CURLOPT_POSTFIELDS,c->request);SET(CURLOPT_POSTFIELDSIZE_LARGE,(curl_off_t)body_length);
     SET(CURLOPT_HTTPHEADER,c->headers);SET(CURLOPT_WRITEFUNCTION,write_body);SET(CURLOPT_WRITEDATA,c);
@@ -318,6 +331,14 @@ bool vr_model_client_start_with_accept(const char *url,const char *token,size_t 
     c->added=true;*out=c;return true;
 setup_error:
     vr_model_client_free(c);return fail(e,VR_ERROR_UNAVAILABLE,"model transport setup failed");
+}
+bool vr_model_client_start_with_accept(const char *url,const char *token,size_t token_length,const char *body,
+    size_t length,size_t max,uint64_t timeout,bool accept_sse,vr_model_client **out,vr_error *e){
+    return start(url,token,token_length,body,length,max,timeout,accept_sse,false,out,e);
+}
+bool vr_model_client_start_configured(const vr_model_provider *p,const char *body,
+    size_t length,size_t max,uint64_t timeout,vr_model_client **out,vr_error *e){
+    return start(p->endpoint,p->api_key,p->api_key_length,body,length,max,timeout,false,true,out,e);
 }
 bool vr_model_client_start(const char *url,const char *token,size_t token_length,const char *body,
                            size_t body_length,size_t max,uint64_t timeout,vr_model_client **out,vr_error *e){
@@ -364,6 +385,9 @@ void vr_model_client_cancel(vr_model_client *c){
     }
 }
 const vr_model_result *vr_model_client_result(const vr_model_client *c){return c?&c->result:NULL;}
+void vr_model_client_take_result(vr_model_client *c,vr_model_result *result){
+    *result=c->result;c->result.envelope=NULL;
+}
 void vr_model_client_free(vr_model_client *c){
     if(!c)return;
     release_transfer(c);yyjson_doc_free(c->result.envelope);free(c);

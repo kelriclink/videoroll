@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "social_publish_v1.h"
 #include "videoroll/publish_prepared_admission.h"
 #include "videoroll/publish_all_guard.h"
 #include "videoroll/agent_verification.h"
@@ -83,7 +84,7 @@ static bool key_valid(const char *key){
 /* Literal original storage::task_asset_key semantics: known native foreign
  * owner is refused, unknown native category/owner remains native and must
  * still satisfy exact scoped asset evidence. Legacy requires leaf+owner. */
-static bool task_key(const char *task,const char *key){
+bool vr_publish_task_media_key(const char *task,const char *key){
     static const char *const native[]={"raw","sub","render","dubbing","artifacts","youtube-meta","subtitles"};
     static const char *const legacy[]={"raw","final","sub","work","log","meta","dub"};
     if(!key_valid(key)||!uuid(task))return false;
@@ -103,7 +104,7 @@ static bool task_key(const char *task,const char *key){
  * the object/ref under the same caller transaction. */
 static int original_pin(vr_db_transaction *tx,const char *root,const char *task,const char *kind,
                         const char *key,const atomic_bool *cancel,vr_error *e){
-    if(!task_key(task,key))return fail(e,409,"conflict: storage key does not match task namespace");
+    if(!vr_publish_task_media_key(task,key))return fail(e,409,"conflict: storage key does not match task namespace");
     if(!strncmp(key,"v2/",3U))return 200;
     vr_db_result *r=NULL;int fd=-1,status=500;uint64_t opened=0,actual=0;char sha[65],bytes[32];
     const char *p[]={task,kind,key};
@@ -536,11 +537,30 @@ int vr_bili_publish_prepared(vr_db_pool *db,const vr_bili_prepared_publish *x,co
     if(!active(cancel,e)){status=503;goto done;}
     if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto done;}tx=NULL;status=200;
 done:
-    if(tx)vr_db_transaction_rollback(tx);
+    if(tx&&!vr_db_transaction_rollback_checked(tx))status=500;
     if(status!=200){free(*response);*response=NULL;if(status==500)fail(e,500,"internal server error");}
     return status;
 }
 
+/* The preparation query sees only live native assets. Recheck under the
+ * task lock and hold the asset/registry rows through insertion of the refs.
+ * Legacy keys keep the original checksum and retention path. */
+static int social_pin(vr_db_transaction *tx,const vr_social_prepared_publish *x,
+    const char *kind,const char *key,const atomic_bool *cancel,vr_error *e){
+    if(strncmp(key,"v2/",3U))return original_pin(tx,x->storage_root,x->task_id,kind,key,cancel,e);
+    if(!vr_publish_task_media_key(x->task_id,key))
+        return fail(e,409,"conflict: storage key does not match task namespace");
+    if(!active(cancel,e))return 503;
+    vr_db_result *r=NULL;
+    const char *params[]={x->task_id,kind,key};
+    bool ok=q(tx,"SELECT 1 FROM assets a JOIN storage_objects o ON o.storage_key=a.storage_key"
+        " WHERE a.task_id=$1::uuid AND a.kind::text=$2 AND a.storage_key=$3 AND o.state='live'"
+        " ORDER BY a.created_at DESC,a.id DESC LIMIT 1 FOR SHARE OF a,o",3,params,&r,e);
+    bool found=ok&&vr_db_result_rows(r)==1U;
+    vr_db_result_free(r);
+    if(!ok)return 500;
+    return found?200:fail(e,409,"conflict: selected SAU asset is no longer live for the task");
+}
 static bool env_true(const char *name){const char *v=getenv(name);return v&&!strcmp(v,"true");}
 static bool mixed_enabled(void){
     return env_true("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY")&&env_true("VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH")&&env_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH");
@@ -563,8 +583,8 @@ static int social_publish_prepared_core(vr_db_pool *db,const vr_social_prepared_
     if(!vr_db_result_rows(r)||!col(r,0,0,"rust")){status=fail(e,409,"conflict: Rust task ownership changed");goto done;}
     vr_db_result_free(r);r=NULL;
     if(check){status=check(context,tx,NULL,x,NULL,cancel,e);if(status!=200)goto done;status=500;}
-    status=original_pin(tx,x->storage_root,task,"video_final",x->video_key,cancel,e);if(status!=200)goto done;status=500;
-    if(x->cover_key){status=original_pin(tx,x->storage_root,task,"cover_image",x->cover_key,cancel,e);if(status!=200)goto done;status=500;}
+    status=social_pin(tx,x,"video_final",x->video_key,cancel,e);if(status!=200)goto done;status=500;
+    if(x->cover_key){status=social_pin(tx,x,"cover_image",x->cover_key,cancel,e);if(status!=200)goto done;status=500;}
     if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM publish_batches WHERE task_id=$1::uuid AND request_json->>'runtime'='rust-mixed-v1')",1,t,&yes,e))goto done;
     if(yes){status=fail(e,409,"conflict: mixed batch owns admission; use publish_all");goto done;}
     snprintf(lock,sizeof(lock),"v2:sau:%s:%s:%s",task,x->platform,x->account_id);
@@ -596,7 +616,7 @@ static int social_publish_prepared_core(vr_db_pool *db,const vr_social_prepared_
         if(!social_receipt(tx,job,response,e))goto done;
         /* Rust returns without tx.commit() on active replay. Drop any
          * provisional legacy pin/retention/reference mutation. */
-        vr_db_transaction_rollback(tx);tx=NULL;status=200;goto done;
+        bool released=vr_db_transaction_rollback_checked(tx);tx=NULL;status=released?200:500;goto done;
     }
     vr_db_result_free(r);r=NULL;
     if(!active(cancel,e)){status=503;goto done;}
@@ -614,7 +634,8 @@ static int social_publish_prepared_core(vr_db_pool *db,const vr_social_prepared_
     if(!active(cancel,e)){status=503;goto done;}
     if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto done;}tx=NULL;status=200;
 done:
-    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
+    vr_db_result_free(r);
+    if(tx&&!vr_db_transaction_rollback_checked(tx))status=500;
     if(status!=200){free(*response);*response=NULL;if(status==500)fail(e,500,"internal server error");}
     return status;
 }
@@ -804,7 +825,8 @@ int vr_mixed_publish_prepared(vr_db_pool *db,const vr_mixed_prepared_publish *x,
 }
 int vr_mixed_publish_prepared_auto(vr_db_pool *db,const vr_mixed_prepared_publish *x,
     const vr_publish_auto_parent *parent,const atomic_bool *cancel,char **response,vr_error *e){
-    if(!response)return fail(e,500,"internal server error");*response=NULL;
+    if(!response)return fail(e,500,"internal server error");
+    *response=NULL;
 #if !defined(VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION) || VR_ENABLE_QUALIFIED_AUTOMATIC_PUBLICATION != 1
     return fail(e,501,"automatic publication admission is not enabled");
 #endif
@@ -831,7 +853,8 @@ int vr_mixed_publish_prepared_locked_draft(vr_db_pool *db,const vr_mixed_prepare
  * Unknown/failed existing intent contributes an explicit error and result. */
 static int social_publish_all_prepared_core(vr_db_pool *db,const vr_social_prepared_outcome *targets,
     size_t n,vr_publish_locked_check check,void *context,const atomic_bool *cancel,char **response,vr_error *e){
-    if(!response||!db)return fail(e,500,"internal server error");*response=NULL;
+    if(!response||!db)return fail(e,500,"internal server error");
+    *response=NULL;
     if(!targets||!n||n>3U||mixed_enabled())return fail(e,501,"nonmixed publish_all prepared proof is not qualified");
     for(size_t i=0;i<n;i++){
         const vr_social_prepared_outcome *t=&targets[i];

@@ -14,6 +14,7 @@ real media processing and worker write transactions are not covered here.
 """
 from dataclasses import dataclass
 import hashlib
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import subprocess
@@ -68,6 +69,32 @@ def exact(ports, path, expected, headers=None, measure_media=False):
 
 def json_response(status, obj):
     return Response(status, "application/json", obj, ())
+
+
+def probes(ports):
+    def wire(port, method, path):
+        conn = HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(method, path)
+            response = conn.getresponse()
+            return (response.status, response.getheader("Allow"),
+                    response.getheader("Content-Type"),
+                    response.getheader("Content-Length"), response.read())
+        finally:
+            conn.close()
+
+    for path, body in (("/health", {"status": "ok", "service": "videoroll-v2"}),
+                       ("/api/v1/health", {"status": "ok"}),
+                       ("/ready", {"database": "ok"})):
+        exact(ports, path, json_response(200, body))
+        length = str(len(json.dumps(body, separators=(",", ":")).encode()))
+        for port in ports:
+            assert wire(port, "HEAD", path) == (200, None, "application/json", length, b""), path
+            for method in ("POST", "OPTIONS"):
+                assert wire(port, method, path) == (405, "GET,HEAD", None, "0", b""), (method, path)
+    for path in ("/api/v1/ready", "/api/v2/health"):
+        exact(ports, path, json_response(404, {"detail": "resource not found: unsupported route"}))
+    print("PASS public probe status, method allowlists and route scope", flush=True)
 
 
 def unauthorized_reads(ports):
@@ -198,6 +225,7 @@ def main():
                 for binary in (fixture.RUST, fixture.C):
                     instances.append(fixture.start(binary, root, database))
                 ports = [instance[2] for instance in instances]
+                probes(ports)
                 unauthorized_reads(ports)
                 canonical_workers(ports)
                 binary_ranges(ports, root)

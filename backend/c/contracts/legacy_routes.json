@@ -1990,7 +1990,7 @@
       "handler": "publish",
       "operation_id": null,
       "response_model": "SocialPublishResponse",
-      "c_migration_status": "not_started",
+      "c_migration_status": "partial",
       "contract_status": "inventory_only",
       "service_native_adapter": false
     },
@@ -2289,7 +2289,7 @@
       "handler": "download_embedding_model",
       "operation_id": null,
       "response_model": "EmbeddingModelInfo",
-      "c_migration_status": "not_started",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
@@ -2315,7 +2315,7 @@
       "handler": "delete_embedding_model",
       "operation_id": null,
       "response_model": null,
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
@@ -2471,7 +2471,7 @@
       "handler": "download_whisper_model",
       "operation_id": null,
       "response_model": "WhisperModelInfo",
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
@@ -2484,7 +2484,7 @@
       "handler": "test_model_download_proxy",
       "operation_id": null,
       "response_model": "ModelDownloadProxyTestResponse",
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },
@@ -2497,8 +2497,8 @@
       "handler": "upload_whisper_model",
       "operation_id": null,
       "response_model": "WhisperModelInfo",
-      "c_migration_status": "not_started",
-      "contract_status": "inventory_only",
+      "c_migration_status": "implemented",
+      "contract_status": "static_source_migrated",
       "service_native_adapter": true
     },
     {
@@ -2510,7 +2510,7 @@
       "handler": "delete_whisper_model",
       "operation_id": null,
       "response_model": null,
-      "c_migration_status": "partial",
+      "c_migration_status": "implemented",
       "contract_status": "inventory_only",
       "service_native_adapter": true
     },

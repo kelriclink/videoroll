@@ -15,6 +15,11 @@ unsigned int vr_social_login_session_get(const vr_config *config, const char *se
 /* Fixed SAU login-sessions DELETE by canonical lowercase UUID only. */
 unsigned int vr_social_login_session_cancel(const vr_config *config, const char *session_id,
                                             const atomic_bool *cancelled, char **body);
+/* Sends bounded multipart credential bytes to the configured SAU owner.
+ * Callers retain ownership of the input spans and must clear them. */
+unsigned int vr_social_account_import(const vr_config *,const char *platform,
+    const char *name,size_t name_len,const unsigned char *state,size_t length,
+    const atomic_bool *cancelled,char **body);
 /* Fixed POST to the configured SAU service, with an empty body. */
 unsigned int vr_social_account_check(const vr_config *config, const char *account_id,
                                      const atomic_bool *cancelled, char **body);

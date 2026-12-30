@@ -269,16 +269,10 @@ def main_wire(port,pg,lang):
     # inventory path is not a top-level route.
     with WS(port,"/api/v1/ws/events",auth=cookie()) as w:w.ready()
     with WS(port,"/ws/events",auth=cookie(),expected_status=404):pass
-    # V2 is outside the V1 inventory. Record original outer auth behavior,
-    # and C's explicit fail-closed hold rather than premature upgrade.
-    if lang=="RUST":
-        with WS(port,"/api/v2/ws/events",expected_status=401):pass
-        with WS(port,"/api/v2/ws/events",auth=cookie()) as w:w.ready()
-        with WS(port,"/api/v2/ws/events",extra={"x-videoroll-v2-internal-token":TOKEN}) as w:w.expect_close(4401)
-    else:
-        with WS(port,"/api/v2/ws/events",expected_status=404):pass
-        with WS(port,"/api/v2/ws/events",auth=cookie(),expected_status=404):pass
-        with WS(port,"/api/v2/ws/events",extra={"x-videoroll-v2-internal-token":TOKEN},expected_status=404):pass
+    # The experimental endpoint was removed from both servers.
+    with WS(port,"/api/v2/ws/events",expected_status=404):pass
+    with WS(port,"/api/v2/ws/events",auth=cookie(),expected_status=404):pass
+    with WS(port,"/api/v2/ws/events",extra={"x-videoroll-v2-internal-token":TOKEN},expected_status=404):pass
     for kwargs,code in (({"origin":False,"auth":cookie()},4403),
       ({"origin":"http://127.0.0.1:1","auth":cookie()},4403),
       ({"origin":f"http://127.0.0.1:{port}/no","auth":cookie()},4403),

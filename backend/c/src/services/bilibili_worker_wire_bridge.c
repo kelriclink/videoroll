@@ -34,6 +34,7 @@ typedef struct {
     media parts[2],cover;unsigned count,worker_count,index;uint64_t before,total;
     bool upload_gate,submit_gate,marker_confirmed,terminal,confirmed,observer_used,optional_subtitle_admitted;
     bool cover_attempted,cover_wire_active,cover_done;
+    bool fixture;
     const char *safe_error;
     int64_t deadline;
 } bridge;
@@ -53,7 +54,7 @@ static int64_t milliseconds(void){
     return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
 }
 static bool alive(bridge *b){
-    int64_t now=milliseconds();return enabled()&&now>=0&&now<b->deadline&&(!b->cancel||!atomic_load(b->cancel));
+    int64_t now=milliseconds();return (b->fixture||enabled())&&now>=0&&now<b->deadline&&(!b->cancel||!atomic_load(b->cancel));
 }
 static bool digest(const char *s){if(!s||strlen(s)!=64U)return false;for(size_t i=0;i<64U;i++)if(!((s[i]>='0'&&s[i]<='9')||(s[i]>='a'&&s[i]<='f')))return false;return true;}
 static bool copy(char *out,size_t cap,const char *s){if(!s||strlen(s)>=cap)return false;memcpy(out,s,strlen(s)+1U);return true;}
@@ -510,12 +511,12 @@ static bool observe(void *context,const vr_bili_worker_view *view,const char *st
     else{out->outcome=VR_BILI_OBS_UNCERTAIN;out->safe_error=b->safe_error;}
     return true;
 }
-vr_bili_worker_bridge_result vr_bili_worker_wire_bridge_draft(vr_db_pool *db,const vr_config *cfg,const char *marker_id,
-    const vr_bili_worker_item *item,const vr_bili_worker_wire_prerequisites *ops,const atomic_bool *cancel,vr_error *e){
-    if(!enabled()||!db||!cfg||!cfg->native_bilibili_allowed||!cfg->storage_root||!*cfg->storage_root||!marker_id||!item||
+static vr_bili_worker_bridge_result execute(vr_db_pool *db,const vr_config *cfg,const char *marker_id,
+    const vr_bili_worker_item *item,const vr_bili_worker_wire_prerequisites *ops,const atomic_bool *cancel,bool fixture,vr_error *e){
+    if((!fixture&&!enabled())||!db||!cfg||!cfg->native_bilibili_allowed||!cfg->storage_root||!*cfg->storage_root||!marker_id||!item||
        !ops||!ops->creator_verify||!ops->video_probe||(cfg->native_bilibili_api_base&&strcmp(cfg->native_bilibili_api_base,"https://member.bilibili.com")&&
        strcmp(cfg->native_bilibili_api_base,"https://member.bilibili.com/"))){hold(e,"Bilibili direct Worker wire bridge not qualified");return VR_BILI_BRIDGE_HELD;}
-    bridge b={.db=db,.cfg=cfg,.marker=marker_id,.item=item,.ops=ops,.cancel=cancel,.parts={{.fd=-1},{.fd=-1}},.cover={.fd=-1}};
+    bridge b={.db=db,.cfg=cfg,.marker=marker_id,.item=item,.ops=ops,.cancel=cancel,.fixture=fixture,.parts={{.fd=-1},{.fd=-1}},.cover={.fd=-1}};
     int64_t now=milliseconds();if(now<0||now>INT64_MAX-14400000)return VR_BILI_BRIDGE_HELD;b.deadline=now+14400000;
     (void)snprintf(b.generation,sizeof(b.generation),"%" PRId32,item->generation);
     bool ok=false,marker_attempted=false;char *wire=NULL,*cover_url=NULL;
@@ -554,3 +555,19 @@ done:
     hold(e,"Bilibili direct Worker path held or outcome uncertain; reconcile, never replay");
     return marker_attempted?VR_BILI_BRIDGE_UNKNOWN_RETAINED:VR_BILI_BRIDGE_HELD;
 }
+
+vr_bili_worker_bridge_result vr_bili_worker_wire_bridge_draft(vr_db_pool *db,const vr_config *cfg,const char *marker,
+    const vr_bili_worker_item *item,const vr_bili_worker_wire_prerequisites *ops,const atomic_bool *cancel,vr_error *e){
+    return execute(db,cfg,marker,item,ops,cancel,false,e);
+}
+
+#if defined(VR_TEST_ONLY_PUBLISH_BILI_NATIVE) && VR_TEST_ONLY_PUBLISH_BILI_NATIVE == 1
+/* Test link exclusively. Do not export this entry from ordinary builds.
+ * Still requires the observed worker namespace and DB fencing checks. */
+extern bool vr_bili_native_fixture_no_network(void);
+vr_bili_worker_bridge_result vr_bili_worker_wire_bridge_fixture(vr_db_pool *db,const vr_config *cfg,const char *marker,
+    const vr_bili_worker_item *item,const vr_bili_worker_wire_prerequisites *ops,const atomic_bool *cancel,vr_error *e){
+    if(!vr_bili_native_fixture_no_network())return VR_BILI_BRIDGE_HELD;
+    return execute(db,cfg,marker,item,ops,cancel,true,e);
+}
+#endif

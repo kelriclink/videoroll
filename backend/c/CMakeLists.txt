@@ -46,7 +46,6 @@ option(VR_WITH_BILI_P2_SUBTITLE_REOPEN_DRAFT "Build noninstallable P2 subtitle r
 option(VR_WITH_BILI_P2_RECOVERY_DRAFT "Build noninstallable explicit P2 recovery source" OFF)
 option(VR_WITH_SAU_RECEIPT_ATTEST_DRAFT "Build noninstallable SAU operator receipt source" OFF)
 option(VR_WITH_BILI_SUBTITLE_MANUAL_DRAFT "Build noninstallable native subtitle manual/read source" OFF)
-option(VR_WITH_V2_PARITY_METADATA_DRAFT "Build noninstallable frozen Rust parity metadata source" OFF)
 option(VR_WITH_SAU_CHECK_PROXY "Enable orchestrator SAU recheck behind canonical ingress" OFF)
 option(VR_WITH_SAU_LOGIN_PROXY "Enable orchestrator login proxy to a qualified local SAU owner" OFF)
 option(VR_WITH_DESKTOP_PRIVATE_H1 "Build noninstalled fixture-only desktop issue H1 owner" OFF)
@@ -178,8 +177,24 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/terminal_native.c
         src/services/storage_integrity.c
         src/services/storage_retention.c
+        src/services/outbox_batch_adopt.c
+        src/services/outbox_dispatch_native.c
+        src/services/publish_batch_settle.c
+        src/services/publish_skip.c
         src/services/dubbing_status.c
         src/services/dubbing_engine_control_draft.c
+        src/services/rag_subtitle.c
+        src/services/rag_context_fixture.c
+        src/services/rag_lexical_score.c
+        src/services/rag_synthetic_rank.c
+        src/services/dubbing_worker.c
+        src/services/dubbing_skip.c
+        src/services/dubbing_timeline.c
+        src/services/dubbing_local.c
+        src/services/dubbing_local_finish.c
+        src/services/dubbing_bridge.c
+        src/services/dubbing_handoff.c
+        src/services/dubbing_progress_projection.c
         src/services/index_echo_status.c
         src/services/system_overview_draft.c
         src/services/render_management.c
@@ -210,12 +225,16 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/manual_publish_guard.c
         src/services/publish_prepared_admission.c
         src/services/publish_all_guard.c
+        src/services/publish_all_v1.c
+        src/services/social_publish_v1.c
         src/services/social_publish_read.c
         src/services/social_publish_reconcile.c
         src/services/sau_direct_admission.c
+        src/services/sau_receipt_resolve.c
         src/services/bili_p2_admission.c
         src/services/sau_native_read.c
         src/services/sau_check_admission.c
+        src/services/sau_canonical_policy.c
         src/services/sau_login_service.c
         src/services/sau_login_http.c
         src/services/publish_meta.c
@@ -278,6 +297,25 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_translate_settings.c
         src/services/subtitle_auto_profile.c
         src/services/subtitle_asr_settings.c
+        src/services/subtitle_external_whisper.c
+        src/services/subtitle_asr_paths.c
+        src/services/subtitle_asr_status.c
+        src/services/subtitle_asr_runtime.c
+        src/services/subtitle_asr_admission.c
+        src/services/subtitle_asr_windows.c
+        src/services/subtitle_worker_translate.c
+        src/services/subtitle_worker_index.c
+        src/services/subtitle_worker_memory.c
+        src/services/subtitle_translation_plan.c
+        src/services/subtitle_translation_checkpoint.c
+        src/services/subtitle_caption_selection.c
+        src/services/subtitle_worker_captions.c
+        src/services/subtitle_external_transcript.c
+        src/services/subtitle_external_profile.c
+        src/services/subtitle_external_output.c
+        src/services/subtitle_external_ledger.c
+        src/services/subtitle_external.c
+        src/services/subtitle_readability.c
         src/services/subtitle_asr_test.c
         src/services/subtitle_asr_execution.c
         src/services/remote_asr_admission.c
@@ -297,6 +335,8 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_embedding_test.c
         src/services/subtitle_model_download_test.c
         src/services/subtitle_model_delete.c
+        src/services/subtitle_model_store.c
+        src/services/snapshot_request_tuple.c
         src/services/subtitle_model_delete_draft.c
         src/services/subtitle_embedding_vector.c
         src/services/subtitle_embedding_literal.c
@@ -319,6 +359,14 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/download_reuse.c
         src/services/download_progress.c
         src/services/native_subtitle_lease.c
+        src/services/subtitle_ass_layout.c
+        src/services/render_subtitles.c
+        src/services/render_profile_resolve.c
+        src/services/render_input.c
+        src/services/render_dispatch.c
+        src/services/render_admission.c
+        src/services/local_render.c
+        src/services/subtitle_srt_codec.c
         src/services/worker_claim.c
         src/services/worker_completion.c
         src/services/worker_failure.c
@@ -346,13 +394,22 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/infra/net/trusted_proxy.c
         src/infra/net/curl_runtime.c
     )
+    set_property(SOURCE src/services/dubbing_progress_projection.c APPEND PROPERTY COMPILE_OPTIONS
+        $<$<C_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
     set_source_files_properties(src/services/subtitle_agent_skills.c PROPERTIES
         COMPILE_DEFINITIONS "VR_BUILTIN_SKILLS_SOURCE_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/../../rust/resources/agent-skills\"")
+    target_sources(vr_services PRIVATE src/services/egress_fetch_lifecycle.c
+        src/services/egress_fetch_contract.c src/services/egress_fetch_response.c
+        src/services/egress_policy.c)
+    target_compile_definitions(vr_services PRIVATE VR_EGRESS_HTTP=1)
+    set_property(SOURCE src/services/bilibili_account_control.c
+        src/services/bilibili_prepared_credentials.c APPEND PROPERTY COMPILE_DEFINITIONS
+        VR_WITH_BILI_NAMED_CHECK=1 VR_WITH_BILI_NAMED_CONTROL=1)
     target_include_directories(vr_services PUBLIC include)
     if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK)
         target_compile_definitions(vr_services PRIVATE VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK=1)
     endif()
-    target_link_libraries(vr_services PUBLIC vr_db vr_app vr_auth vr_crypto vr_storage vr_json PkgConfig::ICU_UC PkgConfig::EXPAT m)
+    target_link_libraries(vr_services PUBLIC vr_db vr_app vr_auth vr_crypto vr_storage vr_json PkgConfig::ICU_UC PkgConfig::EXPAT m PRIVATE CURL::libcurl vr_libzip)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
@@ -550,11 +607,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_libraries(vr_bili_p2_recovery_draft PRIVATE vr_services vr_yyjson PkgConfig::ICU_UC)
         target_compile_options(vr_bili_p2_recovery_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     endif()
-    if(VR_WITH_V2_PARITY_METADATA_DRAFT)
-        add_library(vr_v2_parity_metadata_draft STATIC EXCLUDE_FROM_ALL src/services/v2_parity_metadata_draft.c)
-        target_include_directories(vr_v2_parity_metadata_draft PRIVATE include)
-        target_compile_options(vr_v2_parity_metadata_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-    endif()
     if(VR_WITH_BILI_SUBTITLE_MANUAL_DRAFT)
         add_library(vr_bili_subtitle_manual_draft STATIC EXCLUDE_FROM_ALL src/services/bili_subtitle_manual_draft.c)
         target_link_libraries(vr_bili_subtitle_manual_draft PRIVATE vr_services vr_yyjson PkgConfig::ICU_UC)
@@ -641,6 +693,24 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_translation_checkpoint_core_test tests/translation_checkpoint_core.c)
     target_link_libraries(vr_translation_checkpoint_core_test PRIVATE vr_services)
     target_compile_options(vr_translation_checkpoint_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(videoroll-c-inference src/inference/main.c src/inference/silero.c src/inference/whisper.c)
+    target_link_libraries(videoroll-c-inference PRIVATE vr_yyjson PkgConfig::ICU_UC m ${CMAKE_DL_LIBS})
+    target_compile_options(videoroll-c-inference PRIVATE -Wall -Wextra -Wshadow -Wstrict-prototypes)
+    foreach(script IN ITEMS cuda_asr.py gpu_cooperative.py)
+        configure_file(../../scripts/native/${script} scripts/native/${script} COPYONLY)
+    endforeach()
+    add_dependencies(vr_services videoroll-c-inference)
+    add_executable(vr_subtitle_asr_worker_test EXCLUDE_FROM_ALL tests/subtitle_asr_worker.c)
+    target_include_directories(vr_subtitle_asr_worker_test PRIVATE src/services)
+    target_link_libraries(vr_subtitle_asr_worker_test PRIVATE vr_services vr_crypto)
+    target_compile_options(vr_subtitle_asr_worker_test PRIVATE -UNDEBUG -Wall -Wextra)
+    foreach(symbol IN ITEMS vr_subtitle_check vr_subtitle_guard vr_subtitle_save_checkpoint
+            vr_subtitle_log_window vr_external_whisper_request vr_asr_infer vr_youtube_caption_fetch
+            vr_subtitle_record_assignment vr_settings_youtube_runtime_input_json
+            vr_subtitle_chat_request vr_subtitle_memory_recall vr_subtitle_remember)
+        target_link_options(vr_subtitle_asr_worker_test PRIVATE "LINKER:--wrap=${symbol}")
+    endforeach()
+
     add_executable(vr_translation_batch_core_test tests/translation_batch_core.c)
     target_link_libraries(vr_translation_batch_core_test PRIVATE vr_services)
     target_compile_options(vr_translation_batch_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
@@ -860,11 +930,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_desktop_grants_service_driver EXCLUDE_FROM_ALL tests/desktop_grants_service_driver.c)
     target_link_libraries(vr_desktop_grants_service_driver PRIVATE vr_services)
     target_compile_options(vr_desktop_grants_service_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    # Debug-only explicit target; validation of fixture HTTP headers only.
-    option(VR_WITH_V2_PLAYOUT_IMPORT_SOURCE "Compile isolated native V2 playout staging source (no route)" OFF)
-    if(VR_WITH_V2_PLAYOUT_IMPORT_SOURCE AND CMAKE_BUILD_TYPE STREQUAL "Debug")
-        target_compile_definitions(vr_services PRIVATE VR_WITH_V2_PLAYOUT_IMPORT_SOURCE=1)
-    endif()
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         # Dormant synthetic native subtitle track selection and CID projection.
         add_library(vr_bili_subtitle_plan_core STATIC EXCLUDE_FROM_ALL src/services/bili_subtitle_plan_core.c)
@@ -1023,70 +1088,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_executable(vr_sau_login_label_fixture EXCLUDE_FROM_ALL tests/sau_login_label_fixture.c)
         target_link_libraries(vr_sau_login_label_fixture PRIVATE vr_sau_login_label_fixture_core vr_yyjson)
         target_compile_options(vr_sau_login_label_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        # Dormant V2 event read core: only the explicit disposable-DB
-        # fixture links it; no live V2 router/server/install target.
-        add_library(vr_workflow_event_read STATIC EXCLUDE_FROM_ALL src/services/workflow_event_read.c)
-        target_include_directories(vr_workflow_event_read PUBLIC include)
-        target_link_libraries(vr_workflow_event_read PUBLIC vr_db vr_app)
-        target_compile_options(vr_workflow_event_read PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        add_executable(vr_workflow_event_read_fixture EXCLUDE_FROM_ALL tests/workflow_event_read_fixture.c)
-        target_link_libraries(vr_workflow_event_read_fixture PRIVATE vr_workflow_event_read)
-        target_compile_options(vr_workflow_event_read_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        # Dormant V2 jobs read core, explicitly compiled only for synthetic fixture.
-        add_library(vr_v2_workflow_jobs_read STATIC EXCLUDE_FROM_ALL src/services/v2_workflow_jobs_read.c)
-        target_include_directories(vr_v2_workflow_jobs_read PUBLIC include)
-        target_link_libraries(vr_v2_workflow_jobs_read PUBLIC vr_db vr_app)
-        target_compile_options(vr_v2_workflow_jobs_read PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        add_executable(vr_v2_workflow_jobs_read_fixture EXCLUDE_FROM_ALL tests/v2_workflow_jobs_read_fixture.c)
-        target_link_libraries(vr_v2_workflow_jobs_read_fixture PRIVATE vr_v2_workflow_jobs_read)
-        target_compile_options(vr_v2_workflow_jobs_read_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        # Dormant shared WorkflowInfo list/detail read core; fixture only.
-        add_library(vr_v2_workflow_read STATIC EXCLUDE_FROM_ALL src/services/v2_workflow_read.c)
-        target_include_directories(vr_v2_workflow_read PUBLIC include)
-        target_link_libraries(vr_v2_workflow_read PUBLIC vr_db vr_app)
-        target_compile_options(vr_v2_workflow_read PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        add_executable(vr_v2_workflow_read_fixture EXCLUDE_FROM_ALL tests/v2_workflow_read_fixture.c)
-        target_link_libraries(vr_v2_workflow_read_fixture PRIVATE vr_v2_workflow_read)
-        target_compile_options(vr_v2_workflow_read_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        # Dormant native protected four workflow GET controller; no route.
-        add_library(vr_v2_workflow_get_draft STATIC EXCLUDE_FROM_ALL src/services/v2_workflow_get_draft.c)
-        target_link_libraries(vr_v2_workflow_get_draft PRIVATE vr_v2_workflow_read vr_v2_workflow_jobs_read vr_workflow_event_read vr_json)
-        target_compile_options(vr_v2_workflow_get_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        # Dormant workflow-ID cancel reuses the existing task_control mutation only.
-        add_library(vr_v2_workflow_cancel_draft STATIC EXCLUDE_FROM_ALL src/services/v2_workflow_cancel_draft.c)
-        target_link_libraries(vr_v2_workflow_cancel_draft PRIVATE vr_v2_workflow_read vr_services)
-        target_compile_options(vr_v2_workflow_cancel_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        # Dormant native workflow-ID resume core; no production route.
-        add_library(vr_v2_workflow_resume_draft STATIC EXCLUDE_FROM_ALL src/services/v2_workflow_resume_draft.c)
-        target_link_libraries(vr_v2_workflow_resume_draft PRIVATE vr_v2_workflow_read vr_db vr_app)
-        target_compile_options(vr_v2_workflow_resume_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        # Dormant native V2 unknown publication rejection/requeue controller.
-        add_library(vr_v2_publish_unknown_draft STATIC EXCLUDE_FROM_ALL src/services/v2_publish_unknown_draft.c)
-        target_link_libraries(vr_v2_publish_unknown_draft PRIVATE vr_v2_workflow_read vr_db vr_app PkgConfig::ICU_UC)
-        target_compile_options(vr_v2_publish_unknown_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        # Dormant native V2 workflow start, uses the shared V1 transaction and detail projection.
-        option(VR_WITH_V2_WORKFLOW_START_DRAFT "Build noninstallable native V2 workflow start source" OFF)
-        if(VR_WITH_V2_WORKFLOW_START_DRAFT)
-            add_library(vr_v2_workflow_start_draft STATIC EXCLUDE_FROM_ALL src/services/v2_workflow_start_draft.c)
-            target_link_libraries(vr_v2_workflow_start_draft PRIVATE vr_v2_workflow_read vr_services)
-            target_compile_options(vr_v2_workflow_start_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        endif()
-        # Dormant native V2 pause; shares the exact fixture-only WorkflowInfo projection.
-        add_library(vr_v2_workflow_pause_draft STATIC EXCLUDE_FROM_ALL src/services/v2_workflow_pause_draft.c)
-        target_link_libraries(vr_v2_workflow_pause_draft PRIVATE vr_v2_workflow_read vr_services)
-        target_compile_options(vr_v2_workflow_pause_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        # Dormant native V2 external completion/replay, no route activation.
-        add_library(vr_v2_external_complete_draft STATIC EXCLUDE_FROM_ALL src/services/v2_external_complete_draft.c)
-        target_link_libraries(vr_v2_external_complete_draft PRIVATE vr_db vr_app vr_yyjson vr_storage m)
-        target_compile_options(vr_v2_external_complete_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        # Dormant fixed RAG V2 settings owner, no active HTTP/installation.
-        add_library(vr_rag_settings_v2_draft STATIC EXCLUDE_FROM_ALL src/services/rag_settings_v2_draft.c)
-        target_link_libraries(vr_rag_settings_v2_draft PRIVATE vr_db vr_app vr_yyjson)
-        target_compile_options(vr_rag_settings_v2_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        # Dormant V2 telemetry composition, no active HTTP/installation.
-        add_library(vr_v2_telemetry_draft STATIC EXCLUDE_FROM_ALL src/services/v2_telemetry_draft.c)
-        target_link_libraries(vr_v2_telemetry_draft PRIVATE vr_db vr_app vr_yyjson vr_v2_workflow_read vr_v2_workflow_jobs_read vr_workflow_event_read)
-        target_compile_options(vr_v2_telemetry_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # ASR successful response normalization only; no transport/audio.
         add_library(vr_subtitle_asr_success STATIC EXCLUDE_FROM_ALL src/services/subtitle_asr_success.c)
         target_include_directories(vr_subtitle_asr_success PUBLIC include)
@@ -1147,12 +1148,8 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_libraries(vr_render_event_cache_fixture PRIVATE vr_render_event_cache)
         target_compile_options(vr_render_event_cache_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant pure synthetic adaptive subtitle readability.
-        add_library(vr_subtitle_readability STATIC EXCLUDE_FROM_ALL src/services/subtitle_readability.c)
-        target_include_directories(vr_subtitle_readability PUBLIC include)
-        target_link_libraries(vr_subtitle_readability PUBLIC vr_yyjson vr_app PkgConfig::ICU_UC m)
-        target_compile_options(vr_subtitle_readability PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         add_executable(vr_subtitle_readability_fixture EXCLUDE_FROM_ALL tests/subtitle_readability_fixture.c)
-        target_link_libraries(vr_subtitle_readability_fixture PRIVATE vr_subtitle_readability)
+        target_link_libraries(vr_subtitle_readability_fixture PRIVATE vr_services)
         target_compile_options(vr_subtitle_readability_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant virtual Echo metadata only, no output approval/runtime linkage.
         add_library(vr_echo_virtual_metadata STATIC EXCLUDE_FROM_ALL src/services/echo_virtual_metadata.c)
@@ -1557,7 +1554,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_include_directories(vr_sau_import_policy_test PRIVATE include)
     target_link_libraries(vr_sau_import_policy_test PRIVATE vr_yyjson)
     target_compile_options(vr_sau_import_policy_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-    # Synthetic-only canonical equality subset, never used for live credentials.
+    # Canonicalization unit test with synthetic credentials.
     add_executable(vr_sau_canonical_policy_test tests/sau_canonical_policy.c src/services/sau_canonical_policy.c)
     target_include_directories(vr_sau_canonical_policy_test PRIVATE include)
     target_link_libraries(vr_sau_canonical_policy_test PRIVATE vr_yyjson vr_crypto)
@@ -1815,12 +1812,10 @@ endif()
 
 # Dormant optional fixture target; no production linkage or install.
 if(VR_WITH_WHISPER_ZIP_FIXTURE_TEST)
-    find_path(VR_WHISPER_ZIP_INCLUDE_DIR NAMES zip.h REQUIRED)
-    find_library(VR_WHISPER_ZIP_LIBRARY NAMES zip REQUIRED)
     find_package(ZLIB REQUIRED)
     add_executable(vr_whisper_zip_fixture_test tests/whisper_zip_fixture.c src/services/whisper_zip_fixture.c)
-    target_include_directories(vr_whisper_zip_fixture_test PRIVATE include ${VR_WHISPER_ZIP_INCLUDE_DIR})
-    target_link_libraries(vr_whisper_zip_fixture_test PRIVATE ${VR_WHISPER_ZIP_LIBRARY} ZLIB::ZLIB)
+    target_include_directories(vr_whisper_zip_fixture_test PRIVATE include)
+    target_link_libraries(vr_whisper_zip_fixture_test PRIVATE vr_libzip ZLIB::ZLIB)
     target_compile_options(vr_whisper_zip_fixture_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
 endif()
 
@@ -1850,21 +1845,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_sources(videoroll-c PRIVATE src/app/standalone_preflight.c)
     target_include_directories(videoroll-c PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_definitions(videoroll-c PRIVATE VR_HAVE_SQLX_MANIFEST=1)
-    add_library(vr_storage_v2_controller_draft STATIC EXCLUDE_FROM_ALL src/services/storage_v2_controller_draft.c)
-    target_link_libraries(vr_storage_v2_controller_draft PRIVATE vr_services vr_yyjson)
-    target_compile_options(vr_storage_v2_controller_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    add_library(vr_playout_v2_links_draft STATIC EXCLUDE_FROM_ALL src/services/playout_v2_links_draft.c)
-    target_link_libraries(vr_playout_v2_links_draft PRIVATE vr_services)
-    target_compile_options(vr_playout_v2_links_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    add_library(vr_assets_v2_draft STATIC EXCLUDE_FROM_ALL src/services/assets_v2_draft.c)
-    target_link_libraries(vr_assets_v2_draft PRIVATE vr_services)
-    target_compile_options(vr_assets_v2_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    add_library(vr_http STATIC src/http/server.c src/http/realtime.c src/http/dictionary_http_stream.c
+    add_library(vr_http STATIC src/http/server.c src/http/realtime.c src/http/dictionary_http_stream.c src/http/model_upload_stream.c
         src/services/realtime_contract.c src/services/realtime_clock_contract.c src/services/realtime_login_read.c)
-    option(VR_WITH_MODEL_PROXY_PROVIDER_TESTS "Enable direct-only authenticated Hugging Face diagnostic GET" OFF)
+    option(VR_WITH_MODEL_PROXY_PROVIDER_TESTS "Build the offline model proxy diagnostic fixture" OFF)
     if(VR_WITH_MODEL_PROXY_PROVIDER_TESTS)
-        set_property(SOURCE src/services/subtitle_model_proxy_execution.c src/services/subtitle_remote_models.c
-            APPEND PROPERTY COMPILE_DEFINITIONS VR_WITH_MODEL_PROXY_PROVIDER_TESTS)
         add_executable(vr_model_proxy_direct_gate_test EXCLUDE_FROM_ALL tests/model_proxy_direct_gate.c)
         target_link_libraries(vr_model_proxy_direct_gate_test PRIVATE vr_services)
         target_compile_options(vr_model_proxy_direct_gate_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
@@ -1873,8 +1857,8 @@ if(VR_WITH_BACKEND_LIBRARIES)
     if(VR_WITH_TRANSLATE_PROVIDER_TESTS)
         target_compile_definitions(vr_http PRIVATE VR_WITH_TRANSLATE_PROVIDER_TESTS)
     endif()
-    option(VR_WITH_EMBEDDING_PROVIDER_TESTS "Enable remote embedding diagnostics" OFF)
-    option(VR_WITH_KNOWLEDGE_WRITES "Enable authenticated remote knowledge writes" OFF)
+    option(VR_WITH_EMBEDDING_PROVIDER_TESTS "Enable authenticated embedding diagnostics" OFF)
+    option(VR_WITH_KNOWLEDGE_WRITES "Enable authenticated knowledge writes" OFF)
     if(VR_WITH_KNOWLEDGE_WRITES)
         target_sources(vr_services PRIVATE src/services/knowledge_http.c)
         target_compile_definitions(vr_http PRIVATE VR_WITH_KNOWLEDGE_WRITES)
@@ -1891,7 +1875,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     if(VR_WITH_EMBEDDING_PROVIDER_TESTS)
         target_compile_definitions(vr_http PRIVATE VR_WITH_EMBEDDING_PROVIDER_TESTS)
     endif()
-    option(VR_WITH_ASR_PROVIDER_TESTS "Enable authenticated ASR diagnostic requests" OFF)
+    option(VR_WITH_ASR_PROVIDER_TESTS "Enable authenticated ASR diagnostic requests" ON)
     if(VR_WITH_ASR_PROVIDER_TESTS)
         pkg_check_modules(ASR_MEDIA REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil)
         target_sources(vr_services PRIVATE src/services/subtitle_asr_success.c)
@@ -1914,6 +1898,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
     target_compile_definitions(videoroll-c PRIVATE VR_HAVE_BACKEND_LIBRARIES)
+    target_sources(vr_http PRIVATE src/app/download_worker.c src/app/background_worker.c)
     target_link_libraries(videoroll-c PRIVATE vr_http)
     if(VR_WITH_ASR_PROVIDER_TESTS AND VR_WITH_EMBEDDING_PROVIDER_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(asr-offline EXCLUDE_FROM_ALL src/main.c tests/asr_mock_wire.c)
@@ -1949,63 +1934,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_library(vr_system_overview_draft STATIC EXCLUDE_FROM_ALL src/services/system_overview_draft.c)
     target_link_libraries(vr_system_overview_draft PRIVATE vr_services Threads::Threads)
     target_compile_options(vr_system_overview_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    # Dormant native V2 TaskInfo; no normal or installed target links it.
-    option(VR_WITH_V2_TASK_INFO_DRAFT "Build noninstallable native V2 TaskInfo source" OFF)
-    if(VR_WITH_V2_TASK_INFO_DRAFT)
-        add_library(vr_v2_task_info_draft STATIC EXCLUDE_FROM_ALL src/services/v2_task_info_draft.c)
-        target_link_libraries(vr_v2_task_info_draft PRIVATE vr_db vr_app)
-        target_compile_options(vr_v2_task_info_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    endif()
-    # Dormant native V2 auto intake uses the existing gated TaskInfo/WorkflowInfo read targets.
-    option(VR_WITH_V2_AUTO_YOUTUBE_DRAFT "Build noninstallable native V2 YouTube import source" OFF)
-    if(VR_WITH_V2_AUTO_YOUTUBE_DRAFT AND VR_WITH_V2_TASK_INFO_DRAFT AND TARGET vr_v2_workflow_read)
-        add_library(vr_v2_auto_youtube_draft STATIC EXCLUDE_FROM_ALL src/services/v2_auto_youtube_draft.c)
-        target_link_libraries(vr_v2_auto_youtube_draft PRIVATE vr_v2_task_info_draft vr_v2_workflow_read vr_services)
-        target_compile_options(vr_v2_auto_youtube_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    endif()
-    # Dormant native V2 worker list; no normal or installed target links it.
-    option(VR_WITH_V2_RENDER_WORKERS_DRAFT "Build noninstallable native V2 render worker listing source" OFF)
-    if(VR_WITH_V2_RENDER_WORKERS_DRAFT)
-        add_library(vr_v2_render_workers_draft STATIC EXCLUDE_FROM_ALL src/services/v2_render_workers_draft.c)
-        target_link_libraries(vr_v2_render_workers_draft PRIVATE vr_db vr_app)
-        target_compile_options(vr_v2_render_workers_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    endif()
-    # Dormant native V2 render enrollment; no trusted mint or route.
-    option(VR_WITH_V2_RENDER_ENROLLMENT_DRAFT "Build noninstallable native V2 render enrollment source" OFF)
-    if(VR_WITH_V2_RENDER_ENROLLMENT_DRAFT)
-        add_library(vr_v2_render_enrollment_draft STATIC EXCLUDE_FROM_ALL src/services/v2_render_enrollment_draft.c)
-        target_link_libraries(vr_v2_render_enrollment_draft PRIVATE vr_services)
-        target_compile_options(vr_v2_render_enrollment_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    endif()
-    # Dormant raw native asset upload uses the existing typed read projections.
-    option(VR_WITH_V2_RAW_ASSET_UPLOAD_DRAFT "Build noninstallable native V2 raw artifact upload source" OFF)
-    if(VR_WITH_V2_RAW_ASSET_UPLOAD_DRAFT AND VR_WITH_V2_TASK_INFO_DRAFT)
-        target_compile_definitions(vr_storage PRIVATE VR_WITH_V2_RAW_ASSET_UPLOAD_DRAFT=1)
-        add_library(vr_v2_raw_asset_upload_draft STATIC EXCLUDE_FROM_ALL src/services/v2_raw_asset_upload_draft.c)
-        target_link_libraries(vr_v2_raw_asset_upload_draft PRIVATE vr_v2_task_info_draft vr_assets_v2_draft vr_services)
-        target_compile_options(vr_v2_raw_asset_upload_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    endif()
-    # Dormant native V2 YouTube Source reads; separate from original V1 DTO.
-    add_library(vr_v2_youtube_sources_draft STATIC EXCLUDE_FROM_ALL src/services/v2_youtube_sources_draft.c)
-    target_link_libraries(vr_v2_youtube_sources_draft PRIVATE vr_services)
-    target_compile_options(vr_v2_youtube_sources_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    # Dormant native V2 source mutations; exact native projection dependency.
-    add_library(vr_v2_youtube_source_mutation_draft STATIC EXCLUDE_FROM_ALL src/services/v2_youtube_source_mutation_draft.c)
-    target_link_libraries(vr_v2_youtube_source_mutation_draft PRIVATE vr_v2_youtube_sources_draft vr_services vr_yyjson)
-    target_compile_options(vr_v2_youtube_source_mutation_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    # Dormant protected V2 RAG catalog; independent from V1 knowledge.
-    add_library(vr_v2_rag_catalog_draft STATIC EXCLUDE_FROM_ALL src/services/v2_rag_catalog_draft.c
-        src/services/rag_lexical_score.c src/services/rag_synthetic_rank.c)
-    target_link_libraries(vr_v2_rag_catalog_draft PRIVATE vr_services)
-    target_compile_options(vr_v2_rag_catalog_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-ffp-contract=off>)
-    # Dormant native V2 RAG embedding preview. No production route or wire owner.
-    add_library(vr_v2_rag_embedding_draft STATIC EXCLUDE_FROM_ALL src/services/v2_rag_embedding_draft.c)
-    target_link_libraries(vr_v2_rag_embedding_draft PRIVATE vr_services)
-    target_compile_options(vr_v2_rag_embedding_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-ffp-contract=off>)
-    # Dormant protected native V2 settings list and read (no mutation).
-    add_library(vr_v2_settings_read_draft STATIC EXCLUDE_FROM_ALL src/services/v2_settings_read_draft.c)
-    target_link_libraries(vr_v2_settings_read_draft PRIVATE vr_services)
-    target_compile_options(vr_v2_settings_read_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Same HTTP/auth/DB dispatch, private fixture providers replace only the
     # live runtime object at link time. Not built or installed by default.
     add_executable(vr_system_resource_http_fixture EXCLUDE_FROM_ALL src/main.c src/services/system_resource_runtime.c)
@@ -2018,4 +1946,9 @@ target_compile_options(videoroll-c PRIVATE
 
 if(NOT VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK)
     install(TARGETS videoroll-c RUNTIME DESTINATION bin)
+    if(TARGET videoroll-c-inference)
+        install(TARGETS videoroll-c-inference RUNTIME DESTINATION bin)
+        install(FILES ../../scripts/native/cuda_asr.py ../../scripts/native/gpu_cooperative.py
+            DESTINATION bin/scripts/native)
+    endif()
 endif()

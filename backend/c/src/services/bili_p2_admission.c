@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/bili_p2_admission.h"
+#include "bili_p2_owner.h"
+#include "bili_p2_stale.h"
 #include "videoroll/agent_verification.h"
 #include "videoroll/management.h"
 #include "videoroll/storage.h"
@@ -314,9 +316,39 @@ static bool historical_reply(char **out,const char *pub,const char *dub,int64_t 
     if(n<=0||(size_t)n>=sizeof(buf))return false;
     *out=strdup(buf);return *out!=NULL;
 }
+typedef struct {
+    int64_t aid,cid,size;
+    char bvid[33],key[1025],sha[65],recovery[37];
+    yyjson_val *recorded_proof;
+} historical_p2_source;
+static bool historical_enabled(void){
+    return env_mode("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY",false)&&
+        env_mode("VIDEOROLL_V2_RENDER_MANAGEMENT_NATIVE",true)&&
+        !env_mode("VIDEOROLL_V2_ALLOW_V1_RENDER_CONTROL",true);
+}
+bool vr_bili_p2_reconcile_historical_stale(vr_db_pool *db, const vr_config *cfg,
+                                           unsigned long *changed, vr_error *err){
+    if(!db||!cfg||!changed)return false;
+    *changed=0;
+    if(!cfg->native_bilibili_allowed||!historical_enabled()){
+        vr_error_set(err,VR_ERROR_CONFLICT,"historical P2 recovery disabled");
+        return false;
+    }
+    vr_db_transaction *tx=NULL;
+    unsigned long count=0;
+    if(!vr_db_transaction_begin(db,&tx,err))return false;
+    if(!command(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,false,err)||
+       !vr_bili_p2_expire_claims(tx,true,&count,err)){
+        vr_db_transaction_rollback(tx);
+        return false;
+    }
+    if(!vr_db_transaction_commit(tx,err))return false;
+    *changed=count;
+    return true;
+}
 static int historical_admit(vr_db_transaction *tx,const char *task,const char *pub,const char *dub,
                             yyjson_val *request_title,const atomic_bool *cancel,char **response,
-                            bool *commit,vr_error *err){
+                            bool *commit,historical_p2_source *source,vr_error *err){
     vr_db_result *r=NULL;yyjson_doc *p_response=NULL,*p_meta=NULL,*d_output=NULL,*r_result=NULL,*prior=NULL;
     char bvid[33],aid_text[32],cid_text[32],size_text[32],render[37],recovery[37],asset[37],op[80],title[321],pref[128];
     const char *key=NULL,*sha=NULL;char *meta_copy=NULL;int64_t aid=0,cid=0,size=0,found_aid=0;bool yes=false;
@@ -401,6 +433,17 @@ static int historical_admit(vr_db_transaction *tx,const char *task,const char *p
     vr_db_result_free(r);r=NULL;
     if(depth_ok(meta_copy,meta_length))p_meta=yyjson_read(meta_copy,meta_length,0);
     if(!p_meta)goto done;
+    if(source){
+        if(strlen(key)>=sizeof(source->key)||!historical_proof(source->recorded_proof,pub,dub,recovery,aid,cid,bvid,key,sha,size)){
+            status=fail(err,409,"conflict: historical P2 source evidence changed");goto done;
+        }
+        source->aid=aid;source->cid=cid;source->size=size;
+        memcpy(source->bvid,bvid,strlen(bvid)+1U);
+        memcpy(source->key,key,strlen(key)+1U);
+        memcpy(source->sha,sha,sizeof(source->sha));
+        memcpy(source->recovery,recovery,sizeof(source->recovery));
+        status=200;goto done;
+    }
     if(!command(tx,"SELECT pg_advisory_xact_lock($1::bigint)",1,(const char *const[]){aid_text},false,err))goto done;
     if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM vr2_bilibili_p2_appends WHERE aid=$1::bigint AND publish_job_id<>$2::uuid)",2,(const char *const[]){aid_text,pub},&yes,err))goto done;
     if(yes){status=fail(err,409,"conflict: another P2 intent owns the archive");goto done;}
@@ -460,10 +503,9 @@ int vr_bili_p2_admit(vr_db_pool *db,const vr_config *cfg,const char *task,const 
     if(!found){status=fail(err,409,"conflict: native Bilibili publishing disabled");goto done;}
     if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE id=$1::uuid AND task_id=$2::uuid) AND NOT EXISTS(SELECT 1 FROM vr2_jobs WHERE id=$1::uuid AND task_id=$2::uuid AND stage='publish')",2,p,&found,err))goto done;
     if(found){
-        bool enabled=env_mode("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY",false)&&env_mode("VIDEOROLL_V2_RENDER_MANAGEMENT_NATIVE",true)&&!env_mode("VIDEOROLL_V2_ALLOW_V1_RENDER_CONTROL",true);
-        if(!enabled){status=fail(err,409,"conflict: historical append requires native-only mode after legacy drain");goto done;}
+        if(!historical_enabled()){status=fail(err,409,"conflict: historical append requires native-only mode after legacy drain");goto done;}
         bool commit=false;
-        status=historical_admit(tx,task,pub,dub,title_value,cancel,response,&commit,err);
+        status=historical_admit(tx,task,pub,dub,title_value,cancel,response,&commit,NULL,err);
         if(status==200&&commit){
             if(!vr_db_transaction_commit(tx,err)){tx=NULL;status=500;goto done;}
             tx=NULL;
@@ -548,17 +590,9 @@ done:
 #define P2_UTC(expr) "(to_char((" expr ") AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') ||" \
     " CASE WHEN " P2_US(expr) "='000000' THEN '' WHEN right(" P2_US(expr) ",3)='000' THEN '.'||left(" P2_US(expr) ",3)" \
     " ELSE '.'||" P2_US(expr) " END ||'Z')"
-int vr_bili_p2_read(vr_db_pool *db,const char *task,const char *pub,
-    const atomic_bool *cancel,char **response,vr_error *err){
-    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
-    *response=NULL;vr_error_clear(err);int status=500;
-    bool visible=false;const char *t[]={task},*p[]={pub,task};
-    if(cancel&&atomic_load(cancel))goto done;
-    if(!vr_db_transaction_begin(db,&tx,err)||
-       !command(tx,"SET TRANSACTION READ ONLY",0,NULL,false,err)||
-       !command(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,false,err))goto done;
-    if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1::uuid)",1,t,&visible,err))goto done;
-    if(!visible){status=fail(err,404,"resource not found: task not found");goto done;}
+static int append_record(vr_db_transaction *tx,const char *task,const char *pub,
+    char **response,vr_error *err){
+    vr_db_result *r=NULL;int status=500;const char *p[]={pub,task};
     if(!query(tx,
       "WITH record AS (SELECT jsonb_build_object('publish_job_id',a.publish_job_id,'task_id',a.task_id,"
       " 'dubbing_job_id',CASE WHEN o.runtime_engine='rust-historical-p2-append'"
@@ -576,11 +610,213 @@ int vr_bili_p2_read(vr_db_pool *db,const char *task,const char *pub,
     size_t n=0;const char *body=vr_db_result_value(r,0,0,&n);
     if(!body||n>2U*1024U*1024U||!(*response=malloc(n+1U)))goto done;
     memcpy(*response,body,n);(*response)[n]=0;
-    if(cancel&&atomic_load(cancel))goto done;
     status=200;
+done:
+    vr_db_result_free(r);
+    return status;
+}
+int vr_bili_p2_read(vr_db_pool *db,const char *task,const char *pub,
+    const atomic_bool *cancel,char **response,vr_error *err){
+    vr_db_transaction *tx=NULL;bool visible=false;
+    *response=NULL;vr_error_clear(err);int status=500;
+    if(cancel&&atomic_load(cancel))goto done;
+    if(!vr_db_transaction_begin(db,&tx,err)||
+       !command(tx,"SET TRANSACTION READ ONLY",0,NULL,false,err)||
+       !command(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,false,err))goto done;
+    if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1::uuid)",1,&task,&visible,err))goto done;
+    if(!visible){status=fail(err,404,"resource not found: task not found");goto done;}
+    status=append_record(tx,task,pub,response,err);
+    if(cancel&&atomic_load(cancel))status=500;
 done:
     if(status!=200){free(*response);*response=NULL;}
     if(status==500)vr_error_set(err,VR_ERROR_INTERNAL,"internal server error");
-    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
+    if(tx)vr_db_transaction_rollback(tx);
     return status;
+}
+static bool resolve_fields(yyjson_val *root,bool *published,yyjson_val **evidence){
+    yyjson_val *decision=NULL;*evidence=NULL;
+    if(yyjson_is_obj(root)){
+        size_t i,n;yyjson_val *k,*v;
+        yyjson_obj_foreach(root,i,n,k,v){
+            if(yyjson_equals_str(k,"published")){if(decision)return false;decision=v;}
+            else if(yyjson_equals_str(k,"evidence")){if(*evidence)return false;*evidence=v;}
+            else return false;
+        }
+    }else if(yyjson_is_arr(root)&&yyjson_arr_size(root)==2U){
+        decision=yyjson_arr_get(root,0);*evidence=yyjson_arr_get(root,1);
+    }
+    if(!yyjson_is_bool(decision)||!yyjson_is_str(*evidence))return false;
+    *published=yyjson_get_bool(decision);return true;
+}
+static bool resolve_evidence(yyjson_val *field){
+    const char *s=yyjson_get_str(field);size_t n=yyjson_get_len(field),start,trimmed;
+    if(!s||n>4096U*4U||memchr(s,0,n)||!vr_management_trim_unicode_space(s,n,&start,&trimmed))return false;
+    size_t total=0,active=0;
+    for(size_t i=0;i<n;i++){
+        if(((unsigned char)s[i]&0xc0U)==0x80U)continue;
+        if(++total>4096U)return false;
+        if(i>=start&&i-start<trimmed)active++;
+    }
+    return active>=20U;
+}
+static int historical_resolution_source(vr_db_transaction *tx,const vr_config *cfg,const char *task,const char *pub,
+    vr_db_result *row,const atomic_bool *cancel,historical_p2_source *source,vr_error *err){
+    if(!historical_enabled())
+        return fail(err,409,"conflict: historical append disabled");
+    yyjson_doc *proof=historical_doc(row,6,false);
+    char dub[37];bool unused_commit=false;
+    source->recorded_proof=proof?yyjson_doc_get_root(proof):NULL;
+    int status=409;
+    if(!historical_uuid(yyjson_obj_get(source->recorded_proof,"historical_dubbing_id"),dub))
+        status=fail(err,409,"conflict: historical dubbing proof invalid");
+    else
+        status=historical_admit(tx,task,pub,dub,NULL,cancel,NULL,&unused_commit,source,err);
+    yyjson_doc_free(proof);source->recorded_proof=NULL;
+    if(status!=200)return status;
+    int64_t aid=0;
+    if(!integer(row,3,&aid)||source->aid!=aid||!col(row,4,source->recovery)||!col(row,5,source->key))
+        return fail(err,409,"conflict: historical P2 source evidence changed");
+    uint64_t size=0,initial=0;char sha[65];
+    int fd=vr_storage_open_file(cfg->storage_root,source->key,&initial,err);
+    if(fd<0)return fail(err,409,"conflict: historical P2 bytes unavailable");
+    bool ok=initial==(uint64_t)source->size&&
+        vr_storage_fd_sha256_controlled(fd,sha,&size,p2_hash_active,(void *)cancel,err)&&
+        size==initial&&!strcmp(sha,source->sha);
+    (void)close(fd);
+    if(cancel&&atomic_load(cancel))return fail(err,503,"P2 resolution interrupted");
+    return ok?200:fail(err,409,"conflict: historical P2 bytes changed");
+}
+static int native_resolution_owner(vr_db_pool *db,vr_db_transaction *tx,const vr_config *cfg,
+    const char *task,const char *pub,int64_t aid,int64_t cid,const atomic_bool *cancel,vr_error *err){
+    vr_db_result *r=NULL,*legacy=NULL;yyjson_doc *receipt_doc=NULL,*direct_doc=NULL;int status=500;
+    char account[37],original[37];const char *account_id=NULL,*fingerprint=NULL,*binding=NULL;
+    if(!query(tx,"SELECT CASE WHEN octet_length(j.result::text)<=2097152 THEN j.result::text END,"
+       " CASE WHEN octet_length(w.configuration::text)<=2097152 THEN COALESCE(w.configuration->'bilibili_direct_v1','null'::jsonb)::text END"
+       " FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id AND w.task_id=j.task_id"
+       " WHERE j.id=$1::uuid AND j.task_id=$2::uuid AND j.stage='publish' AND j.state='succeeded'",
+       2,(const char *const[]){pub,task},&r,err))goto done;
+    if(!vr_db_result_rows(r)){status=fail(err,409,"conflict: confirmed native archive receipt missing");goto done;}
+    receipt_doc=historical_doc(r,0,false);direct_doc=historical_doc(r,1,false);
+    int64_t receipt_aid=0;
+    status=receipt(receipt_doc,&receipt_aid,err);if(status!=200)goto done;
+    if(receipt_aid!=aid){status=fail(err,409,"conflict: confirmed native archive identity changed");goto done;}
+    status=500;
+    if(!direct_doc)goto done;
+    yyjson_val *direct=yyjson_doc_get_root(direct_doc),*confirmed=yyjson_doc_get_root(receipt_doc);
+    if(!yyjson_is_null(direct)){
+        yyjson_val *id=yyjson_obj_get(direct,"account_id");
+        if(id&&!yyjson_is_null(id)){
+            if(!historical_uuid(id,account)){status=fail(err,409,"conflict: invalid original account identity");goto done;}
+            account_id=account;yyjson_val *fp=yyjson_obj_get(direct,"cookie_fingerprint");
+            fingerprint=historical_identity(fp);
+            if(!fingerprint||yyjson_get_len(fp)!=64U||!historical_hash(fingerprint)){
+                status=fail(err,409,"conflict: original account credential fingerprint missing");goto done;
+            }
+        }
+        if(!historical_uuid(yyjson_obj_get(direct,"publish_job_id"),original)){
+            status=fail(err,409,"conflict: original publish job identity missing");goto done;
+        }
+        const char *bvid=historical_identity(yyjson_obj_get(confirmed,"bvid"));
+        if(!bvid||strlen(bvid)!=yyjson_get_len(yyjson_obj_get(confirmed,"bvid")))goto done;
+        if(!query(tx,"SELECT account_id IS NOT DISTINCT FROM $4::uuid FROM publish_jobs"
+            " WHERE id=$1::uuid AND task_id=$2::uuid AND state::text='published' AND bvid=$3::text FOR SHARE",
+            4,(const char *const[]){original,task,bvid,account_id},&legacy,err))goto done;
+        if(vr_db_result_rows(legacy)!=1U||!col(legacy,0,"t")){
+            status=fail(err,409,"conflict: original publish account or archive identity changed");goto done;
+        }
+    }
+    yyjson_val *bound=yyjson_obj_get(confirmed,"publication_binding");
+    if(bound){
+        yyjson_val *id=yyjson_obj_get(bound,"account_id"),*sha=yyjson_obj_get(bound,"credential_sha256");
+        binding=historical_identity(sha);
+        if(!yyjson_is_obj(bound)||yyjson_obj_size(bound)!=2U||
+           !(account_id?same_string(id,account_id):yyjson_is_null(id))||
+           !binding||yyjson_get_len(sha)!=64U||!historical_hash(binding)){
+            status=fail(err,409,"conflict: confirmed archive credential binding is invalid");goto done;
+        }
+    }
+    status=vr_bili_p2_owner_matches(db,tx,cfg,aid,cid,0,NULL,account_id,fingerprint,binding,cancel,err);
+done:
+    vr_db_result_free(r);vr_db_result_free(legacy);
+    yyjson_doc_free(receipt_doc);yyjson_doc_free(direct_doc);return status;
+}
+int vr_bili_p2_resolve(vr_db_pool *db,const vr_config *cfg,const char *task,const char *pub,
+    const char *raw,size_t length,const atomic_bool *cancel,char **response,bool *plain_error,vr_error *err){
+    *response=NULL;*plain_error=false;vr_error_clear(err);
+    int status=500;bool published=false,visible=false;
+    yyjson_doc *body=NULL;yyjson_val *evidence=NULL;
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL,*locked=NULL;
+    const char *p[]={pub,task};
+    if(!raw||!length||length>BODY_LIMIT||!depth_ok(raw,length)||!(body=yyjson_read(raw,length,0))){
+        *plain_error=true;status=fail(err,400,"Failed to parse the request body as JSON");goto done;
+    }
+    if(!resolve_fields(yyjson_doc_get_root(body),&published,&evidence)){
+        *plain_error=true;status=fail(err,422,"Failed to deserialize the JSON body into the target type");goto done;
+    }
+    if(cancel&&atomic_load(cancel)){status=fail(err,503,"P2 resolution interrupted");goto done;}
+    if(!vr_db_transaction_begin(db,&tx,err)||
+       !command(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,false,err))goto done;
+    if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=$1::uuid AND (t.runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id)))",1,&task,&visible,err))goto done;
+    if(!visible){status=fail(err,404,"resource not found: V2 task not found");goto done;}
+    if(!resolve_evidence(evidence)){status=fail(err,400,"invalid input: P2 resolution requires 20–4096 characters of evidence");goto done;}
+    if(!query(tx,"SELECT p2_state,runtime_engine,p2_uploaded_cid,p2_aid,p2_dubbing_job_id::text,p2_output_video_key,"
+       " CASE WHEN runtime_engine='rust-historical-p2-append' AND octet_length(request_json::text)<=2097152 THEN request_json::text END,"
+       " xmin::text,workflow_id::text"
+       " FROM operation_inbox"
+       " WHERE id=$1::uuid AND task_id=$2::uuid AND p2_state IS NOT NULL AND"
+       " ((runtime_engine='rust-v2' AND stage='publish') OR runtime_engine='rust-historical-p2-append')",2,p,&r,err))goto done;
+    if(!vr_db_result_rows(r)){status=fail(err,404,"resource not found: P2 append not found");goto done;}
+    if(!col(r,0,"unknown")){status=fail(err,409,"conflict: only unknown P2 outcome can be manually resolved");goto done;}
+    bool historical=col(r,1,"rust-historical-p2-append");historical_p2_source source={0};
+    if(historical&&!published){
+        status=fail(err,409,"conflict: historical unknown P2 requires verified owner-side publication; failed replay remains disabled");goto done;
+    }
+    int64_t cid=0,aid=0;
+    if(published&&(!integer(r,2,&cid)||cid<=0||!integer(r,3,&aid)||aid<=0)){
+        status=fail(err,409,"conflict: P2 CID or archive identity unavailable; cannot prove publication");goto done;
+    }
+    if(historical){
+        /* Keep the historical admission lock order: task and source proof,
+         * then intent. Reject an intent that changed during source validation. */
+        status=historical_resolution_source(tx,cfg,task,pub,r,cancel,&source,err);
+        if(status!=200)goto done;
+        if(cid==source.cid){status=fail(err,409,"conflict: historical P2 CID duplicates P1");goto done;}
+        status=500;
+    }else if(published){
+        /* The native scheduler locks workflow before its operation row. */
+        const char *workflow=vr_db_result_value(r,0,8,NULL);
+        if(!workflow){status=fail(err,409,"conflict: confirmed native archive receipt missing");goto done;}
+        if(!query(tx,"SELECT id FROM vr2_workflows WHERE id=$1::uuid AND task_id=$2::uuid FOR SHARE",2,
+           (const char *const[]){workflow,task},&locked,err))goto done;
+        if(vr_db_result_rows(locked)!=1U){status=fail(err,409,"conflict: confirmed native archive receipt missing");goto done;}
+        vr_db_result_free(locked);locked=NULL;
+    }
+    const char *version=vr_db_result_value(r,0,7,NULL);
+    if(!version||!query(tx,"SELECT id FROM operation_inbox WHERE id=$1::uuid AND task_id=$2::uuid"
+       " AND p2_state='unknown' AND xmin::text=$3::text FOR UPDATE",3,(const char *const[]){pub,task,version},&locked,err))goto done;
+    if(vr_db_result_rows(locked)!=1U){status=fail(err,409,"conflict: P2 resolution was concurrently modified");goto done;}
+    if(published){
+        status=historical?vr_bili_p2_owner_matches(db,tx,cfg,aid,cid,source.cid,source.bvid,NULL,NULL,NULL,cancel,err):
+            native_resolution_owner(db,tx,cfg,task,pub,aid,cid,cancel,err);
+        if(status!=200)goto done;
+        status=500;
+    }
+    if(cancel&&atomic_load(cancel)){status=fail(err,503,"P2 resolution interrupted");goto done;}
+    const char *change[]={pub,task,yyjson_get_str(evidence),published?"published":"failed"};
+    if(!command(tx,"UPDATE operation_inbox SET p2_state=$4::text,p2_operator_evidence=$3::text,"
+       " p2_finished_at=now(),p2_last_error=NULL,updated_at=now()"
+       " WHERE id=$1::uuid AND task_id=$2::uuid AND p2_state='unknown'",4,change,true,err))goto done;
+    /* Hold the intent lock through ref deletion. A fresh admission cannot
+     * install its ref until it can see this outcome and take the row lock. */
+    if(!command(tx,"DELETE FROM storage_object_refs WHERE owner_type=$1::text AND owner_id=$2::uuid",
+       2,(const char *const[]){OWNER,pub},false,err))goto done;
+    status=append_record(tx,task,pub,response,err);
+    if(status!=200)goto done;
+    bool committed=vr_db_transaction_commit(tx,err);tx=NULL;
+    if(!committed)status=500;
+done:
+    if(status!=200){free(*response);*response=NULL;}
+    if(status==500)vr_error_set(err,VR_ERROR_INTERNAL,"internal server error");
+    vr_db_result_free(locked);vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
+    yyjson_doc_free(body);return status;
 }

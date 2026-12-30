@@ -27,11 +27,11 @@ static bool trim_word(const vr_semantic_word *w,size_t *lo,size_t *hi,bool *asci
     return true;
 }
 static bool qualify(const vr_semantic_word *w,size_t n){
-    if(n>VR_SEMANTIC_MAX_WORDS||(!w&&n))return false;
+    if(n>VR_SEMANTIC_MAX_TIMELINE_WORDS||(!w&&n))return false;
     for(size_t i=0;i<n;i++){
         size_t lo,hi;bool ascii;
         if(!isfinite(w[i].start)||!isfinite(w[i].end)||w[i].start<0||w[i].end<=w[i].start||
-           w[i].end>65536||(i&&w[i].start<w[i-1].start)||
+           w[i].end>172800||(i&&w[i].start<w[i-1].start)||
            (w[i].has_probability&&(!isfinite(w[i].probability)||fabs(w[i].probability)>2))||
            !trim_word(&w[i],&lo,&hi,&ascii))return false;
     }
@@ -76,7 +76,7 @@ static void describe(const vr_semantic_word *w,size_t n,vr_semantic_description 
     o->has_confidence=k>0;o->confidence=k?round(fmin(1.,fmax(0.,sum/(double)k))*10000.)/10000.:0;
 }
 bool vr_semantic_describe(const vr_semantic_word *w,size_t n,vr_semantic_description *o){
-    if(!o||!qualify(w,n))return false;
+    if(!o||n>VR_SEMANTIC_MAX_WORDS||!qualify(w,n))return false;
     describe(w,n,o);return true;
 }
 static bool fits(const vr_semantic_word *w,size_t n,double hard,size_t max_chars){
@@ -102,7 +102,7 @@ static void emit(vr_semantic_span *g,size_t *n,size_t lo,size_t hi){
 static bool mergeable(const vr_semantic_word *w,vr_semantic_span a,vr_semantic_span b,double hard,size_t max_chars){
     return w[b.lo].start-w[a.hi-1].end<0.7&&fits(w+a.lo,b.hi-a.lo,hard,max_chars);
 }
-bool vr_semantic_groups(const vr_semantic_word *w,size_t n,double hard,size_t max_chars,vr_semantic_span g[VR_SEMANTIC_MAX_WORDS],size_t *count){
+bool vr_semantic_groups(const vr_semantic_word *w,size_t n,double hard,size_t max_chars,vr_semantic_span *g,size_t *count){
     if(!g||!count||!qualify(w,n)||!isfinite(hard)||hard<1||hard>30||max_chars<10||max_chars>500)return false;
     *count=0;size_t lo=0;
     for(size_t at=0;at<n;at++){
@@ -124,22 +124,24 @@ bool vr_semantic_groups(const vr_semantic_word *w,size_t n,double hard,size_t ma
         }
     }
     if(lo<n)emit(g,count,lo,n);
-    size_t i=0;
-    while(i<*count){
-        vr_semantic_span a=g[i];vr_semantic_description o;describe(w+a.lo,a.hi-a.lo,&o);
-        bool tiny=!o.terminal&&(duration(w+a.lo,a.hi-a.lo)<1.1||o.nonwhite<=8||a.hi-a.lo==1);
-        if(tiny){
-            if(i+1<*count&&mergeable(w,a,g[i+1],hard,max_chars)){
-                g[i].hi=g[i+1].hi;memmove(g+i+1,g+i+2,(*count-i-2)*sizeof(*g));--*count;continue;
+    /* Compact in place. Retry the combined span at the same logical
+     * position without moving the unread tail after each merge. */
+    size_t total=*count,used=0;
+    for(size_t read=0;read<total;){
+        vr_semantic_span a=g[read++];
+        for(;;){
+            vr_semantic_description o;describe(w+a.lo,a.hi-a.lo,&o);
+            if(o.terminal||(duration(w+a.lo,a.hi-a.lo)>=1.1&&o.nonwhite>8&&a.hi-a.lo>1))break;
+            if(read<total&&mergeable(w,a,g[read],hard,max_chars)){
+                a.hi=g[read++].hi;continue;
             }
-            if(i>0){
-                vr_semantic_span p=g[i-1];describe(w+p.lo,p.hi-p.lo,&o);
-                if(!o.terminal&&mergeable(w,p,a,hard,max_chars)){
-                    g[i-1].hi=a.hi;memmove(g+i,g+i+1,(*count-i-1)*sizeof(*g));--*count;--i;continue;
-                }
-            }
+            if(!used)break;
+            vr_semantic_span p=g[used-1];describe(w+p.lo,p.hi-p.lo,&o);
+            if(o.terminal||!mergeable(w,p,a,hard,max_chars))break;
+            a.lo=p.lo;--used;
         }
-        ++i;
+        g[used++]=a;
     }
+    *count=used;
     return true;
 }

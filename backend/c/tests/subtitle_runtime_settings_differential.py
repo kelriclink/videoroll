@@ -37,6 +37,11 @@ def main():
             linked=root/"fixture-link"
             linked.symlink_to(fake_bridge)
             absent=root/"missing"
+            # The C backend checks its own bundled executable and runtime library.
+            ov=root/"openvino"
+            lib=ov/"runtime/lib/intel64/libopenvino_genai_c.so"
+            lib.parent.mkdir(parents=True)
+            lib.touch()
             cases=[None,{},[],{"default_engine":"faster-whisper","default_model":"old"},
                {"default_engine":"external-whisper","openvino_device":" GPU.0　","openvino_num_beams":6,
                 "openvino_max_new_tokens":1234,"openvino_vad_enabled":False,"openvino_vad_threshold":.7,
@@ -63,6 +68,7 @@ def main():
             ]
             total=0
             for vi,(extra,mask,openvino,cuda) in enumerate(variants):
+                extra["VIDEOROLL_V2_OPENVINO_RUNTIME"]=str(ov if openvino else absent)
                 os.sched_setaffinity(0,mask)
                 for binary in (fixture.RUST,fixture.C):
                     instances.append(fixture.start(binary,root,db))

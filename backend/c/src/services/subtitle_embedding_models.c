@@ -209,7 +209,8 @@ static int inventory(const char *root,bool whisper,const atomic_bool *cancelled,
         if (dot(entry->d_name)) continue;
         if (!visit(&s)) {status=503;break;}
         if (fstatat(dirfd(dir),entry->d_name,&st,AT_SYMLINK_NOFOLLOW)!=0) break;
-        if (!S_ISDIR(st.st_mode) || (whisper && entry->d_name[0]=='.')) continue;
+        if (!S_ISDIR(st.st_mode) || (whisper && entry->d_name[0]=='.') ||
+            !strncmp(entry->d_name, ".videoroll-model-", 17U)) continue;
         if (count>=MODEL_MAX_ROWS) {status=503;break;}
         model *m=&rows[count];m->order=count++;
         m->name=lossy(entry->d_name);
@@ -646,7 +647,7 @@ static int inventory_sealed(owned_scan *s,const char *root,bool whisper,char **o
         /* A crashed writer's reserved tree is not an ordinary model. Do
          * not silently filter it into a successful partial inventory. */
         if(!strncmp(entry->d_name,".vr-model-",10U)){status=501;break;}
-        if(whisper&&entry->d_name[0]=='.')continue;
+        if((whisper&&entry->d_name[0]=='.')||!strncmp(entry->d_name,".videoroll-model-",17U))continue;
         if(count>=MODEL_MAX_ROWS){status=501;break;}
         model *m=&rows[count];m->order=count++;
         m->name=lossy(entry->d_name);m->path=display_path(root,entry->d_name);

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/native_subtitle_lease.h"
+#include "dubbing_worker.h"
 #include "videoroll/storage.h"
 #include "videoroll/json.h"
 #include "videoroll/crypto.h"
@@ -65,8 +66,9 @@ static bool one_bool(vr_db_transaction *tx,const char *sql,bool *v,vr_error *err
 /* Rust scheduler.rs::claim_scoped, stage restricted to subtitle in an
  * explicitly supplied task/workflow. Mixed parallel workflows are deferred
  * rather than changing the original cross-stage priority ordering. */
-bool vr_native_subtitle_claim(vr_db_pool *db,const char *task,const char *workflow,
-    unsigned seconds,vr_native_subtitle_lease *lease,bool *claimed,vr_error *error) {
+static bool subtitle_claim(vr_db_pool *db,const char *task,const char *workflow,
+    unsigned seconds,vr_native_subtitle_lease *lease,bool *claimed,
+    vr_db_transaction **snapshot_tx,vr_subtitle_admit admit,void *context,vr_error *error) {
     static const char sql[]=
         "WITH next AS (SELECT j.id,j.state AS prior_state,j.lease_until AS prior_lease_until"
         " FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id"
@@ -110,6 +112,27 @@ bool vr_native_subtitle_claim(vr_db_pool *db,const char *task,const char *workfl
     if (!allowed) goto commit;
     if (!one_bool(tx,"SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb FROM app_settings WHERE key='workflow.global_pause'),false)",&paused,error)) goto done;
     if (paused) goto commit;
+    if (snapshot_tx || admit) {
+        /* Match the lock order of settlement before taking a job lock. A
+         * missing checkpoint or live mirror must leave ordinary ASR alone. */
+        static const char *const checks[]={
+            "SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' AND stopped_status IS NULL"
+            " AND status NOT IN ('canceled','published','publishing') FOR UPDATE SKIP LOCKED",
+            "SELECT id FROM vr2_workflows w WHERE task_id=$1::uuid AND id=$2::uuid AND state='running'"
+            " AND current_stage='subtitle' AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer"
+            " WHERE newer.task_id=w.task_id AND newer.generation>w.generation) FOR UPDATE SKIP LOCKED"};
+        for (size_t i=0;i<2U;++i) {
+            if (!vr_db_transaction_query(tx,checks[i],(int)i+1,(const char *const[]){task,workflow},&r,error)) goto done;
+            bool present=vr_db_result_rows(r)==1U;
+            vr_db_result_free(r);r=NULL;
+            if (!present) goto commit;
+        }
+    }
+    if(admit){
+        bool eligible=false;
+        if(!admit(tx,context,&eligible,error))goto done;
+        if(!eligible)goto commit;
+    }
     char interval[16],slots[16],boot[64],host[256];
     snprintf(interval,sizeof(interval),"%u",seconds);snprintf(slots,sizeof(slots),"%u",stage_limit());
     if (!vr_db_transaction_query(tx,sql,6,(const char *const[]){task,workflow,interval,slots,
@@ -137,6 +160,27 @@ bool vr_native_subtitle_claim(vr_db_pool *db,const char *task,const char *workfl
         *claimed=true;
     }
     vr_db_result_free(r);r=NULL;
+    if (snapshot_tx && *claimed) {
+        if (!vr_db_transaction_query(tx,
+            "UPDATE subtitle_jobs s SET status='running',lease_owner=j.lease_token::text,"
+            " lease_until=j.lease_until,heartbeat_at=now(),error_message=NULL,updated_at=now()"
+            " FROM vr2_jobs j WHERE s.id=j.id AND s.task_id=j.task_id AND s.operation_key=j.operation_key"
+            " AND j.id=$1::uuid AND j.lease_token=$2::uuid AND j.state='running' AND j.lease_until>clock_timestamp()"
+            " AND s.status::text IN ('queued','running') AND (s.lease_until IS NULL OR s.lease_until<=clock_timestamp())"
+            " AND EXISTS(SELECT 1 FROM assets a WHERE a.task_id=j.task_id AND a.kind='segments_json'"
+            " AND a.storage_key='v2/sub/'||j.task_id::text||'/'||j.id::text||'/segments.json')"
+            " AND EXISTS(SELECT 1 FROM assets a WHERE a.task_id=j.task_id AND a.kind='subtitle_srt'"
+            " AND a.storage_key='v2/sub/'||j.task_id::text||'/'||j.id::text||'/subtitle.srt') RETURNING s.id",
+            2,(const char *const[]){lease->job_id,lease->lease_token},&r,error)) goto done;
+        if (vr_db_result_rows(r)!=1U) {
+            *claimed=false;
+            okay=true;
+            goto done; /* Roll back both the claim and its event. */
+        }
+        vr_db_result_free(r);
+        *snapshot_tx=tx;
+        return true;
+    }
 commit:
     okay=vr_db_transaction_commit(tx,error);tx=NULL;goto done;
 invalid:
@@ -145,6 +189,16 @@ done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
     if (!okay) {memset(lease,0,sizeof(*lease));*claimed=false;}
     return okay;
+}
+bool vr_native_subtitle_claim(vr_db_pool *db,const char *task,const char *workflow,
+    unsigned seconds,vr_native_subtitle_lease *lease,bool *claimed,vr_error *error) {
+    return subtitle_claim(db,task,workflow,seconds,lease,claimed,NULL,NULL,NULL,error);
+}
+bool vr_native_subtitle_claim_external(vr_db_pool *db,const char *task,const char *workflow,
+    unsigned seconds,vr_subtitle_admit admit,void *context,vr_native_subtitle_lease *lease,
+    bool *claimed,vr_error *error) {
+    if(!admit){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"missing subtitle admission policy");return false;}
+    return subtitle_claim(db,task,workflow,seconds,lease,claimed,NULL,admit,context,error);
 }
 /* Two separate statements deliberately mirror Rust heartbeat: extending the
  * durable native lease is committed even if the legacy mirror update fails. */
@@ -253,27 +307,38 @@ static bool srt_command(vr_db_transaction *tx,const char *sql,int n,const char *
     if(!okay)vr_error_set(error,VR_ERROR_CONFLICT,"historical subtitle completion ownership lost");
     return okay;
 }
-/* Shared original ordinary-subtitle downstream gate. Unsupported
- * parallel/auto-dub/special branches must not silently schedule only Render. */
-static bool srt_render_policy(vr_db_transaction *tx,const char *workflow,vr_error *error) {
+/* Only the external, translated subtitle path can create a new parallel job.
+ * Snapshot/legacy completion keeps the original ordinary-only gate. */
+bool vr_subtitle_external_policy(vr_db_transaction *tx,const char *workflow,
+    const vr_config *config,bool *parallel,vr_error *error) {
+    bool local=config&&!config->remote_renderer_enabled&&vr_dubbing_runtime_ready(config);
     vr_db_result *row=NULL;
     bool okay=srt_row(tx,"WITH selected AS (SELECT configuration c,COALESCE((SELECT value_json FROM app_settings"
        " WHERE key='subtitle.auto_profile'),'{}'::jsonb) profile FROM vr2_workflows"
        " WHERE id=$1::uuid AND state='running' AND current_stage='subtitle'),"
-       " opts AS (SELECT c,profile,COALESCE(c->'auto_publish_platforms',profile->'auto_publish_platforms','[]'::jsonb) platforms FROM selected)"
-       " SELECT 1 FROM opts WHERE jsonb_typeof(c)='object'"
+       " opts AS (SELECT c,profile,COALESCE(c->'auto_publish_platforms',profile->'auto_publish_platforms','[]'::jsonb) platforms,"
+       " COALESCE(CASE WHEN jsonb_typeof(c#>'{dubbing,enabled}')='boolean' THEN (c#>>'{dubbing,enabled}')::boolean END,"
+       " CASE WHEN jsonb_typeof(c->'auto_dub_p2')='boolean' THEN (c->>'auto_dub_p2')::boolean END,"
+       " profile->'auto_dub_p2'='true'::jsonb,false) dub FROM selected)"
+       " SELECT dub FROM opts WHERE jsonb_typeof(c)='object'"
        " AND NOT(c ?| ARRAY['selective_retranslate','subtitle_resume_plan','after_render_publish','bilibili_direct_v1',"
        " 'auto_publish_dubbing_job_id','post_publish_p2','source_recovery'])"
        " AND NOT COALESCE(c->'parallel_echo'='true'::jsonb,false) AND NOT COALESCE(c->'parallel_youdub'='true'::jsonb,false)"
        " AND NOT COALESCE(c->'manual_download_only'='true'::jsonb,false)"
-       " AND NOT COALESCE(CASE WHEN jsonb_typeof(c#>'{dubbing,enabled}')='boolean' THEN (c#>>'{dubbing,enabled}')::boolean END,"
-       " CASE WHEN jsonb_typeof(c->'auto_dub_p2')='boolean' THEN (c->>'auto_dub_p2')::boolean END,"
-       " profile->'auto_dub_p2'='true'::jsonb,false)"
+       " AND (NOT dub OR ($2::boolean AND COALESCE(c#>'{subtitle,translate_enabled}',profile->'translate_enabled','true')='true'::jsonb"
+       " AND COALESCE(c#>>'{subtitle,target_lang}',profile->>'target_lang','zh')='zh'"
+       " AND COALESCE(c->'auto_publish',profile->'auto_publish','false'::jsonb)='false'::jsonb"
+       " AND COALESCE(c#>>'{dubbing,provider}',c#>>'{dubbing,tts_provider}','voxcpm2')='voxcpm2'))"
        " AND CASE WHEN jsonb_typeof(platforms)='array' THEN jsonb_array_length(platforms)<=4"
        " AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(platforms) v WHERE v NOT IN"
        " ('\"bilibili\"'::jsonb,'\"douyin\"'::jsonb,'\"xiaohongshu\"'::jsonb,'\"kuaishou\"'::jsonb)) ELSE false END",
-       1,(const char *const[]){workflow},&row,error);
+        2,(const char *const[]){workflow,local?"true":"false"},&row,error);
+    if(okay&&parallel)*parallel=!strcmp(vr_db_result_value(row,0,0,NULL),"t");
     vr_db_result_free(row);return okay;
+}
+
+bool vr_native_subtitle_render_policy(vr_db_transaction *tx,const char *workflow,vr_error *error) {
+    return vr_subtitle_external_policy(tx,workflow,NULL,NULL,error);
 }
 /* Scope is the original legacy SRT reuse result, not newly generated SRT,
  * no-speech, current-workflow checkpoint/resume or parallel dubbing. */
@@ -335,7 +400,7 @@ bool vr_native_subtitle_complete_reused_srt(vr_db_pool *db,const char *root,
     /* Raw effective profile parity: invalid platform list is not silently
      * ignored even when auto publishing is disabled; any effective auto-dub
      * or special branch is deferred in this bounded implementation. */
-    if(!srt_render_policy(tx,p[1],error))goto done;
+    if(!vr_native_subtitle_render_policy(tx,p[1],error))goto done;
     /* Exact prior native receipt and its matching historical original
      * subtitle mirror. Current lease mirror must have actually started and
      * pin the latest task video_raw key (no raw media read). */
@@ -1075,9 +1140,32 @@ done:
     if(!okay){free(*receipt);*receipt=NULL;}
     vr_json_document_free(out);vr_json_document_free(src);return okay;
 }
-bool vr_native_subtitle_complete_snapshot(vr_db_pool *db,const char *root,
-    const vr_native_subtitle_lease *lease,vr_error *error) {
-    vr_db_transaction *tx=NULL;vr_db_result *row=NULL;bool okay=false,export_ass=false;
+bool vr_native_subtitle_finish_tx(vr_db_transaction *tx,const vr_native_subtitle_lease *lease,
+    const char *receipt,bool silent,vr_error *error) {
+    const char *job=lease->job_id,*task=lease->task_id;
+    char gen[16];snprintf(gen,sizeof(gen),"%d",lease->generation);
+    if(!srt_command(tx,"UPDATE subtitle_jobs SET status='succeeded',progress=100,error_message=NULL,"
+       " request_json=jsonb_set(request_json,'{artifacts}',COALESCE(request_json->'artifacts','{}'::jsonb)||$5::jsonb),"
+       " lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,updated_at=now() WHERE id=$1::uuid AND task_id=$2::uuid"
+       " AND operation_key=$3 AND lease_owner=$4::uuid::text AND status::text='running' AND lease_until>clock_timestamp()",
+       5,(const char *const[]){job,task,lease->operation_key,lease->lease_token,silent?"{\"no_speech_detected\":true}":"{}"},true,error)||
+       !srt_command(tx,"UPDATE vr2_jobs SET state='succeeded',result=$2::jsonb,last_error=NULL,lease_token=NULL,"
+       " lease_until=NULL,finished_at=now(),updated_at=now() WHERE id=$1::uuid AND lease_token=$3::uuid AND lease_until>clock_timestamp()",
+       3,(const char *const[]){job,receipt,lease->lease_token},true,error)||
+       !srt_command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+       " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.succeeded',jsonb_build_object('stage','subtitle','result',$3::jsonb))",
+       3,(const char *const[]){lease->workflow_id,job,receipt},true,error)||
+       !srt_command(tx,"INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+       " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'render',$3::integer,'vr2:'||$1::uuid::text||':render:'||$3::text,'{}'::jsonb,5,'rust-v2')"
+       " ON CONFLICT(operation_key) DO NOTHING",3,(const char *const[]){lease->workflow_id,task,gen},true,error)||
+       !srt_command(tx,"UPDATE vr2_workflows SET current_stage='render',updated_at=now()"
+       " WHERE id=$1::uuid AND state='running' AND current_stage='subtitle'",1,(const char *const[]){lease->workflow_id},true,error))return false;
+    return true;
+}
+
+static bool complete_snapshot(vr_db_pool *db,const char *root,
+    const vr_native_subtitle_lease *lease,vr_db_transaction *tx,vr_error *error) {
+    vr_db_result *row=NULL;bool okay=false,export_ass=false;
     char task[37],job[37],gen[16],srt[100],seg[100],ass[100],raw_sha[65],verified[65];
     snapshot_proof sp={0},tp={0},ap={0};char *receipt=NULL;
     if(!db||!root||!lease||!error||lease->generation<1||
@@ -1085,7 +1173,7 @@ bool vr_native_subtitle_complete_snapshot(vr_db_pool *db,const char *root,
        !memchr(lease->job_id,'\0',sizeof(lease->job_id))||!memchr(lease->lease_token,'\0',sizeof(lease->lease_token))||
        !memchr(lease->operation_key,'\0',sizeof(lease->operation_key))||!uuid_text(lease->task_id)||
        !uuid_text(lease->workflow_id)||!uuid_text(lease->job_id)||!uuid_text(lease->lease_token)) {
-        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid current subtitle snapshot lease");return false;
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid current subtitle snapshot lease");goto done;
     }
     if(getenv("VIDEOROLL_V2_DUBBING_BACKEND")&&!strcmp(getenv("VIDEOROLL_V2_DUBBING_BACKEND"),"index-echo"))goto conflict;
     for(size_t i=0;i<36U;++i){task[i]=(char)tolower((unsigned char)lease->task_id[i]);job[i]=(char)tolower((unsigned char)lease->job_id[i]);}
@@ -1095,7 +1183,8 @@ bool vr_native_subtitle_complete_snapshot(vr_db_pool *db,const char *root,
     snprintf(seg,sizeof(seg),"v2/sub/%s/%s/segments.json",task,job);
     snprintf(ass,sizeof(ass),"v2/sub/%s/%s/subtitle.ass",task,job);
     const char *p[]={task,lease->workflow_id,job,lease->lease_token,gen,lease->operation_key};
-    if(!vr_db_transaction_begin(db,&tx,error))goto done;
+    bool atomic_recovery=tx!=NULL;
+    if(!tx&&!vr_db_transaction_begin(db,&tx,error))goto done;
     if(!srt_row(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' AND stopped_status IS NULL"
        " AND status NOT IN ('canceled','published','publishing') FOR UPDATE",1,p,&row,error))goto done;
     vr_db_result_free(row);row=NULL;
@@ -1121,7 +1210,7 @@ bool vr_native_subtitle_complete_snapshot(vr_db_pool *db,const char *root,
         vr_db_result_free(row);row=NULL;okay=vr_db_transaction_commit(tx,error);tx=NULL;goto done;
     }
     if(!running)goto conflict;
-    if(!snapshot_live(tx,p,error)||!srt_render_policy(tx,p[1],error))goto done;
+    if(!snapshot_live(tx,p,error)||!vr_native_subtitle_render_policy(tx,p[1],error))goto done;
     if(!srt_row(tx,"SELECT a.sha256 FROM subtitle_jobs s JOIN LATERAL (SELECT storage_key,sha256 FROM assets"
        " WHERE task_id=$1::uuid AND kind='video_raw' ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE) a"
        " ON s.request_json#>>'{input,key}'=a.storage_key WHERE s.task_id=$1::uuid AND s.id=$2::uuid"
@@ -1153,26 +1242,37 @@ bool vr_native_subtitle_complete_snapshot(vr_db_pool *db,const char *root,
        !srt_identity(root,srt,tp.sha,tp.bytes,verified,error)||
        (export_ass&&!srt_identity(root,ass,ap.sha,ap.bytes,verified,error))||
        !snapshot_live(tx,p,error))goto done;
-    if(!srt_command(tx,"UPDATE subtitle_jobs SET status='succeeded',progress=100,error_message=NULL,"
-       " request_json=jsonb_set(request_json,'{artifacts}',COALESCE(request_json->'artifacts','{}'::jsonb)||'{}'::jsonb),"
-       " lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,updated_at=now() WHERE id=$1::uuid AND task_id=$2::uuid"
-       " AND operation_key=$3 AND lease_owner=$4::uuid::text AND status::text='running' AND lease_until>clock_timestamp()",
-       4,(const char *const[]){job,task,p[5],p[3]},true,error)||
-       !srt_command(tx,"UPDATE vr2_jobs SET state='succeeded',result=$2::jsonb,last_error=NULL,lease_token=NULL,"
-       " lease_until=NULL,finished_at=now(),updated_at=now() WHERE id=$1::uuid AND lease_token=$3::uuid AND lease_until>clock_timestamp()",
-       3,(const char *const[]){job,receipt,p[3]},true,error)||
-       !srt_command(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
-       " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.succeeded',jsonb_build_object('stage','subtitle','result',$3::jsonb))",
-       3,(const char *const[]){p[1],job,receipt},true,error)||
-       !srt_command(tx,"INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
-       " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'render',$3::integer,'vr2:'||$1::uuid::text||':render:'||$3::text,'{}'::jsonb,5,'rust-v2')"
-       " ON CONFLICT(operation_key) DO NOTHING",3,(const char *const[]){p[1],task,gen},true,error)||
-       !srt_command(tx,"UPDATE vr2_workflows SET current_stage='render',updated_at=now()"
-       " WHERE id=$1::uuid AND state='running' AND current_stage='subtitle'",1,(const char *const[]){p[1]},true,error))goto done;
+    if(atomic_recovery) {
+        bool paused=false;
+        if(!one_bool(tx,"SELECT EXISTS(SELECT 1 FROM app_settings WHERE key='workflow.global_pause'"
+                         " AND value_json->'paused'='true'::jsonb)",&paused,error))goto done;
+        if(paused)goto conflict;
+    }
+    if(!vr_native_subtitle_finish_tx(tx,lease,receipt,false,error))goto done;
     okay=vr_db_transaction_commit(tx,error);tx=NULL;goto done;
 conflict:
     vr_error_set(error,VR_ERROR_CONFLICT,"current subtitle snapshot completion proof changed or unsupported");
 done:
     vr_db_result_free(row);if(tx)vr_db_transaction_rollback(tx);
     free(sp.data);free(tp.data);free(ap.data);free(receipt);return okay;
+}
+
+bool vr_native_subtitle_complete_snapshot(vr_db_pool *db,const char *root,
+    const vr_native_subtitle_lease *lease,vr_error *error) {
+    return complete_snapshot(db,root,lease,NULL,error);
+}
+
+bool vr_native_subtitle_snapshot_tick(vr_db_pool *db,const char *root,const char *task,
+    const char *workflow,unsigned seconds,bool *settled,vr_error *error) {
+    vr_db_transaction *tx=NULL;
+    vr_native_subtitle_lease lease;
+    bool claimed=false;
+    if(!settled||!root||!*root){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid subtitle snapshot arguments");return false;
+    }
+    *settled=false;
+    if(!subtitle_claim(db,task,workflow,seconds,&lease,&claimed,&tx,NULL,NULL,error))return false;
+    if(!claimed)return true;
+    *settled=complete_snapshot(db,root,&lease,tx,error);
+    return *settled;
 }

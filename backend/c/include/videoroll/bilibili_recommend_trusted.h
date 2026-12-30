@@ -5,6 +5,11 @@
 typedef struct vr_model_usage_queue vr_model_usage_queue;
 /* Pure typed input, no credentials, provider or side effects. */
 int vr_bili_recommend_request_preflight(const char *,size_t,bool *,vr_error *);
+/* Authenticated V1 route, invoked from a bounded HTTP worker. On 200 the
+ * caller owns the JSON response, including the original AI soft failures. */
+int vr_bili_recommend_v1(vr_db_pool *db,const char *body,size_t length,
+    const atomic_bool *cancel,const atomic_bool *stopping,int64_t deadline_ms,
+    char **response,bool *plain_error,vr_error *error);
 /* Production source requires an independent ingress/worker gate. Exact fixed trusted endpoint
  * and public IPv4 pins are separately supplied/qualified in a future build.
  * Normal target returns 501 before input, DB, credential or socket access. */

@@ -1,4 +1,8 @@
 # B172 private desktop grant listener integration (source-only)
+
+This document records the isolated fixture design. The V1 HTTP adapters
+are described in [Desktop authorization](DESKTOP_AUTHORIZATION.md).
+
 Base reviewed wave 92343a65; B93 shared service and original rust/src/desktop_grants_v1.rs create/cookie/check/authorize, auth.rs, api.rs legacy router and root authorize path. No active authority, listener registration, server change or route status. Independent hard-false private listener authority before DB/credential access, no constructor or externally supplied gate. Existing B93 fixture entry wrappers unchanged and do not mint production authority; shared SQL/policy functions retained.
 
 Exact literal POST /api/v1/desktop/grants, GET /api/v1/desktop/authorize and GET /desktop/authorize only. V2 and encoded/dot/other aliases held. Future trusted raw listener must independently establish H1/H2/H3 raw target and method, exact ordered original Cookie headers including duplicate/absence semantics, body framing, trusted dedicated proxy identity and overwritten singleton X-Original-URI/desktop grant/resource fields; headers are never authority. Literal query variants held conservatively. Incoming GET body held. No internal-token substitute. Existing B93 stricter duplicate and malformed forms remain held.

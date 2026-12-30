@@ -1,47 +1,14 @@
 #include "videoroll/bilibili_direct_prepare.h"
-#include "videoroll/bilibili_direct.h"
+#include "bilibili_direct_private.h"
 #include "videoroll/bilibili_prepared_meta.h"
 #include "videoroll/agent_verification.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <yyjson.h>
 
-#define INPUT_LIMIT (2U*1024U*1024U)
-typedef struct {const char *s;size_t n;} text;
-typedef struct {text kind,key;} media;
-typedef struct {media video;text title;} part;
+typedef vr_bili_text text;
 static bool equals(text t,const char *str){return t.n==strlen(str)&&!memcmp(t.s,str,t.n);}
 static text string(yyjson_val *v){return (text){yyjson_get_str(v),yyjson_get_len(v)};}
-static bool unique(yyjson_val *obj,const char *const *keys,size_t count){
-    if(!yyjson_is_obj(obj)||count>64U)return false;
-    uint64_t seen=0U;size_t i,max;yyjson_val *key,*value;
-    yyjson_obj_foreach(obj,i,max,key,value){
-        (void)value;
-        text name=string(key);
-        for(size_t k=0;k<count;k++)if(equals(name,keys[k])){
-            uint64_t bit=UINT64_C(1)<<k;
-            if(seen&bit)return false;
-            seen|=bit;
-        }
-    }
-    return true;
-}
-static bool ref_parse(yyjson_val *v,media *out){
-    static const char *const keys[]={"type","key"};
-    if(!unique(v,keys,2U))return false;
-    yyjson_val *kind=yyjson_obj_get(v,"type"),*key=yyjson_obj_get(v,"key");
-    if((kind&&!yyjson_is_str(kind))||!yyjson_is_str(key))return false;
-    out->kind=kind?string(kind):(text){"storage",7U};out->key=string(key);return true;
-}
-static bool part_parse(yyjson_val *v,part *out){
-    static const char *const keys[]={"video","title"};
-    if(!unique(v,keys,2U)||!ref_parse(yyjson_obj_get(v,"video"),&out->video))return false;
-    yyjson_val *title=yyjson_obj_get(v,"title");
-    if(!yyjson_is_str(title))return false;
-    out->title=string(title);return true;
-}
-
 static int fail(vr_error *e,int status,const char *s){
     vr_error_set(e,status==400||status==422?VR_ERROR_INVALID_ARGUMENT:
       status==409?VR_ERROR_CONFLICT:status==500?VR_ERROR_INTERNAL:VR_ERROR_UNAVAILABLE,"%s",s);
@@ -69,40 +36,53 @@ void vr_bili_direct_candidate_clear(vr_bili_direct_candidate *c){
     if(!c)return;
     free(c->archive_meta_json);free(c->media_plan_json);memset(c,0,sizeof(*c));
 }
-static bool request_fields(yyjson_val *root,vr_bili_direct_candidate *c,bool *force,text *mode){
-    static const char *const keys[]={"task_id","batch_id","account_id","force_retry","typeid_mode","video","video_parts","cover","meta"};
-    if(!unique(root,keys,9U)||!uuid(yyjson_obj_get(root,"task_id"),c->task_id)||!yyjson_obj_get(root,"meta"))return false;
-    yyjson_val *v=yyjson_obj_get(root,"batch_id");
-    if(v&&!yyjson_is_null(v)){if(!uuid(v,c->batch_id))return false;c->has_batch=true;}
-    v=yyjson_obj_get(root,"account_id");
-    if(v&&!yyjson_is_null(v)){if(!uuid(v,c->account_id))return false;c->has_account=true;}
-    v=yyjson_obj_get(root,"force_retry");
-    if(v){if(!yyjson_is_bool(v))return false;*force=yyjson_get_bool(v);}
-    v=yyjson_obj_get(root,"typeid_mode");
-    if(v){if(!yyjson_is_str(v))return false;*mode=string(v);}
-    media input;
-    if(!ref_parse(yyjson_obj_get(root,"video"),&input))return false;
-    v=yyjson_obj_get(root,"video_parts");
-    if(v){
-        if(!yyjson_is_arr(v))return false;
-        yyjson_val *item;size_t i,n;
-        yyjson_arr_foreach(v,i,n,item){part p;if(!part_parse(item,&p))return false;}
-    }
-    v=yyjson_obj_get(root,"cover");
-    if(v&&!yyjson_is_null(v)&&!ref_parse(v,&input))return false;
-    return true;
+enum request_field { TASK, BATCH, ACCOUNT, FORCE, MODE, VIDEO, PARTS, COVER, META, FIELD_COUNT };
+static int request_fields(yyjson_val *root,bool v1,vr_bili_direct_candidate *c,bool *force,
+    text *mode,vr_bili_direct_media *media,yyjson_val **meta){
+    static const char *const keys[FIELD_COUNT]={"task_id","batch_id","account_id","force_retry",
+        "typeid_mode","video","video_parts","cover","meta"};
+    yyjson_val *fields[FIELD_COUNT]={0};
+    bool sequence=v1&&yyjson_is_arr(root);
+    if(sequence){
+        if(yyjson_arr_size(root)<FIELD_COUNT)return 422;
+        for(size_t i=0;i<FIELD_COUNT;i++)fields[i]=yyjson_arr_get(root,i);
+    }else if(yyjson_is_obj(root)){
+        size_t i,n;yyjson_val *key,*value;
+        yyjson_obj_foreach(root,i,n,key,value){
+            text name=string(key);
+            for(size_t k=0;k<FIELD_COUNT;k++)if(equals(name,keys[k])){
+                if(fields[k])return 422;
+                fields[k]=value;break;
+            }
+        }
+    }else return 422;
+    if(!uuid(fields[TASK],c->task_id)||!fields[META])return 422;
+    yyjson_val *v=fields[BATCH];
+    if(v&&!yyjson_is_null(v)){if(!uuid(v,c->batch_id))return 422;c->has_batch=true;}
+    v=fields[ACCOUNT];
+    if(v&&!yyjson_is_null(v)){if(!uuid(v,c->account_id))return 422;c->has_account=true;}
+    v=fields[FORCE];
+    if(v){if(!yyjson_is_bool(v))return 422;*force=yyjson_get_bool(v);}
+    v=fields[MODE];
+    if(v){if(!yyjson_is_str(v))return 422;*mode=string(v);}
+    int status=vr_bili_direct_media_parse(fields[VIDEO],fields[PARTS],fields[COVER],v1,media);
+    if(status!=200)return status;
+    if(sequence&&yyjson_arr_size(root)>FIELD_COUNT)return 400;
+    *meta=fields[META];
+    return 200;
 }
 int vr_bili_direct_scope_identity_draft(const char *body,size_t length,char task[37],char account[37],
     bool *has_account,bool *plain_error,vr_error *e){
     if(!task||!account||task[0]||account[0]||!has_account||!plain_error)return fail(e,501,"Bilibili scope identity output must be empty");
-    *plain_error=false;yyjson_doc *d=NULL;vr_bili_direct_candidate c={0};bool force=false;text mode={"bilibili_predict",16U};
+    *plain_error=false;yyjson_doc *d=NULL;vr_bili_direct_candidate c={0};bool force=false;text mode={"bilibili_predict",sizeof("bilibili_predict")-1U};
+    vr_bili_direct_media media;yyjson_val *meta=NULL;
     int status=500;
-    if(!body||!length||length>INPUT_LIMIT||!(d=yyjson_read(body,length,YYJSON_READ_NUMBER_AS_RAW))){
+    if(!body||!length||length>VR_BILI_DIRECT_BODY_MAX||!(d=yyjson_read(body,length,YYJSON_READ_NUMBER_AS_RAW))){
         *plain_error=true;status=fail(e,400,"Failed to parse the request body as JSON");goto done;
     }
     yyjson_val *root=yyjson_doc_get_root(d);
     if(!qualified(root,0)){status=fail(e,501,"Bilibili request exceeds qualified Value bounds");goto done;}
-    if(!request_fields(root,&c,&force,&mode)){*plain_error=true;status=fail(e,422,"Failed to deserialize the JSON body into the target type");goto done;}
+    if(request_fields(root,false,&c,&force,&mode,&media,&meta)!=200){*plain_error=true;status=fail(e,422,"Failed to deserialize the JSON body into the target type");goto done;}
     memcpy(task,c.task_id,37);memcpy(account,c.account_id,37);*has_account=c.has_account;status=200;
 done:yyjson_doc_free(d);return status;
 }
@@ -126,23 +106,36 @@ static int enabled(vr_db_pool *db,const vr_config *cfg,char bound[65],vr_error *
     vr_db_result_free(r);return status;
 }
 static bool active(const atomic_bool *cancel){return !cancel||!atomic_load(cancel);}
-static int prepare_candidate_core(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
+static int prepare_candidate_core(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,bool v1,
     const char *body,size_t length,const atomic_bool *cancel,
     vr_bili_direct_candidate *c,bool *plain_error,vr_error *e){
     if(!c||!plain_error)return fail(e,500,"internal server error");
     memset(c,0,sizeof(*c));*plain_error=false;vr_error_clear(e);
 #if !defined(VR_ENABLE_QUALIFIED_BILIBILI_PREPARE) || VR_ENABLE_QUALIFIED_BILIBILI_PREPARE != 1
-    return fail(e,501,"Bilibili direct preparation is not enabled");
+    if(!v1)return fail(e,501,"Bilibili direct preparation is not enabled");
 #endif
     if(!db||!cfg)return fail(e,500,"internal server error");
-    yyjson_doc *d=NULL;char *meta=NULL;int status=500;bool force=false;text mode={"bilibili_predict",16U};
-    if(!body||!length||length>INPUT_LIMIT||!(d=yyjson_read(body,length,YYJSON_READ_NUMBER_AS_RAW))){
+    yyjson_doc *d=NULL;char *meta=NULL;int status=500;bool force=false;
+    text mode={"bilibili_predict",sizeof("bilibili_predict")-1U};
+    vr_bili_direct_media media;yyjson_val *raw_meta=NULL;
+    if(v1&&length>VR_BILI_DIRECT_BODY_MAX){
+        *plain_error=true;return fail(e,413,"Failed to buffer the request body: length limit exceeded");
+    }
+    if(!body||!length||length>VR_BILI_DIRECT_BODY_MAX||!(d=yyjson_read(body,length,YYJSON_READ_NUMBER_AS_RAW))){
         *plain_error=true;status=fail(e,400,"Failed to parse the request body as JSON");goto done;
     }
     yyjson_val *root=yyjson_doc_get_root(d);
-    if(!qualified(root,0)){status=fail(e,501,"Bilibili request exceeds qualified Value bounds");goto done;}
-    if(!request_fields(root,c,&force,&mode)){
-        *plain_error=true;status=fail(e,422,"Failed to deserialize the JSON body into the target type");goto done;
+    if(!qualified(root,0)){
+        if(v1){*plain_error=true;status=fail(e,400,"Failed to parse the request body as JSON");}
+        else status=fail(e,501,"Bilibili request exceeds qualified Value bounds");
+        goto done;
+    }
+    status=request_fields(root,v1,c,&force,&mode,&media,&raw_meta);
+    if(status!=200){
+        *plain_error=true;
+        status=fail(e,status,status==400?"Failed to parse the request body as JSON":
+            "Failed to deserialize the JSON body into the target type");
+        goto done;
     }
     if(!active(cancel)){status=fail(e,503,"Bilibili preparation canceled");goto done;}
     status=enabled(db,cfg,scope?c->platform_row_digest:NULL,e);if(status!=200)goto done;
@@ -153,12 +146,16 @@ static int prepare_candidate_core(vr_db_pool *db,const vr_config *cfg,vr_publish
     /* ArchiveMeta is a serde Value; normalize aliases/defaults/last-wins
      * BEFORE the original media business checks. Full typed DTO was already
      * deserialized above, including all typed part fields. */
-    size_t meta_n=0;meta=yyjson_val_write(yyjson_obj_get(root,"meta"),0,&meta_n);
+    size_t meta_n=0;meta=yyjson_val_write(raw_meta,0,&meta_n);
     if(!meta){status=fail(e,500,"internal server error");goto done;}
     status=vr_bili_prepared_meta(meta,meta_n,&c->archive_meta_json,e);if(status!=200)goto done;
-    status=vr_bilibili_direct_media_plan(body,length,&c->media_plan_json,e);if(status!=200)goto done;
+    status=vr_bili_direct_media_plan_build(&media,mode,&c->media_plan_json,e);if(status!=200)goto done;
     if(!active(cancel)){status=fail(e,503,"Bilibili preparation canceled");goto done;}
-    status=scope?vr_bili_prepared_credential_fingerprint_bound_draft(db,cfg,scope,c->task_id,c->has_account?c->account_id:NULL,&c->has_fingerprint,c->cookie_fingerprint,c->credential_row_digest,cancel,e):vr_bili_prepared_credential_fingerprint(db,cfg,c->has_account?c->account_id:NULL,&c->has_fingerprint,c->cookie_fingerprint,e);
+    const char *account=c->has_account?c->account_id:NULL;
+    if(scope)status=vr_bili_prepared_credential_fingerprint_bound_draft(db,cfg,scope,c->task_id,account,
+        &c->has_fingerprint,c->cookie_fingerprint,c->credential_row_digest,cancel,e);
+    else if(v1)status=vr_bili_prepared_credential_fingerprint_v1(db,cfg,account,&c->has_fingerprint,c->cookie_fingerprint,e);
+    else status=vr_bili_prepared_credential_fingerprint(db,cfg,account,&c->has_fingerprint,c->cookie_fingerprint,e);
     if(status!=200)goto done;
     if(!active(cancel)){status=fail(e,503,"Bilibili preparation canceled");goto done;}
     /* Success means candidate only. Review and exact original admission
@@ -171,7 +168,11 @@ done:
 
 int vr_bili_direct_prepare_candidate(vr_db_pool *db,const vr_config *cfg,const char *body,size_t length,const atomic_bool *cancel,
     vr_bili_direct_candidate *c,bool *plain_error,vr_error *e){
-    return prepare_candidate_core(db,cfg,NULL,body,length,cancel,c,plain_error,e);
+    return prepare_candidate_core(db,cfg,NULL,false,body,length,cancel,c,plain_error,e);
+}
+int vr_bili_direct_prepare_v1(vr_db_pool *db,const vr_config *cfg,const char *body,size_t length,
+    const atomic_bool *cancel,vr_bili_direct_candidate *c,bool *plain_error,vr_error *e){
+    return prepare_candidate_core(db,cfg,NULL,true,body,length,cancel,c,plain_error,e);
 }
 int vr_bili_direct_prepare_bound_draft(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
     const char *body,size_t length,const atomic_bool *cancel,vr_bili_direct_candidate *c,bool *plain_error,vr_error *e){
@@ -182,6 +183,6 @@ int vr_bili_direct_prepare_bound_draft(vr_db_pool *db,const vr_config *cfg,vr_pu
     char task[37]={0},account[37]={0};bool selected=false;
     int status=vr_bili_direct_scope_identity_draft(body,length,task,account,&selected,plain_error,e);if(status!=200)return status;
     status=vr_publish_media_direct_scope_verify_draft(scope,db,cfg,task,cancel,e);if(status!=200)return status;
-    return prepare_candidate_core(db,cfg,scope,body,length,cancel,c,plain_error,e);
+    return prepare_candidate_core(db,cfg,scope,false,body,length,cancel,c,plain_error,e);
 #endif
 }

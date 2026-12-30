@@ -12,7 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unicode/uchar.h>
 #include <unicode/utf8.h>
+#include <yyjson.h>
 
 #define SAU_BODY_LIMIT (256U * 1024U)
 #define SAU_CANONICAL_LIMIT (1024U * 1024U)
@@ -275,8 +277,6 @@ static unsigned int social_request(const vr_config *config, const char *platform
     vr_error error;
     *body = NULL;
 #ifndef VR_SAU_ACCOUNT_WRITE_DRAFT
-    if(kind==SAU_ACCOUNT_IMPORT)
-        return error_response(409U,"conflict: ","SAU account write transport not qualified",body);
 #ifndef VR_WITH_SAU_CHECK_PROXY
     if(kind==SAU_ACCOUNT_CHECK)
         return error_response(409U,"conflict: ","SAU account write transport not qualified",body);
@@ -466,6 +466,77 @@ unsigned int vr_social_login_session_cancel(const vr_config *config, const char 
     return social_request(config, NULL, session_id, SAU_SESSION_DELETE, NULL,cancelled, body);
 }
 
+static bool proxy_name(const char *raw,size_t n,char out[401]){
+    if(!raw||!n||n>(size_t)INT32_MAX||memchr(raw,0,n))return false;
+    int32_t i=0,left=-1,right=0;size_t count=0,trim_count=0;
+    while(i<(int32_t)n){
+        int32_t begin=i;UChar32 cp;U8_NEXT((const uint8_t*)raw,i,(int32_t)n,cp);
+        if(cp<0)return false;
+        if(!u_isUWhiteSpace(cp)){
+            if(left<0)left=begin;
+            right=i;trim_count=count+1U;
+        }
+        if(left>=0){++count;if(u_charType(cp)==U_CONTROL_CHAR&&!u_isUWhiteSpace(cp))return false;}
+    }
+    if(left<0||right<=left||trim_count>100U||(size_t)(right-left)>400U)return false;
+    /* Only interior controls matter after Rust trim. */
+    for(i=left;i<right;){UChar32 cp;U8_NEXT((const uint8_t*)raw,i,right,cp);if(u_charType(cp)==U_CONTROL_CHAR)return false;}
+    memcpy(out,raw+left,(size_t)(right-left));out[right-left]=0;return true;
+}
+/* Match serde_json's default nesting bound before allocating the parser pool. */
+static bool state_depth_valid(const unsigned char *raw,size_t length){
+    unsigned depth=0;
+    bool quoted=false,escaped=false;
+    for(size_t i=0;i<length;++i){
+        const unsigned char ch=raw[i];
+        if(quoted){
+            if(escaped)escaped=false;
+            else if(ch=='\\')escaped=true;
+            else if(ch=='"')quoted=false;
+        }else if(ch=='"')quoted=true;
+        else if(ch=='{'||ch=='['){if(++depth>=128U)return false;}
+        else if(ch=='}'||ch==']'){if(!depth)return false;--depth;}
+    }
+    return !quoted&&!depth;
+}
+
+unsigned int vr_social_account_import(const vr_config *c,const char *platform,
+    const char *name,size_t name_len,const unsigned char *raw,size_t length,const atomic_bool *cancel,char **body){
+    if(!body)return 500U;
+    *body=NULL;
+    if(!c)return error_response(500U,"","internal server error",body);
+    char trimmed[401]={0};
+    if(!platform||(strcmp(platform,"douyin")&&strcmp(platform,"xiaohongshu")&&strcmp(platform,"kuaishou")))
+        return error_response(400U,"invalid input: ","unsupported SAU platform",body);
+    const char *detail=NULL;
+    unsigned int status=400U;
+    if(!proxy_name(name,name_len,trimmed))detail="invalid SAU account name";
+    else if(length>1024U*1024U)detail="SAU storage_state exceeds 1 MiB";
+    else if(!raw||!length||!state_depth_valid(raw,length))detail="SAU storage_state is not JSON";
+    else{
+        const size_t memory=yyjson_read_max_memory_usage(length,YYJSON_READ_NOFLAG);
+        void *arena=memory&&memory<=16U*1024U*1024U?malloc(memory):NULL;
+        yyjson_alc allocator;
+        if(!arena||!yyjson_alc_pool_init(&allocator,arena,memory)){
+            status=500U;
+            detail="internal server error";
+        }else{
+            yyjson_doc *doc=yyjson_read_opts((char *)(void *)raw,length,YYJSON_READ_NOFLAG,&allocator,NULL);
+            if(!doc)detail="SAU storage_state is not JSON";
+            else if(!yyjson_is_obj(yyjson_doc_get_root(doc)))detail="SAU storage_state must be JSON object";
+            yyjson_doc_free(doc);
+        }
+        if(arena){vr_crypto_clear(arena,memory);free(arena);}
+    }
+    if(detail)status=error_response(status,status==400U?"invalid input: ":"",detail,body);
+    else{
+        import_payload payload={trimmed,raw,length,0};
+        status=social_request(c,platform,NULL,SAU_ACCOUNT_IMPORT,&payload,cancel,body);
+    }
+    vr_crypto_clear(trimmed,sizeof(trimmed));
+    return status;
+}
+
 unsigned int vr_social_account_check(const vr_config *config, const char *account_id,
                                      const atomic_bool *cancelled, char **body) {
     return social_request(config, NULL, account_id, SAU_ACCOUNT_CHECK, NULL, cancelled, body);
@@ -483,8 +554,6 @@ unsigned int vr_social_health_get(const vr_config *config,const atomic_bool *can
 
 #ifdef VR_SAU_ACCOUNT_WRITE_DRAFT
 #include "videoroll/sau_account_write_draft.h"
-#include <yyjson.h>
-#include <unicode/uchar.h>
 #include <unistd.h>
 /* Source-only guard: exactly owned test service profile. Real configured
  * sidecar credentials never become reachable through the draft. */
@@ -504,41 +573,10 @@ unsigned int vr_sau_proxy_check_draft(const vr_config *c,bool owned,const char *
     if(!draft_transport(c,owned))return error_response(409U,"conflict: ","SAU account write transport not qualified",body);
     return social_request(c,NULL,id,SAU_ACCOUNT_CHECK,NULL,cancel,body);
 }
-static bool proxy_name(const char *raw,size_t n,char out[401]){
-    if(!raw||!n||n>4096U||memchr(raw,0,n))return false;
-    int32_t i=0,left=-1,right=0;size_t count=0,trim_count=0;
-    while(i<(int32_t)n){
-        int32_t begin=i;UChar32 cp;U8_NEXT((const uint8_t*)raw,i,(int32_t)n,cp);
-        if(cp<0)return false;
-        if(!u_isUWhiteSpace(cp)){
-            if(left<0)left=begin;
-            right=i;trim_count=count+1U;
-        }
-        if(left>=0){++count;if(u_charType(cp)==U_CONTROL_CHAR&&!u_isUWhiteSpace(cp))return false;}
-    }
-    if(left<0||right<=left||trim_count>100U||(size_t)(right-left)>400U)return false;
-    /* Only interior controls matter after Rust trim. */
-    for(i=left;i<right;){UChar32 cp;U8_NEXT((const uint8_t*)raw,i,right,cp);if(u_charType(cp)==U_CONTROL_CHAR)return false;}
-    memcpy(out,raw+left,(size_t)(right-left));out[right-left]=0;return true;
-}
 unsigned int vr_sau_proxy_import_draft(const vr_config *c,bool owned,const char *platform,
     const char *name,size_t name_len,const unsigned char *raw,size_t length,const atomic_bool *cancel,char **body){
-    char trimmed[401];
     if(!draft_transport(c,owned))return error_response(409U,"conflict: ","SAU account write transport not qualified",body);
-    if(!platform||(strcmp(platform,"douyin")&&strcmp(platform,"xiaohongshu")&&strcmp(platform,"kuaishou")))
-        return error_response(400U,"invalid input: ","unsupported SAU platform",body);
-    if(!proxy_name(name,name_len,trimmed))return error_response(400U,"invalid input: ","invalid SAU account name",body);
-    if(length>1024U*1024U)return error_response(400U,"invalid input: ","SAU storage_state exceeds 1 MiB",body);
-    if(!raw||!length)return error_response(400U,"invalid input: ","SAU storage_state is not JSON",body);
-    size_t memory=yyjson_read_max_memory_usage(length,0);void *arena=memory&&memory<=16U*1024U*1024U?malloc(memory):NULL;
-    yyjson_alc alloc;yyjson_doc *doc=NULL;
-    if(arena&&yyjson_alc_pool_init(&alloc,arena,memory))doc=yyjson_read_opts((char*)(void*)raw,length,0,&alloc,NULL);
-    bool parsed=doc!=NULL,object=parsed&&yyjson_is_obj(yyjson_doc_get_root(doc));
-    yyjson_doc_free(doc);if(arena){vr_crypto_clear(arena,memory);free(arena);}
-    if(!parsed||!object)return error_response(400U,"invalid input: ",parsed?"SAU storage_state must be JSON object":"SAU storage_state is not JSON",body);
-    import_payload payload={trimmed,raw,length,0};
-    unsigned int result=social_request(c,platform,NULL,SAU_ACCOUNT_IMPORT,&payload,cancel,body);
-    vr_crypto_clear(trimmed,sizeof(trimmed));return result;
+    return vr_social_account_import(c,platform,name,name_len,raw,length,cancel,body);
 }
 #ifdef VR_SAU_LOGIN_DRAFT
 #include "videoroll/sau_login_draft.h"

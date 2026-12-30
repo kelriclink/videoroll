@@ -123,7 +123,7 @@ bool vr_egress_response_header_plan(unsigned code,const vr_egress_response_field
     if(e)*e=(vr_egress_fetch_error){200U,NULL};
     return true;
 }
-bool vr_egress_response_project(unsigned code,const char *url,size_t url_len,
+static bool response_project(bool bare,unsigned code,const char *url,size_t url_len,
     const vr_egress_response_field *fields,size_t count,unsigned hop,unsigned max_redirects,
     const vr_egress_response_body *body,char **out,vr_egress_fetch_error *e){
     if(!out)return failed(e);
@@ -136,14 +136,14 @@ bool vr_egress_response_project(unsigned code,const char *url,size_t url_len,
     yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);yyjson_mut_val *root=d?yyjson_mut_obj(d):NULL;
     if(!root){yyjson_mut_doc_free(d);return failed(e);}
     yyjson_mut_doc_set_root(d,root);bool ok=false;unsigned char *base64=NULL;
-    if(proposed){
+    if(proposed && !bare){
         ok=yyjson_mut_obj_add_uint(d,root,"status",0U)&&yyjson_mut_obj_add_strn(d,root,"location",(const char*)location->value,location->value_len);
-    }else{
-        yyjson_mut_val *r=yyjson_mut_obj(d),*h=yyjson_mut_obj(d);
+    }else if(!proposed){
+        yyjson_mut_val *r=bare?root:yyjson_mut_obj(d),*h=yyjson_mut_obj(d);
         size_t n=empty?0U:body->used,encoded=((n+2U)/3U)*4U;
         base64=malloc(encoded+1U);
         if(!base64||EVP_EncodeBlock(base64,body->bytes,(int)n)!=(int)encoded)goto done;
-        ok=r&&h&&yyjson_mut_obj_add_uint(d,root,"status",200U)&&yyjson_mut_obj_add_val(d,root,"response",r)&&
+        ok=r&&h&&(bare||(yyjson_mut_obj_add_uint(d,root,"status",200U)&&yyjson_mut_obj_add_val(d,root,"response",r)))&&
             yyjson_mut_obj_add_uint(d,r,"status_code",code)&&yyjson_mut_obj_add_val(d,r,"headers",h)&&
             project_headers(d,h,fields,count)&&yyjson_mut_obj_add_strn(d,r,"body_base64",(char*)base64,encoded)&&
             yyjson_mut_obj_add_strn(d,r,"url",url,url_len)&&yyjson_mut_obj_add_bool(d,r,"truncated",!empty&&body->truncated);
@@ -151,4 +151,15 @@ bool vr_egress_response_project(unsigned code,const char *url,size_t url_len,
     if(ok)*out=yyjson_mut_write(d,0,NULL);
 done:
     free(base64);yyjson_mut_doc_free(d);return *out!=NULL||failed(e);
+}
+
+bool vr_egress_response_project(unsigned code,const char *url,size_t url_len,
+    const vr_egress_response_field *fields,size_t count,unsigned hop,unsigned max_redirects,
+    const vr_egress_response_body *body,char **out,vr_egress_fetch_error *e){
+    return response_project(false,code,url,url_len,fields,count,hop,max_redirects,body,out,e);
+}
+bool vr_egress_response_http(unsigned code,const char *url,size_t url_len,
+    const vr_egress_response_field *fields,size_t count,unsigned hop,unsigned max_redirects,
+    const vr_egress_response_body *body,char **out,vr_egress_fetch_error *e){
+    return response_project(true,code,url,url_len,fields,count,hop,max_redirects,body,out,e);
 }

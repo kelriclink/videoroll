@@ -43,6 +43,10 @@ bool vr_storage_fd_sha256(int descriptor, char hex_digest[65], uint64_t *file_si
 bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
                              const char *contents, size_t contents_length,
                              vr_error *error);
+/* Append one record of up to 512 bytes to an existing, single-link regular
+ * file. The caller serializes writers and protects immutable storage records. */
+bool vr_storage_append_log(const char *storage_root, const char *storage_key,
+                           const char *record, size_t length, vr_error *error);
 /* Creates a new regular file atomically without replacing any existing name.
  * Retains a pinned parent directory and inode identity for rollback before DB
  * commit. Finish always releases handle; keep=true never unlinks. */
@@ -68,6 +72,11 @@ typedef struct vr_storage_new_stream vr_storage_new_stream;
 bool vr_storage_new_stream_begin(const char *storage_root,const char *storage_key,
                                   vr_storage_new_stream **out,vr_error *error);
 bool vr_storage_new_stream_write(vr_storage_new_stream *writer,const char *data,size_t length,vr_error *error);
+/* Borrow the attempt inode for a synchronous encoder. The writer owns the FD. */
+int vr_storage_new_stream_fd(const vr_storage_new_stream *writer);
+/* Set a new destination leaf in the already pinned directory. */
+bool vr_storage_new_stream_name(vr_storage_new_stream *writer,const char *name,vr_error *error);
+bool vr_storage_new_stream_sync(vr_storage_new_stream *writer,vr_error *error);
 bool vr_storage_new_stream_abort(vr_storage_new_stream **writer,vr_error *error);
 bool vr_storage_new_stream_publish(vr_storage_new_stream **writer,vr_storage_new_file **installed,
                                    int *archive_fd,vr_error *error);

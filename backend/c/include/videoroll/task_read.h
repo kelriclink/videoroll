@@ -25,6 +25,9 @@ vr_task_read_status vr_task_list_json(vr_db_pool *database, const char *storage_
 vr_task_read_status vr_task_get_json(vr_db_pool *database, const char *storage_root,
                                      const char *task_id,
                                      vr_json_payload *payload, vr_error *error);
+vr_task_read_status vr_task_pipeline_json(vr_db_pool *database, const char *task_id,
+                                         long long limit, vr_json_payload *payload,
+                                         vr_error *error);
 /* Returns the compatibility POST-response view without read-time repair. */
 vr_task_read_status vr_task_get_visible_json(vr_db_pool *database,
                                              const char *task_id,
@@ -65,6 +68,11 @@ vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
                                                  long long limit,
                                                  vr_json_payload *payload,
                                                  vr_error *error);
+vr_task_read_status vr_task_publish_batch_json(vr_db_pool *database,
+                                               const char *task_id,
+                                               const char *batch_id,
+                                               vr_json_payload *payload,
+                                               vr_error *error);
 vr_task_read_status vr_task_publish_meta_json(vr_db_pool *database,
                                               const char *storage_root,
                                               const char *task_id,

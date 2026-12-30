@@ -1551,6 +1551,22 @@ static bool mp_headers(piece h,char name[MP_FIELD_MAX+1],char filename[MP_FIELD_
     }
     return disposition;
 }
+int vr_multipart_model_file_header(const char *headers,size_t length,const char **detail){
+    char name[MP_FIELD_MAX+1U],filename[MP_FIELD_MAX+1U];
+    bool present;
+    if(!mp_headers((piece){headers,length},name,filename,&present,false)){
+        *detail="invalid input: malformed model multipart";return 400;
+    }
+    if(strcmp(name,"file")){
+        *detail="invalid input: multipart field must be file";return 400;
+    }
+    size_t n=strlen(filename);
+    if(!present||n<4U||!form_ascii_eq((piece){filename+n-4U,4U},".zip")){
+        *detail="invalid input: only .zip is supported";return 400;
+    }
+    return 200;
+}
+
 static int multipart_parse(const char *boundary,const char *body,size_t length,multipart_upload *upload,vr_error *error){
     if(!boundary||!body||strlen(boundary)>70U||!boundary[0]||length>VR_DICTIONARY_MULTIPART_MAX){
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"malformed dictionary multipart upload");return 400;

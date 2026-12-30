@@ -14,6 +14,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <stdatomic.h>
+#include "subtitle_asr_status.h"
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 
 /* Limit queue-owned SQL only, not the shared pool or other services.
  * SQL timeout bounds DB locks/slow statements, not a broken transport;
@@ -274,9 +278,29 @@ static bool asr_json_depth_ok(const char *body,size_t bytes) {
     }
     return depth==0U && !quoted;
 }
+/* A live C worker owns an exclusive lock on its immutable snapshot.
+ * Ignore unlocked files left by exited workers. Older installations can
+ * still expose the read-only status socket when no C snapshot exists. */
+static vr_json_document *worker_status(int fd){
+    vr_json_document *doc=NULL;
+    struct stat st;
+    if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&077)||st.st_nlink!=1||
+       st.st_size<=0||st.st_size>65536||flock(fd,LOCK_SH|LOCK_NB)==0||errno!=EWOULDBLOCK)return NULL;
+    size_t n=(size_t)st.st_size;char *body=malloc(n);
+    vr_error ignored={0};
+    if(body&&read(fd,body,n)==(ssize_t)n&&asr_json_depth_ok(body,n))
+        (void)vr_json_parse(body,n,65536,&doc,&ignored);
+    free(body);return doc;
+}
 static vr_json_document *asr_status_fetch(const char *root,const atomic_bool *cancel) {
     struct sockaddr_un addr={.sun_family=AF_UNIX};
     if (!root || !*root || (cancel && atomic_load(cancel))) return NULL;
+    int base=open(root,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+    if(base>=0){
+        int file=openat(base,VR_ASR_STATUS_FILE,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+        close(base);
+        if(file>=0){vr_json_document *doc=worker_status(file);close(file);return doc;}
+    }
     size_t len=strlen(root);
     int n=snprintf(addr.sun_path,sizeof(addr.sun_path),"%s%s.asr-broker-v1/ipc.sock",root,
                    root[len-1]=='/'?"":"/");
@@ -311,9 +335,7 @@ done:
 }
 bool vr_subtitle_asr_runtime_read(vr_db_pool *db,const char *root,
                                    const atomic_bool *cancel,char **response,vr_error *error) {
-    /* Original asr_runtime reads broker status first, selects live generation
-     * assignments second, then reports this API process's resident CUDA pool.
-     * The C API has no local CUDA child/session to query or start. */
+    /* Read the inference owner's snapshot and merge live task assignments. */
     static const char offline[]="{\"state\":\"offline\",\"transport\":\"unix-framed-json\",\"backends\":[]}";
     static const char empty[]="{}";
     static const char cuda[]="{\"available\":true,\"resident\":false,\"loaded\":false}";
@@ -350,7 +372,8 @@ bool vr_subtitle_asr_runtime_read(vr_db_pool *db,const char *root,
     const char *body=vr_db_result_rows(rows)==1?vr_db_result_value(rows,0,0,&n):NULL;
     if(!body||!vr_json_parse(body,n,QUEUE_JSON_MAX,&assignments,error)||
        !vr_json_parse(cuda,sizeof(cuda)-1U,QUEUE_JSON_MAX,&cuda_doc,error))goto done;
-    if(!vr_json_object_copy_value(snapshot,"assignments",assignments,vr_json_root_value(assignments),error)||
+    if(!vr_json_object_copy_value(snapshot,"assignments",assignments,vr_json_root_value(assignments),error))goto done;
+    if(!vr_json_object_has(snapshot,"cuda_runtime")&&
        !vr_json_object_copy_value(snapshot,"cuda_runtime",cuda_doc,vr_json_root_value(cuda_doc),error))goto done;
     if(!vr_json_write(snapshot,response,&n,error))goto done;
     if(n>QUEUE_JSON_MAX){free(*response);*response=NULL;vr_error_set(error,VR_ERROR_INTERNAL,"ASR status projection exceeds limit");goto done;}

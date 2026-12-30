@@ -48,11 +48,18 @@ static int persist(vr_db_pool *db,const vr_knowledge_term_row *row,vr_knowledge_
     if(n){
         if(!alive(cancel,deadline-SQL_RESERVE_MS))return 503;
         vr_embed_exec_outcome result=vr_embedding_execution_run(config,text,n,deadline-SQL_RESERVE_MS,cancel,&vector,e);
-        if(result==VR_EMBED_EXEC_DEADLINE)return 503;
-        if(result!=VR_EMBED_EXEC_OK&&!strcmp(vr_embedding_execution_provider(config),"local"))effects->uncertain=true;
-        if(result==VR_EMBED_EXEC_HELD||effects->uncertain)return 501;
+        if(result==VR_EMBED_EXEC_DEADLINE||!alive(cancel,deadline-SQL_RESERVE_MS))return 503;
+        if(result==VR_EMBED_EXEC_HELD)return 501;
         if(result==VR_EMBED_EXEC_OK){v=&vector;model=vr_embedding_execution_model_key(config);bind_hash=hash;}
-        else if(strcmp(row->kind,"term")||strcmp(vr_embedding_execution_provider(config),"openai"))return 502;
+        else if(strcmp(row->kind,"term")||strcmp(vr_embedding_execution_provider(config),"openai")){
+            if(e->code==VR_ERROR_INVALID_ARGUMENT){
+                char message[sizeof(e->message)];
+                (void)snprintf(message,sizeof(message),"invalid input: %.239s",e->message);
+                vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"%s",message);
+                return 400;
+            }
+            return 502;
+        }
         /* Original openai term fallback: previous vector/model/hash remain;
          * no fabricated model key or hash on a failed embed. */
     }
@@ -110,6 +117,7 @@ int vr_knowledge_item_execute(vr_db_pool *db,const char *body,size_t length,
 #else
     if(!effects||effects->uncertain||!vr_knowledge_snapshot_owner(owner,db,lane))return 501;
     if(!db||!alive(cancel,deadline))return 503;
+    vr_error_clear(e);
     vr_knowledge_term_row row={0};vr_embedding_execution_snapshot *cfg=NULL;
     int rc=vr_knowledge_item_prepare_embedding(body,length,&row,detail,e);
     if(rc!=200)goto done;
@@ -118,11 +126,15 @@ int vr_knowledge_item_execute(vr_db_pool *db,const char *body,size_t length,
      * read/provider access, even if future caller changes admission. */
     if(!gate()){rc=409;*detail="conflict: V1 knowledge writes disabled";goto done;}
     rc=vr_knowledge_snapshot_load(owner,db,lane,deadline,cancel,&cfg,&effects->uncertain,e);
-    if(rc!=200){*detail="knowledge embedding settings unavailable";goto done;}
+    if(rc!=200){
+        *detail=rc==400?e->message:rc==502?"upstream temporarily unavailable":
+            rc==503?"knowledge write interrupted":NULL;
+        goto done;
+    }
     rc=persist(db,&row,VR_KNOWLEDGE_TERM_ADVISORY_DEDUPE,cfg,row.embedding_text,
         row.embedding_text_length,row.embedding_text_hash,cancel,deadline,id,effects,e);
-    *detail=rc==200?NULL:rc==501?"knowledge embedding execution held":
-        rc==502?"upstream temporarily unavailable":rc==503?"knowledge write interrupted":"knowledge write failed";
+    *detail=rc==200?NULL:rc==400?e->message:rc==501?"knowledge embedding execution held":
+        rc==502?NULL:rc==503?"knowledge write interrupted":"internal server error";
 done:vr_embedding_execution_close(cfg);vr_knowledge_term_row_clear(&row);return rc;
 #endif
 }
@@ -156,7 +168,7 @@ int vr_knowledge_import_execute_rows(vr_db_pool *db,const char *format,yyjson_va
         int code=vr_knowledge_import_prepare_row(json,bytes,lang,lang_n,domain,domain_n,cancel,&prepared,&detail);
         free(json);
         if(code==204){++skipped;free(prepared);continue;}
-        if(code==501||code==503||code>=500){free(prepared);rc=code;goto done;}
+        if(code>=500){free(prepared);rc=code;goto done;}
         char id[37]={0};
         if(code==200&&prepared)
             code=vr_knowledge_item_execute(db,prepared,strlen(prepared),owner,lane,effects,cancel,deadline,id,&detail,e);
@@ -169,10 +181,14 @@ int vr_knowledge_import_execute_rows(vr_db_pool *db,const char *format,yyjson_va
         }else{
             char index[32];(void)snprintf(index,sizeof(index),"%zu",i+1U);++failed;
             char message[384];
-            if(code==502)detail=embed_error(e,message);
+            /* Only persistence's embedding failure exposes its static or
+             * numeric adapter error. Snapshot credential failures supply
+             * an already sanitized detail and must keep it. */
+            if(code==502&&!detail)detail=embed_error(e,message);
             if(!row_error(d,errors,50U,"row",index,code==200?"knowledge upsert missing id":detail?detail:"knowledge upsert failed"))goto done;
         }
     }
+    if(!alive(cancel,deadline)){rc=503;goto done;}
     if(!yyjson_mut_obj_add_strcpy(d,obj,"format",format)||!yyjson_mut_obj_add_uint(d,obj,"parsed",total)||
        !yyjson_mut_obj_add_uint(d,obj,"imported",imported)||!yyjson_mut_obj_add_uint(d,obj,"failed",failed)||
        !yyjson_mut_obj_add_uint(d,obj,"skipped",skipped))goto done;
@@ -196,8 +212,8 @@ int vr_knowledge_rebuild_execute(vr_db_pool *db,const char *item_type,const char
     yyjson_mut_doc *d=NULL;yyjson_mut_val *obj=NULL,*errors=NULL;
     int rc=vr_knowledge_snapshot_load(owner,db,lane,deadline,cancel,&cfg,&effects->uncertain,e);if(rc!=200)goto done;
     rc=500;char limit_text[32];(void)snprintf(limit_text,sizeof(limit_text),"%lld",(long long)limit);
-    /* Preserve exact original ordering; bounded all-row materialization
-     * rejects rather than truncates. No transaction exists during SELECT. */
+    /* Keep the size proof and ordered selection in one statement. The
+     * LEFT JOIN keeps a proof row even for an empty or oversized selection. */
     static const char sql[]=
         "WITH selected AS MATERIALIZED (SELECT id,item_type,term,translation,domain,aliases,title,content,description,"
         "last_verified_at,created_at FROM translation_knowledge_items "
@@ -205,33 +221,25 @@ int vr_knowledge_rebuild_execute(vr_db_pool *db,const char *item_type,const char
         "ORDER BY CASE WHEN last_verified_at IS NULL THEN 0 ELSE 1 END,last_verified_at ASC,created_at ASC,id ASC LIMIT $3::integer),"
         "proof AS (SELECT coalesce(sum(octet_length(row_to_json(selected)::text)),0)<=33554432 "
         "AND coalesce(bool_and((" PROOF("aliases") ")='ok'),true) AS ok FROM selected)"
-        " SELECT id::text,item_type,term,translation,domain,aliases::text,title,content,description FROM selected,proof WHERE proof.ok"
+        " SELECT id::text,item_type,term,translation,domain,aliases::text,title,content,description,proof.ok"
+        " FROM proof LEFT JOIN selected ON proof.ok"
         " ORDER BY CASE WHEN last_verified_at IS NULL THEN 0 ELSE 1 END,last_verified_at ASC,created_at ASC,id ASC";
-    /* The proof must distinguish over-budget from an empty selection. */
-    static const char count_sql[]=
-        "WITH selected AS MATERIALIZED (SELECT id,item_type,term,translation,domain,aliases,title,content,description,last_verified_at,created_at "
-        "FROM translation_knowledge_items WHERE ($1::text IS NULL OR item_type=$1) AND ($2::text IS NULL OR status=$2) "
-        "ORDER BY CASE WHEN last_verified_at IS NULL THEN 0 ELSE 1 END,last_verified_at ASC,created_at ASC,id ASC LIMIT $3::integer)"
-        " SELECT count(*)::text,coalesce(sum(octet_length(row_to_json(selected)::text)),0)<=33554432 "
-        "AND coalesce(bool_and((" PROOF("aliases") ")='ok'),true) FROM selected";
     const char *params[]={item_type,status&&*status?status:NULL,limit_text};
-    vr_db_transaction *select_tx=NULL;vr_db_result *proof=NULL;
+    vr_db_transaction *select_tx=NULL;
+    size_t total=0;
     if(!vr_db_transaction_begin(db,&select_tx,e))goto done;
-    if(!command(select_tx,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",e)||
+    if(!command(select_tx,"SET TRANSACTION READ ONLY",e)||
        !command(select_tx,"SET LOCAL statement_timeout='5000ms'",e)||
-       !vr_db_transaction_query(select_tx,count_sql,3,params,&proof,e)||vr_db_result_rows(proof)!=1U)goto select_end;
-    const char *selection_budget=vr_db_result_value(proof,0,1,NULL);
-    if(!selection_budget||(strcmp(selection_budget,"t")&&strcmp(selection_budget,"true"))){rc=501;goto select_end;}
-    if(!vr_db_transaction_query(select_tx,sql,3,params,&rows,e))goto select_end;
-    const char *cnt=vr_db_result_value(proof,0,0,NULL);
-    if(!cnt||strtoull(cnt,NULL,10)!=vr_db_result_rows(rows))goto select_end;
+       !vr_db_transaction_query(select_tx,sql,3,params,&rows,e)||vr_db_result_rows(rows)==0U)goto select_end;
+    const char *selection_budget=vr_db_result_value(rows,0,9,NULL);
+    if(!selection_budget)goto select_end;
+    if(strcmp(selection_budget,"t")){rc=501;goto select_end;}
+    total=vr_db_result_is_null(rows,0,0)?0U:vr_db_result_rows(rows);
     rc=200;
 select_end:
-    vr_db_result_free(proof);
-    if(rc==200){bool ok=vr_db_transaction_commit(select_tx,e);if(!ok)rc=500;}
-    else vr_db_transaction_rollback(select_tx);
+    if(!vr_db_transaction_rollback_checked(select_tx)||!alive(cancel,deadline))rc=503;
     if(rc!=200)goto done;
-    size_t total=vr_db_result_rows(rows),updated=0,failed=0,skipped=0;
+    size_t updated=0,failed=0,skipped=0;
     d=yyjson_mut_doc_new(NULL);obj=d?yyjson_mut_obj(d):NULL;errors=obj?yyjson_mut_obj_add_arr(d,obj,"errors"):NULL;
     rc=500;
     if(!errors||!vr_db_transaction_begin(db,&tx,e)||!command(tx,"SET LOCAL statement_timeout='5000ms'",e))goto done;
@@ -262,9 +270,8 @@ select_end:
         vr_embedding_vector vector={0};
         vr_embed_exec_outcome outcome=vr_embedding_execution_run(cfg,text,n,deadline-SQL_RESERVE_MS,cancel,&vector,e);
         free(text);
-        if(outcome==VR_EMBED_EXEC_DEADLINE){rc=503;goto done;}
-        if(outcome!=VR_EMBED_EXEC_OK&&!strcmp(vr_embedding_execution_provider(cfg),"local"))effects->uncertain=true;
-        if(outcome==VR_EMBED_EXEC_HELD||effects->uncertain){rc=501;goto done;}
+        if(outcome==VR_EMBED_EXEC_DEADLINE||!alive(cancel,deadline-SQL_RESERVE_MS)){rc=503;goto done;}
+        if(outcome==VR_EMBED_EXEC_HELD){rc=501;goto done;}
         if(outcome==VR_EMBED_EXEC_FAILED){++failed;char message[384];
             if(!row_error(d,errors,20U,"id",id,embed_error(e,message)))goto done;
             continue;

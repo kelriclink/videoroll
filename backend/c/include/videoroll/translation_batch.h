@@ -11,6 +11,8 @@ typedef struct {char *text;size_t length;} vr_translation_row;
 typedef struct {vr_translation_row *rows;size_t count;} vr_translation_rows;
 typedef struct {size_t start,end;} vr_translation_range;
 void vr_translation_rows_clear(vr_translation_rows *rows);
+/* Strict JSON object extraction shared by translation and video overview. */
+yyjson_doc *vr_translation_response_object(const char *content,size_t length,vr_error *error);
 bool vr_translation_parse(const char *content,size_t length,size_t count,
                           vr_translation_rows *rows,yyjson_doc **parsed,
                           vr_error *error);

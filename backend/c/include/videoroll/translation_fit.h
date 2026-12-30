@@ -10,4 +10,8 @@
  * On resource/invalid input failure no partial result is returned. */
 bool vr_translation_fit_context(const char *raw,size_t length,const vr_translation_rows *batch,
                                 uint64_t base_tokens,uint64_t budget,yyjson_mut_doc **out,vr_error *error);
+/* Index appends the full JSON reference to an existing system message. */
+bool vr_translation_fit_index_context(const char *raw,size_t length,const vr_translation_rows *batch,
+    size_t system_bytes,size_t system_chars,uint64_t user_tokens,uint64_t budget,
+    yyjson_mut_doc **out,vr_error *error);
 #endif

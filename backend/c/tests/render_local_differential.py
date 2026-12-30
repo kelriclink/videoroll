@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Compare local Rust and C render jobs with disposable PostgreSQL and real FFmpeg."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import time
+
+import source_recovery_differential as f
+from native_subtitle_snapshot_differential import hash_, setting, sql
+from render_dispatch_differential import job_state, seed
+
+
+def c_tick(env, x, expected="rendered"):
+    run = subprocess.run([str(f.C), "render-local-tick", *x["ids"][:2]],
+                         env=env, capture_output=True, text=True, timeout=45)
+    if expected is None:
+        assert run.returncode == 1, run
+        return run.stderr
+    assert run.returncode == 0 and run.stdout.strip() == expected, run
+
+
+def rust_tick(env, x):
+    task, workflow, _ = x["ids"]
+    run = subprocess.run([str(f.RUST), "trial-worker", "--task", task, "--workflow", workflow],
+                         env=env, capture_output=True, text=True, timeout=50)
+    assert run.returncode == 0, run
+    assert job_state(x)[0] == "succeeded", (job_state(x), run)
+
+
+def receipt(x, next_stage=None):
+    task, workflow, _ = x["ids"]
+    job = x["render"]
+    assert job_state(x) == ["succeeded", 1, None, None, None, None], job_state(x)
+    result = json.loads(sql(f"SELECT result::text FROM vr2_jobs WHERE id='{job}'"))
+    event = json.loads(sql(f"SELECT details::text FROM workflow_events WHERE job_id='{job}' AND kind='job.succeeded'"))
+    assert event == {"stage": "render", "result": result}, event
+    key = result["storage_key"]
+    path = x["root"] / key
+    data = path.read_bytes()
+    assert result["sha256"] == hash_(data) and result["size_bytes"] == len(data)
+    assert sql(f"SELECT count(*) FROM assets WHERE task_id='{task}' AND kind='video_final' AND storage_key={f.literal(key)} "
+               f"AND sha256='{result['sha256']}' AND size_bytes={len(data)}") == "1"
+    assert sql(f"SELECT count(*) FROM storage_objects o JOIN storage_object_refs r USING(storage_key) "
+               f"WHERE r.owner_id='{workflow}' AND r.role='video_final' AND r.owner_type='workflow' AND "
+               f"o.state='live' AND o.storage_key={f.literal(key)} AND o.checksum_sha256='{result['sha256']}'") == "1"
+    if next_stage:
+        assert sql(f"SELECT current_stage FROM vr2_workflows WHERE id='{workflow}'") == next_stage
+        assert sql(f"SELECT state||':'||max_attempts FROM vr2_jobs WHERE workflow_id='{workflow}' AND stage='{next_stage}'") == (
+            "pending:1" if next_stage == "publish" else "pending:5")
+        assert sql(f"SELECT status FROM tasks WHERE id='{task}'") == "rendered"
+    return result, path
+
+
+def media(path):
+    probe = json.loads(f.sh("ffprobe", "-v", "error", "-show_entries",
+                           "stream=codec_name,codec_type,pix_fmt,width,height:stream_tags=language", "-of", "json", str(path)))
+    frames = f.sh("ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-threads", "1", "-f", "framemd5", "-")
+    audio = f.sh("ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-f", "md5", "-")
+    return probe, frames, audio
+
+
+def pair(root, env, raw, name, config, export, suffix, next_stage="dubbing"):
+    left = seed(root, env, raw, config, export)
+    rust_tick(env, left)
+    right = seed(root, env, raw, config, export)
+    c_tick(env, right)
+    rust, rust_file = receipt(left)
+    c, c_file = receipt(right, next_stage)
+    if suffix:
+        assert rust["storage_key"].endswith(left["render"] + suffix), rust
+        assert c["storage_key"].endswith(right["render"] + suffix), c
+    else:
+        assert rust["storage_key"] == left["raw"] and c["storage_key"] == right["raw"]
+        assert "render_metrics" not in rust and "render_metrics" not in c
+    expected, actual = media(rust_file), media(c_file)
+    assert expected == actual, (name, expected[0], actual[0], expected[2], actual[2],
+        next(((a, b) for a, b in zip(expected[1].splitlines(), actual[1].splitlines()) if a != b), None),
+        rust.get("render_metrics"), c.get("render_metrics"))
+    if suffix == ".mkv":
+        assert any(s.get("codec_name") == "subrip" and s.get("tags", {}).get("language") == "chi"
+                   for s in actual[0]["streams"])
+        assert f.sh("ffmpeg", "-v", "error", "-i", str(c_file), "-map", "0:s:0", "-f", "srt", "-") == (
+            f.sh("ffmpeg", "-v", "error", "-i", str(rust_file), "-map", "0:s:0", "-f", "srt", "-"))
+    if suffix == "-layout-v2.mp4":
+        assert (root / left["prepared"]).read_bytes() == (root / right["prepared"]).read_bytes()
+        c_bytes = c_file.read_bytes()
+        assert c_bytes.index(b"moov") < c_bytes.index(b"mdat"), "faststart was omitted"
+    if suffix:
+        for field in ("encoder", "pipeline", "subtitle_overlay_mode", "output_video_bitrate"):
+            assert rust["render_metrics"][field] == c["render_metrics"][field], (field, rust, c)
+    c_tick(env, right, "idle")
+    assert receipt(right, next_stage)[0] == c
+    print("PASS", name, "Rust/C decode, audio, output layout, receipt and replay")
+
+
+def recovery(root, env, raw):
+    x = seed(root, env, raw)
+    task, workflow, _ = x["ids"]
+    job = x["render"]
+    setting("workflow.global_pause", {"paused": True})
+    c_tick(env, x, "idle")
+    assert job_state(x) == ["pending", 0, None, None, None, None]
+    setting("workflow.global_pause", {"paused": False})
+    sql(f"UPDATE vr2_jobs SET state='running',lease_token=gen_random_uuid(),lease_until=now()-interval '1 sec' WHERE id='{job}'")
+    c_tick(env, x)
+    receipt(x, "dubbing")
+    assert sql(f"SELECT details->>'previous_state' FROM workflow_events WHERE job_id='{job}' AND kind='job.claimed'") == "running"
+    print("PASS local global pause and expired lease recovery")
+
+    y = seed(root, env, raw)
+    ytask, _, _ = y["ids"]
+    yjob = y["render"]
+    sql("CREATE FUNCTION isolated_render_abort() RETURNS trigger LANGUAGE plpgsql AS $$ "
+        f"BEGIN IF NEW.job_id='{yjob}'::uuid AND NEW.kind='job.succeeded' THEN RAISE EXCEPTION 'isolated render fault'; "
+        "END IF; RETURN NEW; END $$; CREATE TRIGGER isolated_render_abort BEFORE INSERT ON workflow_events "
+        "FOR EACH ROW EXECUTE FUNCTION isolated_render_abort()")
+    c_tick(env, y, None)
+    assert job_state(y)[:4] == ["running", 1, None, None]
+    assert sql(f"SELECT count(*) FROM assets WHERE task_id='{ytask}' AND kind='video_final'") == "0"
+    assert not (root / y["prepared"]).exists()
+    assert not (root / f"v2/render/{ytask}/{yjob}-layout-v2.mp4").exists()
+    assert not list(root.rglob(".vr-new-*"))
+    sql("DROP TRIGGER isolated_render_abort ON workflow_events; DROP FUNCTION isolated_render_abort(); "
+        f"UPDATE vr2_jobs SET lease_until=now()-interval '1 sec',attempts=0 WHERE id='{yjob}'")
+    c_tick(env, y)
+    receipt(y, "dubbing")
+    print("PASS local failed commit removes uncommitted files and permits recovery")
+
+
+def gpu_media(path, raw):
+    original, actual = media(raw), media(path)
+    assert actual[0] == original[0], (actual[0], original[0])
+    assert actual[2] == original[2], (actual[2], original[2])
+    a = [line.rsplit(",", 1)[0] for line in actual[1].splitlines() if not line.startswith("#")]
+    b = [line.rsplit(",", 1)[0] for line in original[1].splitlines() if not line.startswith("#")]
+    assert a == b and a, "video timestamps or frame dimensions changed"
+    frame = ["ffmpeg", "-v", "error", "-ss", "0.6", "-i", str(path), "-map", "0:v:0",
+             "-frames:v", "1", "-pix_fmt", "gray", "-threads", "1", "-f", "rawvideo", "-"]
+    with_subtitle = subprocess.check_output(frame, timeout=15)
+    frame[6] = str(raw)
+    without = subprocess.check_output(frame, timeout=15)
+    assert len(with_subtitle) == len(without) == 360 * 640
+    # Count pixels in the lower third that are white only with subtitles.
+    assert sum(a >= 220 and b < 160 for a, b in zip(with_subtitle[360*420:], without[360*420:])) > 100
+
+
+def wait_for(predicate, process, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and process.poll() is None:
+        if predicate():
+            return
+        time.sleep(.1)
+    raise AssertionError("render did not reach the expected waiting state")
+
+
+def hardware(root, env, raw, device):
+    dev = Path(device)
+    assert stat.S_ISCHR(dev.stat().st_mode), device
+    explicit = {"render": {"use_intel_gpu": True}}
+    missing = seed(root, env, raw, explicit)
+    c_tick(dict(env, INTEL_GPU_RENDER_DEVICE="/dev/dri/renderD999999"), missing)
+    fallback, _ = receipt(missing, "dubbing")
+    assert fallback["render_metrics"]["encoder"] == "libx264", fallback
+    assert fallback["render_metrics"]["gpu_requested"] and fallback["render_metrics"]["gpu_fallback_reason"]
+    print("PASS explicit GPU request with missing device falls back to CPU")
+
+    gpu_env = dict(env, INTEL_GPU_RENDER_DEVICE=device, VIDEOROLL_V2_RENDER_SLOTS="1")
+    h264 = root / "gpu-sample.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(raw), "-threads", "1", "-c:v", "libx264",
+                    "-preset", "veryfast", "-c:a", "copy", str(h264)], check=True, timeout=15)
+    left = seed(root, env, h264, explicit)
+    right = seed(root, env, h264, explicit)
+    rust_tick(gpu_env, left)
+    c_tick(gpu_env, right)
+    r, r_file = receipt(left)
+    c, c_file = receipt(right, "dubbing")
+    for result, out in ((r, r_file), (c, c_file)):
+        metrics = result["render_metrics"]
+        assert metrics["encoder"] == "h264_vaapi" and metrics["decode_mode"] == "vaapi", metrics
+        assert metrics["gpu_device"] == device and metrics["video_rate_control"] == "CQP", metrics
+        gpu_media(out, h264)
+    metrics = c["render_metrics"]
+    if os.environ.get("VIDEOROLL_C_TEST_REQUIRE_VAAPI_OVERLAY") == "1":
+        assert metrics["pipeline"] == "vaapi-overlay" and metrics["subtitle_overlay_mode"] == "live-full-frame", metrics
+    assert (root / left["prepared"]).read_bytes() == (root / right["prepared"]).read_bytes()
+    print("PASS Rust/C H.264 VAAPI decode/encode, ASS, video timestamps and copied audio", metrics["pipeline"])
+
+    # First fail a full GPU render after a successful hardware preflight. The
+    # retry must see an empty private output, and must still encode on VAAPI.
+    wrapper = root / "ffmpeg-retry"
+    wrapper.write_text("""#!/bin/sh
+gpu=0
+hard=0
+render=0
+for arg do
+    case "$arg" in
+        -init_hw_device) gpu=1 ;;
+        -hwaccel) hard=1 ;;
+        -progress) render=1 ;;
+    esac
+done
+if [ "$gpu" = 1 ] && [ "$render" = 1 ]; then
+    if [ "$hard" = 1 ] || [ "$FAIL_GPU" = 1 ]; then
+        printf 'partial data from failed GPU render' >> /proc/self/fd/5
+        exit 1
+    fi
+fi
+if [ "$render" = 1 ] && [ -s /proc/self/fd/5 ]; then
+    printf 'private output not reset\\n' >&2
+    exit 1
+fi
+exec ffmpeg "$@"
+""")
+    wrapper.chmod(0o700)
+    retry_env = dict(gpu_env, VIDEOROLL_V2_FFMPEG=str(wrapper), VIDEOROLL_V2_RENDER_GPU_AUTO="YeS")
+    retry = seed(root, env, h264)
+    c_tick(retry_env, retry)
+    result, out = receipt(retry, "dubbing")
+    metrics = result["render_metrics"]
+    assert metrics["encoder"] == "h264_vaapi" and metrics["decode_mode"] == "software-upload", metrics
+    assert metrics["gpu_auto_enabled"] and metrics["gpu_requested"], metrics
+    gpu_media(out, h264)
+    failed = seed(root, env, h264)
+    c_tick(dict(retry_env, FAIL_GPU="1"), failed)
+    result, out = receipt(failed, "dubbing")
+    metrics = result["render_metrics"]
+    assert metrics["encoder"] == "libx264" and metrics["gpu_fallback_reason"], metrics
+    gpu_media(out, h264)
+    print("PASS automatic GPU selection, software upload retry, and clean CPU fallback")
+
+    # The files and flock semantics below are the Rust admission protocol.
+    # Hold two ASR windows, verify that C waits and can be paused, then release
+    # one window and check that it can complete on the same physical device.
+    waiting = seed(root, env, h264, explicit)
+    task, workflow, _ = waiting["ids"]
+    job = waiting["render"]
+    base = root / ".hardware-admission-v1"
+    identity = f"drm-{dev.stat().st_rdev}"
+    queue = base / f"{identity}-render-queue"
+    with (base / f"{identity}-asr.lock").open("a+") as a, (base / f"{identity}-asr.slot-1.lock").open("a+") as b:
+        for lane in (a, b):
+            fcntl.flock(lane, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lane.seek(0)
+            lane.truncate()
+            lane.write("2400\n")
+            lane.flush()
+        stale = queue / "00000000000000000000-stale.ticket"
+        stale.touch()
+        with subprocess.Popen([str(f.C), "render-local-tick", task, workflow], env=gpu_env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                wait_for(lambda: not stale.exists() and bool(list(queue.glob("*.ticket"))), process)
+                assert sql(f"SELECT result#>>'{{render_progress,operation}}' FROM vr2_jobs WHERE id='{job}'") == (
+                    "waiting_hardware_render")
+                setting("workflow.global_pause", {"paused": True})
+                stdout, stderr = process.communicate(timeout=15)
+                assert process.returncode == 0 and stdout.strip() == "idle", (stdout, stderr)
+                assert job_state(waiting) == ["pending", 0, None, None, None, None]
+                assert not list(queue.glob("*.ticket")) and not list(root.rglob(".vr-new-*"))
+            finally:
+                setting("workflow.global_pause", {"paused": False})
+                if process.poll() is None:
+                    process.kill()
+        fcntl.flock(b, fcntl.LOCK_UN)
+        c_tick(gpu_env, waiting)
+    receipt(waiting, "dubbing")
+    print("PASS shared OpenVINO lanes, abandoned ticket cleanup, pause refund and VAAPI resume")
+
+
+def run(root, db):
+    env = f.env_for(root, db)
+    setting("subtitle.auto_profile", {"auto_dub_p2": False, "auto_publish": False,
+                                      "video_crf": 20, "video_preset": "veryfast"})
+    setting("workflow.global_pause", {"paused": False})
+    raw = root / "sample.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=360x640:d=3",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-threads", "1", "-c:v", "mpeg4",
+                    "-c:a", "aac", "-shortest", str(raw)], check=True, timeout=15)
+    pair(root, env, raw, "bilingual hard subtitles", {}, True, "-layout-v2.mp4")
+    pair(root, env, raw, "hard subtitles take precedence", {"render": {"burn_in": True, "soft_sub": True}},
+         False, "-layout-v2.mp4")
+    pair(root, env, raw, "soft subtitles", {"render": {"burn_in": False, "soft_sub": True}}, True, ".mkv")
+    pair(root, env, raw, "original reuse", {"render": {"burn_in": False, "soft_sub": False}}, True, None)
+    x = seed(root, env, raw, {"parallel_youdub": True})
+    c_tick(env, x)
+    receipt(x, "publish")
+    print("PASS local parallel dubbing leaves primary workflow at publication")
+    recovery(root, env, raw)
+    device = os.environ.get("VIDEOROLL_C_TEST_VAAPI_DEVICE")
+    if device:
+        hardware(root, env, raw, device)
+    else:
+        print("SKIP hardware cases (set VIDEOROLL_C_TEST_VAAPI_DEVICE)")
+
+
+if __name__ == "__main__":
+    try:
+        with tempfile.TemporaryDirectory(prefix="vr-render-local-") as work:
+            run(Path(work), f.initialize())
+    finally:
+        if f.created:
+            subprocess.run(["docker", "rm", "-f", "-v", f.CONTAINER], check=True, stdout=subprocess.DEVNULL)

@@ -172,8 +172,19 @@ static bool normalize(vr_json_document *out,const vr_json_document *raw,vr_error
     }
     return vr_json_object_set_string_array(out,"auto_publish_platforms",items,lengths,count,e);
 }
+bool vr_subtitle_auto_profile_normalize(const char *input,size_t n,char **response,vr_error *e) {
+    vr_json_document *raw=NULL,*out=NULL;
+    *response=NULL;
+    bool okay=vr_json_parse(input,n,PROFILE_MAX,&raw,e) &&
+        vr_json_parse(defaults,strlen(defaults),PROFILE_MAX,&out,e) &&
+        normalize(out,raw,e) && vr_json_write(out,response,&n,e);
+    vr_json_document_free(raw);vr_json_document_free(out);
+    if (!okay && e->code==VR_ERROR_NONE) vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"unable to normalize subtitle profile");
+    return okay;
+}
+
 bool vr_subtitle_auto_profile_read(vr_db_pool *db,char **response,vr_error *e) {
-    vr_db_result *r=NULL;vr_json_document *raw=NULL,*out=NULL;
+    vr_db_result *r=NULL;
     *response=NULL;
     /* Rust settings::effective deserializes the whole saved JSONB before
      * normalized_profile can ignore unknown fields. Keep the existing
@@ -191,10 +202,8 @@ bool vr_subtitle_auto_profile_read(vr_db_pool *db,char **response,vr_error *e) {
     if (!vr_db_query_params(db,query,0,NULL,&r,e)) return false;
     size_t n=0;const char *s=vr_db_result_value(r,0,0,&n);
     if(!s)vr_error_set(e,VR_ERROR_INTERNAL,"subtitle auto profile value exceeds qualified bounds");
-    bool okay=s && vr_json_parse(s,n,PROFILE_MAX,&raw,e) &&
-        vr_json_parse(defaults,strlen(defaults),PROFILE_MAX,&out,e) &&
-        normalize(out,raw,e) && vr_json_write(out,response,&n,e);
-    vr_db_result_free(r);vr_json_document_free(raw);vr_json_document_free(out);return okay;
+    bool okay=s && vr_subtitle_auto_profile_normalize(s,n,response,e);
+    vr_db_result_free(r);return okay;
 }
 
 static bool eqv(yyjson_val *v,const char *s){

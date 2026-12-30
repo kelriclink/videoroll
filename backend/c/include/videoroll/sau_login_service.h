@@ -16,10 +16,9 @@ typedef struct {
     unsigned timeout_whole_seconds; /* validated/configured Rust Duration::as_secs */
     const char *display, *browser_url;
 } vr_sau_login_config;
-/* Actual protected HTTP preflight/qualified orchestrator proxy. The C
- * standalone role still has no native login consumer and returns the
- * original disabled-start conflict after structural extraction. */
-unsigned vr_sau_login_http(const vr_config *,bool native,const char *platform,
+/* Protected standalone admission for an external browser worker, or the
+ * orchestrator's single-request proxy. */
+unsigned vr_sau_login_http(const vr_config *,vr_db_pool *,bool native,const char *platform,
         const char *json,size_t length,const atomic_bool *,char **body,bool *plain);
 /* Typed structural extraction. HTTP extractor/framing details intentionally held. */
 unsigned vr_sau_login_start_json(vr_db_pool *,const vr_sau_login_gate *,

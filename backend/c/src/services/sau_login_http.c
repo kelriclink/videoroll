@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_login_service.h"
+#include "videoroll/sau_native_read.h"
 #include "videoroll/social_accounts.h"
 #include "videoroll/management.h"
 #include "videoroll/agent_verification.h"
@@ -84,7 +85,7 @@ static unsigned login_plain(char **body,bool *plain,unsigned status,const char *
 }
 /* Rust gateway LoginRequest denies unknown fields, native Start ignores
  * them. Both accept Serde's one-element positional struct sequence. */
-unsigned vr_sau_login_http(const vr_config *cfg,bool native,const char *platform,
+unsigned vr_sau_login_http(const vr_config *cfg,vr_db_pool *db,bool native,const char *platform,
     const char *raw,size_t len,const atomic_bool *cancel,char **body,bool *plain){
     if(!body||!plain)return 500U;
     *body=NULL;*plain=false;
@@ -111,9 +112,19 @@ unsigned vr_sau_login_http(const vr_config *cfg,bool native,const char *platform
     }
     if(!ok||!yyjson_is_str(v)){status=login_plain(body,plain,422U,"Failed to deserialize the JSON body into the target type");goto done;}
     if(stopped(cancel)){status=detail(body,503U,"{\"detail\":\"service temporarily unavailable\"}");goto done;}
-    /* Original native cfg gate precedes platform/name or any transaction.
-     * C has no qualified native browser owner: do not strand a pending row. */
-    if(native){status=detail(body,409U,"{\"detail\":\"conflict: native SAU browser login not explicitly enabled\"}");goto done;}
+    if(native){
+        const bool enabled=cfg&&cfg->sau_external_login;
+        const char *name=yyjson_get_str(v);
+        /* The native validator takes C strings. Preserve the disabled and
+         * platform validation order before rejecting an embedded NUL. */
+        if(enabled&&platform&&memchr(name,0,yyjson_get_len(v))){
+            status=detail(body,400U,"{\"detail\":\"invalid input: invalid account name\"}");
+            goto done;
+        }
+        status=vr_sau_native_session_start(db,enabled,platform,name,
+            cfg?cfg->sau_login_browser_url:NULL,cancel,body);
+        goto done;
+    }
     if(!platform_canonical(platform)){status=detail(body,400U,"{\"detail\":\"invalid input: unsupported SAU platform\"}");goto done;}
     const char *name=yyjson_get_str(v);size_t n=yyjson_get_len(v),offset=0,count=0;
     if(!vr_management_trim_unicode_space(name,n,&offset,&n)||!n||n>400U)goto bad_name;

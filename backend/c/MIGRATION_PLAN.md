@@ -1,28 +1,40 @@
 # C 后端迁移计划
 
-更新日期：2026-12-23
-仓库基线：`f74484f` (`main`, 本次迁移的 Rust 源码基线)
-路由清单基线：`backend/c/contracts/legacy_routes.json`，源快照 `f74484f`
+更新日期为 2026-12-28。迁移以当前 Rust 正式路由和调用链为准。
 
-## 当前扫描结果
+## 当前范围
 
-本计划只覆盖 `backend/c/` 的后端重构。前端和现有生产 Rust 部署不在本计划的变更范围内。C 后端是并行实现；在逐项契约验收完成前，不代表可以切换生产流量。
+正式 `/api/v1`、RenderWorker 协议和各独立服务是迁移目标。实验 `/api/v2`、React 预览和相关 C 草稿已移除。现行生产网关、数据库、队列及 Worker 归属保持原样。现有二进制名、部署变量、鉴权头、数据库标签和兼容视图仍由正式链路使用。
+
+历史 FastAPI 路由清单 `backend/c/contracts/legacy_routes.json` 共有 217 条，登记为已实现 176 条、部分实现 40 条、未开始 1 条。这里记录的是源码覆盖，未代表运行验收。该清单没有覆盖所有 Rust 正式 API 增量，不能用来计算 Rust 到 C 的全量完成率。下文各批次数字是当时的历史记录。
+
+正式入口的最新源码盘点见 [Rust 到 C 的 API 审计](docs/RUST_C_API_AUDIT_20261228.md)，包含 304 项和逐条运行条件。
 
 | 服务 | 路由总数 | C 已实现 | 部分实现 | 未开始 |
 |---|---:|---:|---:|---:|
-| `orchestrator_api` | 132 | 97 | 21 | 14 |
-| `subtitle_service` | 55 | 35 | 9 | 11 |
-| `youtube_ingest` | 9 | 9 | 0 | 0 |
-| `bilibili_publisher` | 10 | 8 | 2 | 0 |
-| `social_publisher` | 9 | 3 | 0 | 6 |
-| `egress_gateway` | 2 | 1 | 0 | 1 |
-| **合计** | **217** | **153** | **32** | **32** |
+| orchestrator_api | 132 | 108 | 24 | 0 |
+| subtitle_service | 55 | 45 | 10 | 0 |
+| youtube_ingest | 9 | 9 | 0 | 0 |
+| bilibili_publisher | 10 | 8 | 2 | 0 |
+| social_publisher | 9 | 5 | 3 | 1 |
+| egress_gateway | 2 | 1 | 1 | 0 |
+| **合计** | **217** | **176** | **40** | **1** |
 
-当前 0 条路由标为 `contract_verified`；所有条目的 `contract_status` 仍为 `inventory_only`。内部服务 allow-list 的 72 条只表示该路径被服务边界接纳，不表示 C 业务处理器已实现。
+## 本轮正式 API 迁移
 
-最近已迁移 `POST /tasks/actions/resume_failed_recent`、YouTube 下载入队 admission，以及同步下载 action 的 C 下载执行和结算。同步 action 已能执行实际 C 管理的 yt-dlp 下载；入队 route 仍交由 Rust Worker 执行。两条 YouTube 下载路由继续登记为 `partial`，契约状态仍是 `inventory_only`。C 代码已有 HTTP/数据库/JSON/安全存储基础层，部分设置、任务读取、媒体读取、字幕入队、Worker 协议和 YouTube ingest 路由已接通。路由状态和 `backend/c/README.md` 的功能说明应分开看：`implemented` 只代表 C 有处理逻辑，不能据此推断与 Rust 已完成行为差分。
-
-迁移要求：每个功能开始实现前，逐项读完原 Rust 入口、全部相关调用链、数据结构、错误语义、状态/事务边界、前端调用及已有测试；记录原文件及对应 C 代码，优先用同一份隔离数据做 Rust/C 请求及状态差分。无法验证的行为不得标记为完整契约验收，也不得提前切换生产。
+- 自动、远程和订阅下载沿用原有入队事务与归属。保留视频事务锁和唯一键去重，竞争失利时先确认回滚再读取胜出的任务。继续由原有 Worker 消费已入队任务。
+- 手动下载改由 C 后台执行，最多两个并发。浏览器断开只释放响应，已受理的下载继续执行。补上历史任务进度和已完成产物的大小回填，以及现有读取路径的 HEAD 支持。
+- C 接入 YouDub 和 MOSS 批量设置写入，沿用控制文件、共享文件锁和原子替换。
+- C 已接桌面授权与兑换、资源采样、终态存储及工作目录清理。桌面保留独立 Unix socket 和未使用授权的事务兑换。
+- 独立 Egress 的内部 `POST /fetch` 已接 C。C 在鉴权后读取有界请求体，逐跳校验并固定连接地址。服务端已迁，Rust 内部研究调用和不同输入边界尚待对齐。
+- Whisper 上传、下载及删除、嵌入模型下载及删除已接 C 路由和构建配置。
+- 独立 YouTube 服务新增来源详情 GET/HEAD，沿用服务 HMAC 鉴权。浏览器入口没有增加该路由。
+- SAU 单平台发布接入正式 `/api/v1/tasks/{id}/actions/publish`，保留审核、媒体校验、按账号加锁、请求指纹重放和 `rust-v2` 入队。C 在任务锁内复核原生素材仍处于 `live` 状态。
+- `publish_all` 在非 mixed 模式下逐平台独立提交并返回回执和错误。历史 `failed` 和 `unknown` 结果仍要求人工核验。mixed 模式可重放既有回执，新批次尚未接入。
+- 增加管理员 `GET/HEAD /api/v1/tasks/{id}/publish_batches/{batch_id}`。这是本轮新增的 C 接口，详情复用列表投影和回执合并，分别判断任务与批次是否存在。
+- 需要新发起 AI 审核时，C 发布仍因缺少已接入的可信模型传输而拒绝入队。现有 SAU 执行和队列归属保持原样。
+- 正式接口仍有缺口，包括 mixed 发布新批次、发布 AI 审核、部分账号及浏览器操作、YouDub 驻留进程控制，以及字幕知识库和研究执行。Bilibili P2 与 SAU 人工发布回执已接入 C 路由，尚未做运行验证。
+- 本轮仅做 C 语法检查与 diff 检查，未完整构建、未运行测试或服务，未部署。接口是否与 Rust 完全等价仍需隔离差分验证。
 
 ### 本次迁移记录：字幕无 context 初译与 targeted repair 的真实原 prompt（纯核心）
 

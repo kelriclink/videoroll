@@ -1,5 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/egress_fetch_lifecycle.h"
+#ifdef VR_EGRESS_HTTP
+#include "videoroll/egress_fetch_http.h"
+#include "videoroll/curl_runtime.h"
+#include <netdb.h>
+#include <pthread.h>
+#endif
 #include "videoroll/youtube_rss_transport.h"
 #include "videoroll/youtube_home_transport.h"
 #include "videoroll/youtube_home_run.h"
@@ -17,7 +23,12 @@
 #include <strings.h>
 #include <time.h>
 
+#ifdef VR_EGRESS_HTTP
+#include "egress_pinned_curl.h"
+#define FIELD_MAX 256U
+#else
 #include "youtube_rss_wire.h"
+#endif
 typedef struct {
     vr_egress_response_field fields[FIELD_MAX];
     size_t used;
@@ -31,6 +42,7 @@ struct vr_egress_lifecycle {
     size_t current_len;
     int64_t deadline;
     unsigned hop,code;
+    bool bare_response;
     owned_headers headers;
     vr_egress_response_body body;
     char *answer;
@@ -194,7 +206,8 @@ static bool copy_headers(owned_headers *out,const vr_egress_response_field *fiel
 }
 static bool project(vr_egress_lifecycle *s,const vr_egress_response_field *fields,size_t count,vr_egress_fetch_error *e){
     vr_egress_fetch_error denied;
-    if(!vr_egress_response_project(s->code,s->current,s->current_len,fields,count,s->hop,s->payload.redirects,&s->body,&s->answer,&denied))
+    if(!(s->bare_response?vr_egress_response_http:vr_egress_response_project)(
+        s->code,s->current,s->current_len,fields,count,s->hop,s->payload.redirects,&s->body,&s->answer,&denied))
         return fail(s,e,denied.status,denied.detail);
     if(!alive(s,e))return false;
     memset(&s->pin,0,sizeof(s->pin));clear_headers(&s->headers);vr_egress_response_body_clear(&s->body);
@@ -242,6 +255,7 @@ void vr_egress_lifecycle_free(vr_egress_lifecycle *s){
     vr_egress_fetch_clear(&s->payload);free(s->answer);free(s);
 }
 
+#ifndef VR_EGRESS_HTTP
 /* B126: owning transport draft. Never use the synthetic B105 gate as
  * real authority. The missing operator must hold authenticated raw ingress,
  * standalone process/permit and resolver-job ownership until release. */
@@ -264,6 +278,7 @@ typedef struct {
 } egress_transport_operator;
 static bool transport_authority(void){return false;}
 static const egress_transport_operator *transport_operator(void){return NULL;}
+#endif
 typedef struct {
     vr_egress_lifecycle *life;
     vr_egress_target target;
@@ -438,6 +453,9 @@ done:
     curl_slist_free_all(resolved);curl_slist_free_all(headers);clear_headers(&c.headers);
     if(!ok)return failed(life,e);return true;
 }
+#ifdef VR_EGRESS_HTTP
+#include "egress_fetch_http.inc"
+#else
 bool vr_egress_fetch_execute_draft(const char *raw,size_t n,const atomic_bool *cancel,
                                   char **out,vr_egress_fetch_error *e){
     if(!out||*out)return failed(NULL,e);
@@ -1037,3 +1055,5 @@ vr_youtube_home_run_state vr_youtube_home_run_native(vr_youtube_home_run *r,cons
     bool applied=vr_youtube_home_transport_execute_draft(r->claim,cancel,&outcome,json,length,e);
     return home_run_applied(r,applied,outcome,json,length,e);
 }
+
+#endif

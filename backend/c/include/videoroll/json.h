@@ -133,5 +133,8 @@ bool vr_json_write_pretty(const vr_json_document *document, char **output,
 bool vr_json_write_canonical(const vr_json_document *document, size_t max_bytes,
                              char **output, size_t *output_length,
                              vr_error *error);
+/* Rust Value fingerprints require original numeric tokens, including -0. */
+bool vr_json_canonicalize_serde(const char *input, size_t length, size_t limit,
+                                char **output, size_t *output_length, vr_error *error);
 
 #endif

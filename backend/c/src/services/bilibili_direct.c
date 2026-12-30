@@ -1,15 +1,14 @@
 #include "videoroll/bilibili_direct.h"
+#include "bilibili_direct_private.h"
 #include "videoroll/storage.h"
 #include "videoroll/management.h"
-#include "yyjson.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unicode/utf8.h>
 
-#define INPUT_LIMIT (2U*1024U*1024U)
-typedef struct {const char *s;size_t n;} text;
-typedef struct {text kind,key;} media;
-typedef struct {media video;text title;} part;
+typedef vr_bili_text text;
+typedef vr_bili_media_ref media;
+typedef vr_bili_media_part part;
 static bool equals(text t,const char *str){return t.n==strlen(str)&&!memcmp(t.s,str,t.n);}
 static bool same(text x,text y){return x.n==y.n&&!memcmp(x.s,y.s,x.n);}
 static text string(yyjson_val *v){return (text){yyjson_get_str(v),yyjson_get_len(v)};}
@@ -27,19 +26,48 @@ static bool unique(yyjson_val *obj,const char *const *keys,size_t count){
     }
     return true;
 }
-static bool ref_parse(yyjson_val *v,media *out){
+static int ref_parse(yyjson_val *v,bool sequences,media *out){
     static const char *const keys[]={"type","key"};
-    if(!unique(v,keys,2U))return false;
-    yyjson_val *kind=yyjson_obj_get(v,"type"),*key=yyjson_obj_get(v,"key");
-    if((kind&&!yyjson_is_str(kind))||!yyjson_is_str(key))return false;
-    out->kind=kind?string(kind):(text){"storage",7U};out->key=string(key);return true;
+    yyjson_val *kind=NULL,*key=NULL;
+    bool sequence=sequences&&yyjson_is_arr(v);
+    if(sequence){kind=yyjson_arr_get(v,0);key=yyjson_arr_get(v,1);}
+    else if(unique(v,keys,2U)){kind=yyjson_obj_get(v,"type");key=yyjson_obj_get(v,"key");}
+    else return 422;
+    if((kind&&!yyjson_is_str(kind))||!yyjson_is_str(key))return 422;
+    if(sequence&&yyjson_arr_size(v)>2U)return 400;
+    out->kind=kind?string(kind):(text){"storage",7U};out->key=string(key);return 200;
 }
-static bool part_parse(yyjson_val *v,part *out){
+static int part_parse(yyjson_val *v,bool sequences,part *out){
     static const char *const keys[]={"video","title"};
-    if(!unique(v,keys,2U)||!ref_parse(yyjson_obj_get(v,"video"),&out->video))return false;
-    yyjson_val *title=yyjson_obj_get(v,"title");
-    if(!yyjson_is_str(title))return false;
-    out->title=string(title);return true;
+    yyjson_val *source=NULL,*title=NULL;
+    bool sequence=sequences&&yyjson_is_arr(v);
+    if(sequence){source=yyjson_arr_get(v,0);title=yyjson_arr_get(v,1);}
+    else if(unique(v,keys,2U)){source=yyjson_obj_get(v,"video");title=yyjson_obj_get(v,"title");}
+    else return 422;
+    int status=ref_parse(source,sequences,&out->video);
+    if(status!=200)return status;
+    if(!yyjson_is_str(title))return 422;
+    if(sequence&&yyjson_arr_size(v)>2U)return 400;
+    out->title=string(title);return 200;
+}
+int vr_bili_direct_media_parse(yyjson_val *video,yyjson_val *parts,yyjson_val *cover,
+    bool sequences,vr_bili_direct_media *out){
+    memset(out,0,sizeof(*out));
+    int status=ref_parse(video,sequences,&out->video);
+    if(status!=200)return status;
+    if(parts){
+        if(!yyjson_is_arr(parts))return 422;
+        size_t i,max;yyjson_val *item;
+        yyjson_arr_foreach(parts,i,max,item){
+            part parsed;
+            status=part_parse(item,sequences,&parsed);
+            if(status!=200)return status;
+            if(out->part_count<2U)out->parts[out->part_count]=parsed;
+            out->part_count++;
+        }
+    }
+    out->has_cover=cover&&!yyjson_is_null(cover);
+    return out->has_cover?ref_parse(cover,sequences,&out->cover):200;
 }
 static bool fail(vr_error *e,const char *message){vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"%s",message);return false;}
 static bool check_ref(media input,vr_error *e){
@@ -75,38 +103,14 @@ static yyjson_mut_val *part_json(yyjson_mut_doc *doc,part input){
        !yyjson_mut_obj_add_val(doc,v,"title",yyjson_mut_strncpy(doc,input.title.s,input.title.n)))return NULL;
     return v;
 }
-int vr_bilibili_direct_media_plan(const char *raw,size_t length,char **response,vr_error *e){
-    *response=NULL;vr_error_clear(e);int status=500;
-    if(!raw||!length||length>INPUT_LIMIT){fail(e,"invalid JSON body");return 400;}
-    yyjson_doc *input=yyjson_read(raw,length,0U);yyjson_mut_doc *out=NULL;
-    if(!input){fail(e,"invalid JSON body");return 400;}
-    yyjson_val *root=yyjson_doc_get_root(input);
-    static const char *const keys[]={"video","video_parts","cover","force_retry","typeid_mode"};
-    if(!unique(root,keys,5U))goto data_error;
-    media video,cover;part parts[2];memset(parts,0,sizeof(parts));
-    bool force=false,have_cover=false;size_t count=0;
-    text mode={"bilibili_predict",16U};
-    yyjson_val *v=yyjson_obj_get(root,"force_retry");
-    if(v){if(!yyjson_is_bool(v))goto data_error;force=yyjson_get_bool(v);}
-    v=yyjson_obj_get(root,"typeid_mode");
-    if(v){if(!yyjson_is_str(v))goto data_error;mode=string(v);}
-    if(!ref_parse(yyjson_obj_get(root,"video"),&video))goto data_error;
-    v=yyjson_obj_get(root,"video_parts");
-    if(v){
-        if(!yyjson_is_arr(v))goto data_error;
-        size_t i,max;yyjson_val *p;
-        yyjson_arr_foreach(v,i,max,p){
-            part parsed;if(!part_parse(p,&parsed))goto data_error;
-            if(count<2U)parts[count]=parsed;
-            count++;
-        }
-    }
-    v=yyjson_obj_get(root,"cover");
-    if(v&&!yyjson_is_null(v)){if(!ref_parse(v,&cover))goto data_error;have_cover=true;}
-    if(force){vr_error_set(e,VR_ERROR_CONFLICT,"force_retry risks duplicate external archives; reconcile before retry");status=409;goto done;}
-    if(!equals(mode,"meta")&&!equals(mode,"bilibili_predict")&&!equals(mode,"ai_summary")){
-        vr_error_set(e,VR_ERROR_CONFLICT,"unsupported Bilibili typeid_mode");status=409;goto done;
-    }
+int vr_bili_direct_media_plan_build(const vr_bili_direct_media *request,text mode,char **response,vr_error *e){
+    *response=NULL;
+    int status=500;
+    yyjson_mut_doc *out=NULL;
+    media video=request->video,cover=request->cover;
+    const part *parts=request->parts;
+    size_t count=request->part_count;
+    bool have_cover=request->has_cover;
     if(!check_ref(video,e))goto invalid;
     if(count!=0U&&count!=2U){fail(e,"video_parts must contain P1 and P2");goto invalid;}
     if(count==2U){
@@ -138,10 +142,37 @@ int vr_bilibili_direct_media_plan(const char *raw,size_t length,char **response,
     yyjson_mut_doc_set_root(out,obj);*response=yyjson_mut_write(out,0U,NULL);
     if(!*response)goto done;
     status=200;goto done;
-data_error:
-    status=422;goto done;
 invalid:
     status=400;
 done:
-    yyjson_mut_doc_free(out);yyjson_doc_free(input);return status;
+    yyjson_mut_doc_free(out);return status;
+}
+
+int vr_bilibili_direct_media_plan(const char *raw,size_t length,char **response,vr_error *e){
+    *response=NULL;vr_error_clear(e);
+    yyjson_doc *input=raw&&length&&length<=VR_BILI_DIRECT_BODY_MAX?yyjson_read(raw,length,0):NULL;
+    if(!input){fail(e,"invalid JSON body");return 400;}
+    yyjson_val *root=yyjson_doc_get_root(input),*v;
+    static const char *const keys[]={"video","video_parts","cover","force_retry","typeid_mode"};
+    vr_bili_direct_media request;
+    bool force=false;
+    text mode={"bilibili_predict",sizeof("bilibili_predict")-1U};
+    int status=422;
+    if(!unique(root,keys,5U))goto done;
+    v=yyjson_obj_get(root,"force_retry");
+    if(v){if(!yyjson_is_bool(v))goto done;force=yyjson_get_bool(v);}
+    v=yyjson_obj_get(root,"typeid_mode");
+    if(v){if(!yyjson_is_str(v))goto done;mode=string(v);}
+    status=vr_bili_direct_media_parse(yyjson_obj_get(root,"video"),yyjson_obj_get(root,"video_parts"),
+        yyjson_obj_get(root,"cover"),false,&request);
+    if(status!=200)goto done;
+    if(force){
+        vr_error_set(e,VR_ERROR_CONFLICT,"force_retry risks duplicate external archives; reconcile before retry");
+        status=409;
+    }else if(!equals(mode,"meta")&&!equals(mode,"bilibili_predict")&&!equals(mode,"ai_summary")){
+        vr_error_set(e,VR_ERROR_CONFLICT,"unsupported Bilibili typeid_mode");
+        status=409;
+    }else status=vr_bili_direct_media_plan_build(&request,mode,response,e);
+done:
+    yyjson_doc_free(input);return status;
 }

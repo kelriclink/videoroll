@@ -5,8 +5,11 @@
 #include "videoroll/subtitle_knowledge_rebuild_preflight.h"
 #include "videoroll/subtitle_knowledge_validate.h"
 #include "videoroll/crypto.h"
+#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static const char marker;
 struct vr_diagnostic_route_owner {
@@ -28,9 +31,22 @@ static bool snapshot_command(vr_db_transaction *tx,const char *sql,vr_error *e){
     vr_db_result *r=NULL;bool ok=vr_db_transaction_query(tx,sql,0,NULL,&r,e);
     vr_db_result_free(r);return ok;
 }
+static bool snapshot_lock(pthread_mutex_t *lane,int64_t deadline,const atomic_bool *cancel){
+    int64_t now=vr_knowledge_term_now_ms();
+    if(now<0||now>=deadline)return false;
+    if(deadline-now>3000)deadline=now+3000;
+    while(vr_knowledge_term_active(cancel,deadline)){
+        int rc=pthread_mutex_trylock(lane);
+        if(!rc)return true;
+        if(rc!=EBUSY)return false;
+        const struct timespec pause={.tv_nsec=10000000L};
+        (void)nanosleep(&pause,NULL);
+    }
+    return false;
+}
 int vr_knowledge_snapshot_load(const vr_diagnostic_route_owner *o,vr_db_pool *db,pthread_mutex_t *lane,
     int64_t deadline,const atomic_bool *cancel,vr_embedding_execution_snapshot **cfg,bool *uncertain,vr_error *e){
-    if(!vr_knowledge_snapshot_owner(o,db,lane)||!cfg||*cfg||!uncertain||*uncertain)return 501;
+    if(!vr_knowledge_snapshot_owner(o,db,lane)||!cfg||*cfg||!uncertain||*uncertain||!e)return 501;
     if(!vr_knowledge_term_active(cancel,deadline))return 503;
     static const char sql[]=
         "WITH raw AS MATERIALIZED (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.translate'),'null'::jsonb) v),"
@@ -49,8 +65,11 @@ int vr_knowledge_snapshot_load(const vr_diagnostic_route_owner *o,vr_db_pool *db
         "ELSE '{}'::jsonb END ELSE '{}'::jsonb END)::text END FROM checked";
     vr_db_result *r=NULL;vr_db_transaction *tx=NULL;
     size_t n=0;char *buf=NULL;int rc=500;
-    if(!vr_db_transaction_begin(db,&tx,e))return 500;
+    /* Share the short settings read with the other diagnostics. Neither
+     * provider work nor a knowledge write may hold this lock. */
+    if(!snapshot_lock(lane,deadline,cancel))return 503;
     if(!vr_knowledge_term_active(cancel,deadline)){rc=503;goto release;}
+    if(!vr_db_transaction_begin(db,&tx,e))goto release;
     if(!snapshot_command(tx,"SET TRANSACTION READ ONLY",e)||
        !snapshot_command(tx,"SET LOCAL statement_timeout='3000ms'",e))goto release;
     if(!vr_knowledge_term_active(cancel,deadline)){rc=503;goto release;}
@@ -68,7 +87,8 @@ release:
     vr_db_result_free(r);
     /* Read only: no durable effect to invent. A failed ACK quarantines the
      * connection and interrupts the batch, even if earlier rows committed. */
-    if(!vr_db_transaction_rollback_checked(tx))rc=503;
+    if(tx&&!vr_db_transaction_rollback_checked(tx))rc=503;
+    (void)pthread_mutex_unlock(lane);
     if(!vr_knowledge_term_active(cancel,deadline))rc=503;
     if(rc!=200){if(buf){vr_crypto_clear(buf,n+YYJSON_PADDING_SIZE);free(buf);}return rc;}
     yyjson_doc *doc=yyjson_read_opts(buf,n,YYJSON_READ_INSITU,NULL,NULL);
@@ -76,13 +96,13 @@ release:
     if(doc){
         if(vr_embedding_execution_open(yyjson_doc_get_root(doc),getenv("SUBTITLE_RAG_EMBEDDING_API_KEY"),cfg,e)){
             rc=200;
-            if(strcmp(vr_embedding_execution_provider(*cfg),"openai")){
-                vr_embedding_execution_close(*cfg);
-                *cfg=NULL;
-                rc=501;
-            }
-        }else if(e->code==VR_ERROR_INVALID_ARGUMENT)rc=400;
-        else if(e->code==VR_ERROR_UNAVAILABLE)rc=501;
+        }else if(e->code==VR_ERROR_INVALID_ARGUMENT){
+            char detail[sizeof(e->message)];
+            (void)snprintf(detail,sizeof(detail),"invalid input: %.239s",e->message);
+            vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"%s",detail);
+            rc=400;
+        }else if(e->code==VR_ERROR_UNAVAILABLE)rc=502; /* stored credential could not be recovered */
+        else if(e->code==VR_ERROR_INVALID_CONFIGURATION)rc=501;
     }
     yyjson_doc_free(doc);
     vr_crypto_clear(buf,n+YYJSON_PADDING_SIZE);
@@ -139,18 +159,40 @@ int vr_knowledge_http_run(vr_knowledge_operation op,vr_db_pool *db,pthread_mutex
         *response=NULL;
         rc=500;
         detail="knowledge write outcome unknown";
+        *plain=false;
     }
     if(rc==200&&doc)*response=yyjson_mut_write(doc,0,NULL);
     yyjson_mut_doc_free(doc);
+    if(rc==200&&!*response){
+        rc=500;
+        *plain=false;
+    }
+    bool partial_import=op==VR_KNOW_IMPORT&&effects.commits&&rc!=200;
+    if(partial_import){
+        /* An error after a per-row commit is not safe to retry as a batch.
+         * This count includes repeated updates to the same item. */
+        free(*response);
+        *response=NULL;
+        *plain=false;
+        detail=effects.uncertain?"knowledge import partially committed and the last write outcome is unknown":
+            "knowledge import partially committed; check imported items before retrying";
+    }
     if(!*response&&rc!=200){
-        if(rc==500&&!effects.uncertain){detail="internal server error";*plain=false;}
-        if(!detail)detail=rc==501?"knowledge embedding configuration unsupported":
+        if(rc==500&&!effects.uncertain&&!partial_import){
+            detail=effects.commits?"knowledge write committed but response unavailable":"internal server error";
+            *plain=false;
+        }
+        if(!detail)detail=rc==400&&error.code==VR_ERROR_INVALID_ARGUMENT&&error.message[0]?error.message:
+            rc==501?"knowledge embedding configuration unsupported":
+            rc==502?"upstream temporarily unavailable":
             rc==503?"knowledge write interrupted":"knowledge write failed";
         if(*plain)*response=strdup(detail);
         else{
             doc=yyjson_mut_doc_new(NULL);
             yyjson_mut_val *obj=doc?yyjson_mut_obj(doc):NULL;
-            if(obj&&yyjson_mut_obj_add_strcpy(doc,obj,"detail",detail)){
+            if(obj&&yyjson_mut_obj_add_strcpy(doc,obj,"detail",detail)&&
+               (!partial_import||(yyjson_mut_obj_add_uint(doc,obj,"committed_rows",effects.commits)&&
+                yyjson_mut_obj_add_bool(doc,obj,"write_outcome_unknown",effects.uncertain)))){
                 yyjson_mut_doc_set_root(doc,obj);
                 *response=yyjson_mut_write(doc,0,NULL);
             }

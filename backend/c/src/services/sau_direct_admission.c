@@ -1,6 +1,6 @@
 /* Source: sau_publish_native_v1::publish, normalize_meta, read_receipt,
  * enqueue, sau_worker_native_v1::enqueue, sau_login_native_v1::ensure_not_logging_in.
- * Dormant native-only canonical social platform subset. No provider, file,
+ * Native-only canonical social platform subset. No provider, file,
  * external HTTP or worker calls. */
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_direct_admission.h"
@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unicode/ucasemap.h>
 
 
 typedef struct {
@@ -72,8 +73,25 @@ static char *trim(const char *s,size_t n){
     size_t start=0,len=0;if(!vr_management_trim_unicode_space(s,n,&start,&len))return NULL;
     return strndup(s+start,len);
 }
-typedef struct {char *tag[256];size_t n;} taglist;
-static void tags_free(taglist *t){for(size_t i=0;i<t->n;i++)free(t->tag[i]);}
+typedef struct {char *tag[256],*lower[256];size_t n;} taglist;
+static void tags_free(taglist *t){
+    for(size_t i=0;i<t->n;i++){free(t->tag[i]);free(t->lower[i]);}
+}
+static char *lower_utf8(const char *text){
+    size_t bytes=strlen(text);
+    if(bytes>INT32_MAX)return NULL;
+    UErrorCode err=U_ZERO_ERROR;
+    UCaseMap *map=ucasemap_open("",0U,&err);
+    if(U_FAILURE(err)){ucasemap_close(map);return NULL;}
+    int32_t n=ucasemap_utf8ToLower(map,NULL,0,text,(int32_t)bytes,&err);
+    if((U_FAILURE(err)&&err!=U_BUFFER_OVERFLOW_ERROR)||n<0||n==INT32_MAX){ucasemap_close(map);return NULL;}
+    char *result=malloc((size_t)n+1U);
+    err=U_ZERO_ERROR;
+    if(result&&ucasemap_utf8ToLower(map,result,n+1,text,(int32_t)bytes,&err)!=n){free(result);result=NULL;}
+    if(U_FAILURE(err)){free(result);result=NULL;}
+    ucasemap_close(map);
+    return result;
+}
 static bool ascii_equal(const char *a,const char *b){
     while(*a&&*b){
         unsigned char x=(unsigned char)*a++,y=(unsigned char)*b++;
@@ -86,20 +104,16 @@ static bool ascii_equal(const char *a,const char *b){
 static int tag_add(taglist *t,const char *raw,size_t n){
     char *s=trim(raw,n);if(!s)return 500;
     char *start=s;while(*start=='#')start++;
-    /* ASCII case folding is exact; broader Unicode folding is held. */
-    for(const unsigned char *p=(const unsigned char*)start;*p;p++)if(*p>=128U){free(s);return 501;}
     if(!*start){free(s);return 200;}
-    for(size_t i=0;i<t->n;i++)if(ascii_equal(t->tag[i],start)){free(s);return 200;}
-    if(t->n==256U){free(s);return 501;}
-    memmove(s,start,strlen(start)+1);t->tag[t->n++]=s;return 200;
+    char *lower=lower_utf8(start);
+    if(!lower){free(s);return 500;}
+    for(size_t i=0;i<t->n;i++)if(!strcmp(t->lower[i],lower)){free(s);free(lower);return 200;}
+    if(t->n==256U){free(s);free(lower);return 501;}
+    memmove(s,start,strlen(start)+1);t->tag[t->n]=s;t->lower[t->n++]=lower;return 200;
 }
 /* Rust normalize_meta Douyin branch. Input is already valid UTF-8
  * and title/description have been trimmed. Author lines use LF (CRLF
  * is handled by the per-line trim), not generic Unicode line breaks. */
-static bool ascii_only(const char *s){
-    for(const unsigned char *p=(const unsigned char*)s;*p;p++)if(*p>=128U)return false;
-    return true;
-}
 static int normalize_douyin(char **title,char **desc,taglist *tags){
     static const char *prefixes[]={"原作者：","原作者:","博主：","博主:","作者：","作者:","UP：","UP:"};
     static const char *separators[]={" - "," — "," – ","-","—","–"};
@@ -142,13 +156,15 @@ static int normalize_douyin(char **title,char **desc,taglist *tags){
             if(!head){free(author);return 500;}
             if(!*head){free(head);continue;}
             const char *candidate=tail+sn;
-            if(!strcmp(candidate,author)||(ascii_only(candidate)&&ascii_only(author)&&ascii_equal(candidate,author))){
+            /* The separator cannot change case context because it ends in
+             * a space or a dash. Compare lowercase at the same UTF-8 cut. */
+            char *lhs=lower_utf8(candidate),*rhs=lower_utf8(author);
+            if(!lhs||!rhs){free(lhs);free(rhs);free(head);free(author);return 500;}
+            bool matches=!strcmp(lhs,rhs);free(lhs);free(rhs);
+            if(matches){
                 free(*title);*title=head;break;
             }
             free(head);
-            /* Unicode lowercasing is not qualified for differing strings.
-             * Exact byte identity above avoids changing Rust's result. */
-            if(!ascii_only(candidate)||!ascii_only(author)){free(author);return 501;}
         }
     }
     const char *value=author?author:"未提供",*label="原作者：";
@@ -168,8 +184,8 @@ static int normalize_douyin(char **title,char **desc,taglist *tags){
     free(*desc);*desc=trimmed;
     size_t kept=0;
     for(size_t k=0;k<tags->n;k++){
-        if(ascii_equal(tags->tag[k],"videoroll")||kept==4U)free(tags->tag[k]);
-        else tags->tag[kept++]=tags->tag[k];
+        if(ascii_equal(tags->tag[k],"videoroll")||kept==4U){free(tags->tag[k]);free(tags->lower[k]);}
+        else {tags->tag[kept]=tags->tag[k];tags->lower[kept++]=tags->lower[k];}
     }
     tags->n=kept;
     return 200;
@@ -233,10 +249,12 @@ static bool typed_ref(yyjson_val *v){
     yyjson_val *kind=yyjson_obj_get(v,"type");
     return yyjson_is_str(yyjson_obj_get(v,"key"))&&(!kind||yyjson_is_str(kind));
 }
-static int parse(const char *path,const char *json,size_t len,request *r,vr_error *e){
-    if(!json||!len||len>131072U)return fail(e,501,"canonical SAU request budget exceeded");
+static int parse(const char *path,const char *json,size_t len,bool enabled,bool http,request *r,vr_error *e){
+    if(!json||!len)return fail(e,http?400:501,http?"Failed to parse the request body as JSON":"canonical SAU request budget exceeded");
+    if(len>131072U)return fail(e,http?413:501,http?"Failed to buffer the request body: length limit exceeded":"canonical SAU request budget exceeded");
     yyjson_doc *d=yyjson_read(json,len,YYJSON_READ_NUMBER_AS_RAW);yyjson_val *v=d?yyjson_doc_get_root(d):NULL;
     int status=501;const char *detail="canonical SAU typed JSON subset required";
+    if(!d&&http){status=400;detail="Failed to parse the request body as JSON";goto done;}
     if(!yyjson_is_obj(v)||!shape(v,0))goto done;
     yyjson_val *p=yyjson_obj_get(v,"platform"),*retry=yyjson_obj_get(v,"force_retry"),*batch=yyjson_obj_get(v,"batch_id"),*meta=yyjson_obj_get(v,"meta");
     /* Axum decodes every typed field before the handler's semantic
@@ -245,7 +263,9 @@ static int parse(const char *path,const char *json,size_t len,request *r,vr_erro
     if(!yyjson_is_str(p)||!uuid(yyjson_obj_get(v,"task_id"),r->task)||!uuid(yyjson_obj_get(v,"account_id"),r->account)||
        (retry&&!yyjson_is_bool(retry))||!meta||!typed_ref(video)||
        (cover&&!yyjson_is_null(cover)&&!typed_ref(cover))||
-       (batch&&!yyjson_is_null(batch)&&!uuid(batch,r->batch)))goto done;
+       (batch&&!yyjson_is_null(batch)&&!uuid(batch,r->batch))){
+        if(http){status=422;detail="Failed to deserialize the JSON body into the target type";}goto done;
+    }
     if(strcmp(path,"xiaohongshu")&&strcmp(path,"kuaishou")&&strcmp(path,"douyin")){
         char *canonical=trim(path,strlen(path));
         if(!canonical){status=500;detail="internal server error";goto done;}
@@ -254,6 +274,7 @@ static int parse(const char *path,const char *json,size_t len,request *r,vr_erro
     }
     if(strcmp(path,yyjson_get_str(p))){status=400;detail="invalid input: publish platform mismatch";goto done;}
     if(retry&&yyjson_get_bool(retry)){status=409;detail="conflict: unknown receipt requires independent reconciliation; force retry disabled";goto done;}
+    if(!enabled){status=409;detail="conflict: SAU browser worker/outbox dispatch not explicitly enabled";goto done;}
     snprintf(r->platform,sizeof r->platform,"%s",path);
     status=ref(video,&r->video_type,&r->video_key,e);if(status!=200)goto owned_error;
     if(cover&&!yyjson_is_null(cover)){status=ref(cover,&r->cover_type,&r->cover_key,e);if(status!=200)goto owned_error;}
@@ -483,9 +504,32 @@ done:
 }
 int vr_sau_direct_admission(vr_db_pool *db,const char *path,const char *json,size_t len,char **response,vr_error *e){
     if(!response||!db||!path)return fail(e,500,"internal server error");
-    *response=NULL;request q={0};int status=parse(path,json,len,&q,e);
+    *response=NULL;request q={0};int status=parse(path,json,len,true,false,&q,e);
     if(status==200)status=admit(db,&q,response,e);
     clear(&q);return status;
+}
+
+unsigned vr_sau_direct_http(vr_db_pool *db,bool enabled,const char *platform,
+        const char *json,size_t len,const atomic_bool *canceled,char **body,bool *plain){
+    if(!body||!plain||!db)return 500U;
+    *body=NULL;*plain=false;
+    request q={0};vr_error error={0};
+    unsigned status=(unsigned)parse(platform?platform:"",json,len,enabled,true,&q,&error);
+    if(status==200U){
+        if(canceled&&atomic_load(canceled))status=(unsigned)fail(&error,503,"service temporarily unavailable");
+        else status=(unsigned)admit(db,&q,body,&error);
+    }
+    clear(&q);
+    if(status==200U)return status;
+    *plain=(status==400U||status==413U||status==422U)&&!strncmp(error.message,"Failed to ",10U);
+    if(*plain){*body=strdup(error.message);return *body?status:500U;}
+    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *obj=doc?yyjson_mut_obj(doc):NULL;
+    if(obj&&yyjson_mut_obj_add_strcpy(doc,obj,"detail",error.message)){
+        yyjson_mut_doc_set_root(doc,obj);*body=yyjson_mut_write(doc,0,NULL);
+    }
+    yyjson_mut_doc_free(doc);
+    return *body?status:500U;
 }
 
 int vr_sau_normalize_meta_prepared(const char *platform,const char *json,size_t n,char **metadata,vr_error *e){

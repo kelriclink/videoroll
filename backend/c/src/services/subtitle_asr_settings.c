@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "subtitle_asr_paths.h"
 #include "videoroll/subtitle_asr_settings.h"
 #include "videoroll/subtitle_asr_execution.h"
 #include "videoroll/json.h"
@@ -132,7 +133,7 @@ static bool set_url(vr_json_document *out,text t,vr_error *e) {
     bool okay=vr_json_object_set_string(out,"external_whisper_base_url",raw,limit((text){raw,n},2048),e);
     free(raw);return okay;
 }
-static bool view(vr_json_document *out,const vr_json_document *d,bool preserve_reals,vr_error *e) {
+bool vr_subtitle_asr_project(vr_json_document *out,const vr_json_document *d,bool preserve_reals,vr_error *e) {
     vr_json_value r=vr_json_root_value(d);
     text engine=string(d,r,"default_engine",env("SUBTITLE_ASR_ENGINE","cuda-whisper"));
     bool retired=eq(engine,"faster-whisper");
@@ -246,7 +247,7 @@ bool vr_subtitle_asr_settings_read(vr_db_pool *db,char **response,vr_error *e) {
                             0,NULL,&res,e)) return false;
     size_t n=0;const char *s=vr_db_result_value(res,0,0,&n);
     bool okay=s && vr_asr_stored_json_parse(s,n,ASR_MAX,&raw,e) && vr_json_parse("{}",2,ASR_MAX,&out,e) &&
-        view(out,raw,true,e) && vr_json_write(out,response,&n,e);
+        vr_subtitle_asr_project(out,raw,true,e) && vr_json_write(out,response,&n,e);
     vr_db_result_free(res);vr_json_document_free(raw);vr_json_document_free(out);return okay;
 }
 
@@ -397,14 +398,14 @@ bool vr_subtitle_runtime_settings_read(vr_db_pool *db,char **response,vr_error *
     if (threads<0) threads=0;
     if (workers<1) workers=1;
     bool cuda=regular_file(env("VIDEOROLL_V2_CUDA_ASR_PYTHON","/DATA/videoroll-cuda-asr/venv/bin/python")) &&
-              regular_file(env("VIDEOROLL_V2_CUDA_ASR_BRIDGE","/opt/videoroll/current/scripts/native/cuda_asr.py"));
+              regular_file(vr_asr_cuda_bridge());
     size_t bytes;
     okay=okay && vr_json_object_set_i64(out,"whisper_cpu_threads",threads,e) &&
         vr_json_object_set_i64(out,"whisper_num_workers",workers,e) &&
         vr_json_object_set_i64(out,"whisper_cpu_threads_effective",threads?threads:effective_cpu_threads(),e) &&
         vr_json_object_set_i64(out,"whisper_num_workers_effective",workers,e) &&
         vr_json_object_set_bool(out,"faster_whisper_installed",false,e) &&
-        vr_json_object_set_bool(out,"openvino_installed",getenv("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE")!=NULL,e) &&
+        vr_json_object_set_bool(out,"openvino_installed",vr_asr_openvino_installed(),e) &&
         vr_json_object_set_bool(out,"cuda_asr_installed",cuda,e) &&
         vr_json_write(out,response,&bytes,e);
 done:
@@ -628,7 +629,7 @@ int vr_subtitle_asr_settings_write(vr_db_pool *db,const char *body,size_t length
     }
     if (!vr_json_write(stored[0],&buffer,&bytes,e) ||
         !vr_json_parse(buffer,bytes,ASR_MAX,&snapshot,e) ||
-        !vr_json_parse("{}",2,ASR_MAX,&out,e) || !view(out,snapshot,false,e)) goto done;
+        !vr_json_parse("{}",2,ASR_MAX,&out,e) || !vr_subtitle_asr_project(out,snapshot,false,e)) goto done;
     /* Allocate public output before committing so failed formatting cannot
      * accidentally leave a mutation behind. Exactly original version=2. */
     size_t response_length;
@@ -673,7 +674,7 @@ int vr_asr_diagnostic_run(vr_db_pool *db, vr_asr_test_kind kind, const char *bod
     if (!s || n>ASR_MAX || !(stored=yyjson_read(s,n,0))) goto done;
     if (kind==VR_ASR_TEST_EXTERNAL) {
         if (!vr_asr_stored_json_parse(s,n,ASR_MAX,&raw,&e) || !vr_json_parse("{}",2,ASR_MAX,&out,&e) ||
-            !view(out,raw,true,&e) || !vr_json_write(out,&public_json,&bytes,&e) ||
+            !vr_subtitle_asr_project(out,raw,true,&e) || !vr_json_write(out,&public_json,&bytes,&e) ||
             !(projected=yyjson_read(public_json,bytes,0))) goto done;
     }
     vr_db_result_free(res);

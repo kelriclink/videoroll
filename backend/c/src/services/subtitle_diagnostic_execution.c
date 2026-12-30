@@ -238,7 +238,7 @@ static bool embedding_load(const vr_embedding_test_input *in,yyjson_val *raw,
     if(in->model_dir&&!replace(&s->model_dir,in->model_dir))goto oom;
     if(in->device&&!replace(&s->device,in->device))goto oom;
     ok=true;goto done;
-hold:fail(e,VR_ERROR_UNAVAILABLE,"embedding stored settings exceed qualified subset");goto done;
+hold:fail(e,VR_ERROR_INVALID_CONFIGURATION,"embedding stored settings exceed qualified subset");goto done;
 oom:fail(e,VR_ERROR_OUT_OF_MEMORY,"embedding settings allocation failed");
 done:if(!ok)embedding_clear(s);return ok;
 }
@@ -307,13 +307,9 @@ static vr_embed_exec_outcome embedding_remote(const embedding_settings *s,const 
     if(!alive(cancel)||!text||!length||length>1024U*1024U){
         fail(e,VR_ERROR_UNAVAILABLE,"embedding text exceeds qualified subset or interrupted");return VR_EMBED_EXEC_HELD;
     }
-    if(!strcmp(s->provider,"local")){
-        if(strcasecmp(s->device,"openvino")&&strcasecmp(s->device,"openvino:cpu")&&
-           strcasecmp(s->device,"openvino:gpu")&&strcasecmp(s->device,"openvino:gpu.0")&&strcasecmp(s->device,"openvino:gpu.1")){
-            fail(e,VR_ERROR_INVALID_ARGUMENT,"local embedding requires an OpenVINO device");return VR_EMBED_EXEC_HELD;
-        }
-        return vr_local_embedding_execute(s->model_dir,s->model,s->device,s->timeout,s->dimensions,text,length,cancel,vector,e);
-    }
+    if(!strcmp(s->provider,"local"))
+        return vr_local_embedding_execute(s->model_dir,s->model,s->device,s->timeout,
+            s->dimensions,text,length,deadline,cancel,vector,e);
     if(strcmp(s->provider,"openai")){fail(e,VR_ERROR_INVALID_ARGUMENT,"unknown embedding provider");return VR_EMBED_EXEC_FAILED;}
     if(!s->key||!s->key_n){fail(e,VR_ERROR_UNAVAILABLE,"OpenAI embedding API key is not set");return VR_EMBED_EXEC_FAILED;}
     if(s->held_key_origin){fail(e,VR_ERROR_UNAVAILABLE,"embedding credential destination override is held");return VR_EMBED_EXEC_HELD;}
@@ -384,7 +380,7 @@ bool vr_embedding_execution_open(yyjson_val *raw,const char *env_key,
     vr_embedding_test_input empty={0};
     if(!embedding_load(&empty,raw,env_key,&p->settings,e)){free(p);return false;}
     size_t a=strlen(p->settings.provider),b=strlen(p->settings.model);
-    if(a>1024U||b>4096U){vr_embedding_execution_close(p);return fail(e,VR_ERROR_UNAVAILABLE,"embedding model identity exceeds qualified bound");}
+    if(a>1024U||b>4096U){vr_embedding_execution_close(p);return fail(e,VR_ERROR_INVALID_CONFIGURATION,"embedding model identity exceeds qualified bound");}
     p->model_key=malloc(a+b+2U);
     if(!p->model_key){vr_embedding_execution_close(p);return fail(e,VR_ERROR_OUT_OF_MEMORY,"embedding snapshot allocation failed");}
     (void)snprintf(p->model_key,a+b+2U,"%s:%s",p->settings.provider,p->settings.model);

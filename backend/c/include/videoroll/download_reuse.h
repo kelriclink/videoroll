@@ -4,13 +4,37 @@
 #include "videoroll/config.h"
 #include "videoroll/db.h"
 #include "videoroll/download_runtime.h"
+#include "videoroll/storage.h"
 
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 
 /* Probes an already opened regular video file and returns its duration in ms. */
 bool vr_download_probe_duration(const char *binary, int file,
                                 int64_t *milliseconds, vr_error *error);
+/* First video stream, using the same pinned file and bounded probe. */
+bool vr_probe_video_dimensions(const char *binary,int file,uint32_t dimensions[2],vr_error *error);
+bool vr_probe_video_dimensions_controlled(const char *binary,int file,uint32_t dimensions[2],
+    vr_storage_digest_guard callback,void *context,vr_error *error);
+
+typedef struct {
+    uint32_t width,height;
+    double duration_seconds, frame_rate;
+    uint64_t video_bitrate;
+    char frame_rate_rational[24];
+    unsigned bit_depth;
+    bool soft_sub, has_audio;
+} vr_video_probe;
+
+/* A Matroska container with a SubRip stream is a soft-subtitle output. */
+bool vr_probe_video_controlled(const char *binary,int file,vr_video_probe *probe,
+    vr_storage_digest_guard callback,void *context,vr_error *error);
+bool vr_probe_subtitle_media(const char *binary,int file,vr_video_probe *probe,
+    vr_storage_digest_guard callback,void *context,vr_error *error);
+
+bool vr_download_probe_duration_cancelable(const char *binary,int file,
+    const atomic_bool *cancel,int64_t *milliseconds,vr_error *error);
 
 /* Same probe under the scoped Worker lease; guard errors are not media failures. */
 bool vr_download_probe_duration_worker(vr_db_pool *database, const vr_config *config,
@@ -32,6 +56,10 @@ bool vr_download_manual_enqueued_reuse(vr_db_pool *database, const vr_config *co
  * Existing reuse-only wrapper and synchronous HTTP routes are unchanged. */
 bool vr_download_manual_enqueued_transfer_run(vr_db_pool *database,const vr_config *config,
     const char *task_id,const char *workflow_id,bool *settled,vr_error *error);
+
+/* One local resident iteration. The claim determines which settlement to use. */
+bool vr_download_resident_tick(vr_db_pool *database, const vr_config *config,
+                               bool *processed, bool *settled, vr_error *error);
 
 /* Run one ordinary Worker attempt for a registered task-owned raw asset.
  * Only supported task-owned namespaces and non-Echo workflows; never starts

@@ -160,6 +160,59 @@ static bool select_http_socket(vr_config *config,const char *explicit_bind,
     return true;
 }
 
+static bool parse_proxy_uid(const char *text, uint32_t *uid) {
+    uint32_t value = 0U;
+    if (!text || !*text) return false;
+    for (const char *p = text; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        const uint32_t digit = (uint32_t)(*p - '0');
+        if (value > (UINT32_MAX - digit) / 10U) return false;
+        value = value * 10U + digit;
+    }
+    if (value == 0U || value == UINT32_MAX) return false;
+    *uid = value;
+    return true;
+}
+
+static bool select_sau_account_delete_proxy(vr_config *config, vr_error *error) {
+    const char *uid = getenv("VIDEOROLL_C_SAU_DELETE_PROXY_UID");
+    if (!uid) return true;
+    if (!config->http_socket_path || !parse_proxy_uid(uid, &config->sau_account_delete_proxy_uid)) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+            "VIDEOROLL_C_SAU_DELETE_PROXY_UID requires an exclusive HTTP filesystem socket and a nonroot proxy UID");
+        return false;
+    }
+    return true;
+}
+
+bool vr_config_load_desktop_authorizer(vr_config *config, vr_error *error) {
+    if (!config) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "config output must not be NULL");
+        return false;
+    }
+    memset(config, 0, sizeof(*config));
+    config->database_url = env_nonempty("DATABASE_URL");
+    config->legacy_internal_secret = env_nonempty("INTERNAL_API_SECRET");
+    if (!config->database_url || !config->legacy_internal_secret) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+            "desktop authorizer requires DATABASE_URL and INTERNAL_API_SECRET");
+        return false;
+    }
+    config->http_socket_path = env_nonempty("VIDEOROLL_C_DESKTOP_AUTH_SOCKET");
+    if (!vr_config_socket_path_valid(config->http_socket_path)) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+            "VIDEOROLL_C_DESKTOP_AUTH_SOCKET must be an absolute safe filesystem .sock path");
+        return false;
+    }
+    if (!parse_proxy_uid(getenv("VIDEOROLL_C_DESKTOP_PROXY_UID"), &config->desktop_proxy_uid)) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+            "VIDEOROLL_C_DESKTOP_PROXY_UID must identify the nonroot desktop proxy worker");
+        return false;
+    }
+    vr_error_clear(error);
+    return true;
+}
+
 bool vr_config_load_egress(vr_config *config, vr_error *error) {
     if (config == NULL) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "config output must not be NULL");
@@ -211,9 +264,17 @@ bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
         return false;
     }
     config->sau_external_checker=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_CHECKER");
+    config->sau_external_publisher=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_PUBLISHER");
+    config->sau_external_login=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_LOGIN");
+    config->sau_native_import=env_exact_true("VIDEOROLL_C_SAU_NATIVE_IMPORT");
+    if(config->sau_native_import&&!config->sau_external_checker){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU account import requires the external checker");
+        return false;
+    }
+    config->sau_login_browser_url=getenv("SOCIAL_LOGIN_BROWSER_URL");
     config->sau_login_cancel_allowed=env_exact_true("VIDEOROLL_C_SAU_LOGIN_CANCEL");
     const char *bind=getenv("VIDEOROLL_V2_SAU_BIND");
-    if(!select_http_socket(config,bind,error))return false;
+    if(!select_http_socket(config,bind,error)||!select_sau_account_delete_proxy(config,error))return false;
     if(config->http_socket_path){vr_error_clear(error);return true;}
     if(!bind)bind="127.0.0.1:18087";
     if(!parse_bind(bind,config->bind_host,sizeof(config->bind_host),&config->bind_port)){
@@ -223,7 +284,8 @@ bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
     struct in_addr v4;struct in6_addr v6;
     bool loopback=(inet_pton(AF_INET,config->bind_host,&v4)==1&&(ntohl(v4.s_addr)>>24U)==127U)||
         (inet_pton(AF_INET6,config->bind_host,&v6)==1&&IN6_IS_ADDR_LOOPBACK(&v6));
-    if(!loopback && (config->sau_login_cancel_allowed || config->sau_external_checker)){
+    if(!loopback && (config->sau_login_cancel_allowed || config->sau_external_checker ||
+                     config->sau_external_publisher || config->sau_external_login || config->sau_native_import)){
         vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU mutations require a local listener");
         return false;
     }
@@ -293,7 +355,7 @@ bool vr_config_load(vr_config *config, vr_error *error) {
     }
 
     bind = getenv("VIDEOROLL_V2_BIND");
-    if(!select_http_socket(config,bind,error))return false;
+    if(!select_http_socket(config,bind,error)||!select_sau_account_delete_proxy(config,error))return false;
     if(!config->http_socket_path){
         if (bind == NULL) {
             bind = "127.0.0.1:18080";
@@ -363,7 +425,41 @@ bool vr_config_load(vr_config *config, vr_error *error) {
     }
     config->source_scanner_enabled = env_exact_true("VIDEOROLL_V2_SOURCE_SCANNER");
     config->remote_renderer_enabled = env_exact_true("VIDEOROLL_V2_REMOTE_RENDER");
+    if (env_exact_true("VIDEOROLL_V2_STANDALONE")) {
+        if (!env_exact_true("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY") || config->legacy_publish_allowed ||
+            config->compat_writes_allowed || config->compat_orchestrator_url ||
+            config->legacy_orchestrator_url || config->worker_gateway) {
+            vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
+                "standalone deployment requires native-only mode without legacy API, publisher or worker gateway");
+            return false;
+        }
+        if (config->social_publish_allowed && (!config->social_publisher_url ||
+            strcmp(config->social_publisher_url,"http://127.0.0.1:18087"))) {
+            vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
+                "standalone social publication requires the native loopback SAU service on port 18087");
+            return false;
+        }
+        if (env_exact_true("VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX")) {
+            vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"standalone deployment excludes legacy SAU broker");
+            return false;
+        }
+    }
     return true;
+}
+
+bool vr_config_validate_service_bind(const vr_config *config,vr_error *error) {
+    if (config->http_socket_path) return true;
+    if (!getenv("VIDEOROLL_V2_BIND")) {
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"standalone service requires explicit VIDEOROLL_V2_BIND");
+        return false;
+    }
+    struct in_addr v4;
+    struct in6_addr v6;
+    if ((inet_pton(AF_INET,config->bind_host,&v4)==1 && (ntohl(v4.s_addr)>>24U)==127U) ||
+        (inet_pton(AF_INET6,config->bind_host,&v6)==1 && IN6_IS_ADDR_LOOPBACK(&v6)) ||
+        env_exact_true("VIDEOROLL_V2_SERVICE_ALLOW_CONTAINER_BIND")) return true;
+    vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"standalone service requires loopback or explicit container bind");
+    return false;
 }
 
 typedef struct {

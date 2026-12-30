@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/publish_all_guard.h"
+#include "publish_all_v1.h"
 #include "videoroll/manual_publish_guard.h"
 #include "videoroll/json.h"
 #include "videoroll/crypto.h"
@@ -64,7 +65,7 @@ static bool fields(yyjson_val *root,yyjson_val *out[FIELDS]){
     return true;
 }
 static char *canonical_request(yyjson_val *const vals[FIELDS],vr_error *err){
-    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);char *raw=NULL,*out=NULL;size_t n=0,l=0;vr_json_document *doc=NULL;
+    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);char *raw=NULL,*out=NULL;size_t n=0,l=0;
     if(!d)return NULL;
     yyjson_mut_val *r=yyjson_mut_obj(d);if(!r)goto done;
     for(size_t i=0;i<FIELDS;i++){
@@ -73,17 +74,17 @@ static char *canonical_request(yyjson_val *const vals[FIELDS],vr_error *err){
         if(!v||!yyjson_mut_obj_add_val(d,r,names[i],v))goto done;
     }
     yyjson_mut_doc_set_root(d,r);raw=yyjson_mut_write(d,0,&n);
-    if(!raw||!vr_json_parse(raw,n,LIMIT,&doc,err)||!vr_json_write_canonical(doc,LIMIT,&out,&l,err)){free(out);out=NULL;}
-done:free(raw);vr_json_document_free(doc);yyjson_mut_doc_free(d);return out;
+    if(raw)vr_json_canonicalize_serde(raw,n,LIMIT,&out,&l,err);
+done:free(raw);yyjson_mut_doc_free(d);return out;
 }
-/* Until cross-language number serialization is fully qualified, mixed
- * replay will not identify requests containing floating-point or -0 tokens.
- * Holding these is safer than accidental fingerprint aliasing. */
-static bool integer_only(yyjson_val *v){
-    if(yyjson_is_real(v))return false;
+/* Independent SAU delivery still uses integer-only canonicalization. Mixed
+ * publication retains raw numbers through typed projection. Both paths must
+ * reject serde_json's reserved RawValue map representation. */
+static bool supported_values(yyjson_val *v,bool mixed){
+    if(!mixed&&yyjson_is_real(v))return false;
     size_t i,max;yyjson_val *k,*item;
-    yyjson_arr_foreach(v,i,max,item){if(!integer_only(item))return false;}
-    yyjson_obj_foreach(v,i,max,k,item){if(yyjson_equals_str(k,"$serde_json::private::RawValue")||!integer_only(item))return false;}
+    yyjson_arr_foreach(v,i,max,item){if(!supported_values(item,mixed))return false;}
+    yyjson_obj_foreach(v,i,max,k,item){if(yyjson_equals_str(k,"$serde_json::private::RawValue")||!supported_values(item,mixed))return false;}
     return true;
 }
 static bool negative_zero(const char *s,size_t n){
@@ -99,12 +100,23 @@ bool vr_publish_mixed_value_qualified(const char *s,size_t n){
     if(!s||!n||n>LIMIT||!depth_ok(s,n)||negative_zero(s,n))return false;
     yyjson_doc *doc=yyjson_read(s,n,0);
     if(!doc)return false;
-    bool ok=integer_only(yyjson_doc_get_root(doc));yyjson_doc_free(doc);return ok;
+    bool ok=supported_values(yyjson_doc_get_root(doc),false);yyjson_doc_free(doc);return ok;
 }
 static bool fingerprint(const char *s,char out[65]){
     unsigned char h[32];if(!vr_crypto_sha256((const unsigned char*)s,strlen(s),h))return false;
     for(size_t i=0;i<32;i++)snprintf(out+i*2,3,"%02x",h[i]);
     return true;
+}
+static int project_request(yyjson_doc *input,yyjson_val *const values[FIELDS],
+                           char **canonical,char fp[65],vr_error *e){
+    if(!supported_values(yyjson_doc_get_root(input),true))
+        return fail(e,501,"publish_all contains an unsupported raw value");
+    vr_error_clear(e);
+    *canonical=canonical_request(values,e);
+    if(!*canonical&&e&&e->code==VR_ERROR_INVALID_ARGUMENT)
+        return fail(e,400,"Failed to parse the request body as JSON");
+    if(!*canonical||!fingerprint(*canonical,fp))return fail(e,500,"internal server error");
+    return 200;
 }
 static bool bypass(yyjson_val *const v[FIELDS]){return yyjson_get_bool(v[SKIP])||yyjson_get_bool(v[FORCE])||yyjson_get_bool(v[FRESH]);}
 static int target_preflight(yyjson_val *const v[FIELDS],bool mixed,bool bili,bool automatic,vr_error *e){
@@ -140,7 +152,14 @@ static bool write_result(yyjson_mut_doc *d,yyjson_mut_val *batch,yyjson_mut_val 
     if(!*response||len>LIMIT){free(*response);*response=NULL;return false;}return true;
 }
 static yyjson_val *value_for(yyjson_val *map,const char *name,yyjson_val *fallback){
-    yyjson_val *v=yyjson_obj_get(map,name);return v?v:fallback;}
+    /* The Rust maps keep the last value for a repeated platform key. */
+    yyjson_val *key,*value,*selected=fallback;
+    size_t i,n;
+    yyjson_obj_foreach(map,i,n,key,value){
+        if(yyjson_equals_str(key,name))selected=value;
+    }
+    return selected;
+}
 static char *single_request(yyjson_val *const v[FIELDS],const char *p){
     yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);char *out=NULL;
     if(!d)return NULL;
@@ -156,24 +175,62 @@ static char *single_request(yyjson_val *const v[FIELDS],const char *p){
     yyjson_mut_doc_set_root(d,r);out=yyjson_mut_write(d,0,NULL);
 done:yyjson_mut_doc_free(d);return out;
 }
-static int sau_errors(vr_db_pool *db,const vr_config *cfg,const char *task,yyjson_val *const v[FIELDS],
-    const atomic_bool *cancel,char **response,vr_error *err){
-    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);if(!d)return 500;
-    int status=500;yyjson_mut_val *errors=yyjson_mut_obj(d),*results=yyjson_mut_obj(d);
-    size_t i,max;yyjson_val *p;
+/* Each target commits independently. A later target can fail without hiding
+ * an earlier receipt. A retry uses the single-target intent fingerprint. */
+static int publish_social_targets(vr_db_pool *db,const vr_config *cfg,const char *task,
+    yyjson_val *const v[FIELDS],const atomic_bool *cancel,char **response,vr_error *err){
+    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);
+    if(!d)return 500;
+    int status=500;
+    yyjson_mut_val *errors=yyjson_mut_obj(d),*results=yyjson_mut_obj(d);
+    if(!errors||!results)goto done;
+    size_t i,max,accepted=0,published=0;
+    yyjson_val *p;
     yyjson_arr_foreach(v[PLATFORMS],i,max,p){
-        if(cancel&&atomic_load(cancel))goto done;
-        int index=platform(p);if(index<=0)goto done;
-        const char *name=platforms[index];char *body=single_request(v,name);
+        if(cancel&&atomic_load(cancel)){
+            vr_error_set(err,VR_ERROR_UNAVAILABLE,"publication canceled");
+            status=503;
+            goto done;
+        }
+        int index=platform(p);
+        if(index<=0)goto done;
+        const char *name=platforms[index];
+        char *body=single_request(v,name),*receipt=NULL;
         if(!body)goto done;
-        bool plain=false;vr_error inner;
-        int sc=vr_manual_publish_guard(db,cfg,task,body,strlen(body),cancel,&plain,&inner);free(body);
-        if(sc==501){status=fail(err,501,"new SAU batch admission is not migrated");goto done;}
-        if(sc!=400&&sc!=404&&sc!=409)goto done;
-        if(!yyjson_mut_obj_add_val(d,errors,name,yyjson_mut_strcpy(d,inner.message)))goto done;
+        bool plain=false;
+        vr_error inner={0};
+        int sc=vr_manual_publish_action(db,cfg,task,body,strlen(body),cancel,&receipt,&plain,&inner);
+        free(body);
+        if(sc!=200){
+            free(receipt);
+            if(cancel&&atomic_load(cancel)){
+                vr_error_set(err,VR_ERROR_UNAVAILABLE,"publication canceled");
+                status=503;
+                goto done;
+            }
+            const char *message=sc==500||!inner.message[0]?"internal server error":inner.message;
+            if(!yyjson_mut_obj_add_strcpy(d,errors,name,message))goto done;
+            continue;
+        }
+        yyjson_doc *result=receipt?yyjson_read(receipt,strlen(receipt),0):NULL;
+        free(receipt);
+        yyjson_val *root=yyjson_doc_get_root(result),*state=yyjson_obj_get(root,"state");
+        bool stored=yyjson_is_str(state)&&yyjson_mut_obj_add_val(d,results,name,yyjson_val_mut_copy(d,root));
+        if(stored){
+            if(yyjson_equals_str(state,"failed")||yyjson_equals_str(state,"unknown"))
+                stored=yyjson_mut_obj_add_str(d,errors,name,"existing delivery requires manual verification");
+            else{
+                ++accepted;
+                if(yyjson_equals_str(state,"submitted")||yyjson_equals_str(state,"published"))++published;
+            }
+        }
+        yyjson_doc_free(result);
+        if(!stored)goto done;
     }
-    if(write_result(d,yyjson_mut_null(d),results,errors,yyjson_arr_size(v[PLATFORMS]),0,0,response))status=200;
-done:yyjson_mut_doc_free(d);return status;
+    if(write_result(d,yyjson_mut_null(d),results,errors,yyjson_arr_size(v[PLATFORMS]),accepted,published,response))status=200;
+done:
+    yyjson_mut_doc_free(d);
+    return status;
 }
 typedef struct{char key[KEY_LIMIT];size_t n;int p;bool seen;} target;
 static bool make_key(yyjson_val *p,yyjson_val *a,char out[KEY_LIMIT],size_t *length,int *index){
@@ -201,6 +258,7 @@ static int expected_keys(yyjson_val *root,target targets[TARGET_LIMIT],size_t *n
 }
 int vr_publish_mixed_receipt_tx(vr_db_transaction *tx,const char *task,const char *fp,const atomic_bool *cancel,char **response,bool *missing,vr_error *e){
     if(missing)*missing=false;
+    char *canonical_jobs=NULL;
     vr_db_result *r=NULL;yyjson_doc *expected=NULL,*jobs=NULL;yyjson_mut_doc *d=NULL;
     int status=500;size_t n=0,ok=0,published=0,bytes=0;char batch[37];target targets[TARGET_LIMIT]={0};
     /* SQLx JSON Value decoding is UTF-8; do not qualify output through
@@ -223,7 +281,7 @@ int vr_publish_mixed_receipt_tx(vr_db_transaction *tx,const char *task,const cha
         " WHEN jsonb_path_exists(request_json,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN 'bounded'"
         " WHEN jsonb_path_exists(request_json,'lax $.**.\"$serde_json::private::RawValue\"') THEN 'bounded'"
         " ELSE 'ok' END FROM publish_batches WHERE task_id=$1::uuid AND request_json->>'runtime'='rust-mixed-v1' LIMIT 2 FOR UPDATE",1,&task,&r,e))goto done;
-    if(!vr_db_result_rows(r)){if(missing)*missing=true;status=fail(e,501,"new mixed publication admission is not migrated");goto done;}
+    if(!vr_db_result_rows(r)){if(missing)*missing=true;status=fail(e,404,"resource not found: mixed publication receipt absent");goto done;}
     if(vr_db_result_rows(r)!=1){status=fail(e,409,"conflict: mixed batch receipt identity mismatch");goto done;}
     if(col(r,0,3,"invalid"))goto done;
     if(!col(r,0,3,"ok")){status=fail(e,501,"mixed receipt request exceeds safe decode proof");goto done;}
@@ -239,15 +297,17 @@ int vr_publish_mixed_receipt_tx(vr_db_transaction *tx,const char *task,const cha
     /* Exact original nine-column DTO; aggregate size checked before transfer. */
     if(!q(tx,"WITH rows AS (SELECT jsonb_build_object('platform',platform::text,'job_id',id,'state',state::text,'account_id',account_id,'aid',aid,'bvid',bvid,'external_id',external_id,'external_url',external_url,'response',response_json) AS obj,"
         " (response_json IS NULL OR (NOT jsonb_path_exists(response_json,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")')"
-        " AND NOT jsonb_path_exists(response_json,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))')"
-        " AND NOT jsonb_path_exists(response_json,'lax $.**.\"$serde_json::private::RawValue\"')"
-        " AND NOT EXISTS(SELECT 1 FROM jsonb_path_query(response_json,'strict $.** ? (@.type() == \"number\")') AS number(v)"
-        " WHERE number.v::text !~ '^-?(0|[1-9][0-9]*)$' OR number.v::numeric < -9223372036854775808::numeric"
-        " OR number.v::numeric > 18446744073709551615::numeric))) AS qualified FROM publish_jobs WHERE task_id=$1::uuid AND batch_id=$2::uuid LIMIT 65),"
+        " AND NOT jsonb_path_exists(response_json,'lax $.**.\"$serde_json::private::RawValue\"')))"
+        " AS qualified FROM publish_jobs WHERE task_id=$1::uuid AND batch_id=$2::uuid LIMIT 65),"
         " total AS (SELECT count(*) AS n,sum(octet_length(obj::text)) AS bytes,bool_and(qualified) AS qualified FROM rows)"
         " SELECT CASE WHEN n<=64 AND COALESCE(bytes,0)<=2000000 AND COALESCE(qualified,true) THEN (SELECT COALESCE(jsonb_agg(obj),'[]'::jsonb)::text FROM rows) END FROM total",2,params,&r,e))goto done;
     s=vr_db_result_value(r,0,0,&bytes);
-    if(!s||!depth_ok(s,bytes)||!(jobs=yyjson_read(s,bytes,0))){status=fail(e,501,"mixed receipt jobs exceed validation budget");goto done;}
+    if(!s||!depth_ok(s,bytes)){status=fail(e,501,"mixed receipt jobs exceed validation budget");goto done;}
+    /* SQLx decodes response_json into a Value. Preserve the resulting
+     * number tokens when wrapping the opaque response in the batch DTO. */
+    size_t canonical_size=0;
+    if(!vr_json_canonicalize_serde(s,bytes,LIMIT,&canonical_jobs,&canonical_size,e)||
+       !(jobs=yyjson_read(canonical_jobs,canonical_size,YYJSON_READ_NUMBER_AS_RAW)))goto done;
     d=yyjson_mut_doc_new(NULL);if(!d)goto done;
     yyjson_mut_val *results=yyjson_mut_obj(d),*errors=yyjson_mut_obj(d);
     size_t j,max,seen=0;yyjson_val *v;
@@ -271,70 +331,77 @@ int vr_publish_mixed_receipt_tx(vr_db_transaction *tx,const char *task,const cha
     if(seen!=n){status=fail(e,409,"conflict: mixed batch has missing durable targets");goto done;}
     if(write_result(d,yyjson_mut_strcpy(d,batch),results,errors,n,ok,published,response))status=200;
 done:
-    vr_db_result_free(r);yyjson_doc_free(expected);yyjson_doc_free(jobs);yyjson_mut_doc_free(d);return status;
+    vr_db_result_free(r);yyjson_doc_free(expected);yyjson_doc_free(jobs);yyjson_mut_doc_free(d);
+    free(canonical_jobs);return status;
 }
 int vr_publish_all_guard(vr_db_pool *db,const vr_config *cfg,const char *task,const char *body,size_t length,
     const atomic_bool *cancel,char **response,bool *plain,vr_error *e){
     int status=500;*response=NULL;*plain=false;vr_error_clear(e);
-    yyjson_doc *input=NULL,*canonical=NULL;char *serialized=NULL;char fp[65];vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
-    yyjson_val *v[FIELDS]={0},*cv[FIELDS]={0};
-    if(!body||!length||length>LIMIT||!depth_ok(body,length)||!(input=yyjson_read(body,length,0))){
+    yyjson_doc *input=NULL;char *serialized=NULL;char fp[65];vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
+    yyjson_val *v[FIELDS]={0};
+    bool mixed=mixed_enabled(),bili=false;
+    if(!body||!length||length>LIMIT||!depth_ok(body,length)||
+       !(input=yyjson_read(body,length,mixed?YYJSON_READ_NUMBER_AS_RAW:0))){
         *plain=true;status=fail(e,400,"Failed to parse the request body as JSON");goto done;}
     if(!fields(yyjson_doc_get_root(input),v)){
         *plain=true;status=fail(e,422,"Failed to deserialize the JSON body into the target type");goto done;}
     if(yyjson_is_arr(yyjson_doc_get_root(input))&&yyjson_arr_size(yyjson_doc_get_root(input))>FIELDS){
         *plain=true;status=fail(e,400,"Failed to parse the request body as JSON");goto done;}
     if(cancel&&atomic_load(cancel))goto done;
+    if(mixed){
+        /* Complete parsing before acquiring a pooled connection or task lock. */
+        status=project_request(input,v,&serialized,fp,e);
+        if(status!=200){*plain=status==400;goto done;}
+        status=500;
+    }
     if(!vr_db_transaction_begin(db,&tx,e)||!exec(tx,"SET LOCAL statement_timeout='5000ms'",e)||
        !q(tx,"SELECT id FROM tasks t WHERE id=$1::uuid AND (runtime_owner='rust' OR EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.task_id=t.id))",1,&task,&r,e))goto done;
     if(!vr_db_result_rows(r)){status=fail(e,404,"resource not found: V2 task not found");goto done;}
     vr_db_result_free(r);r=NULL;
-    bool mixed=mixed_enabled(),bili=false;
     size_t i,max;yyjson_val *p;
     yyjson_arr_foreach(v[PLATFORMS],i,max,p)if(platform(p)==0)bili=true;
     if(bili&&!mixed){status=fail(e,409,"conflict: native mixed publication requires native-only outbox and explicit native SAU/mixed opt-in");goto done;}
     status=target_preflight(v,mixed,bili,false,e);if(status!=200)goto done;status=500;
-    if(mixed&&(!integer_only(yyjson_doc_get_root(input))||negative_zero(body,length))){
-        status=fail(e,501,"mixed receipt numeric fingerprint is not qualified");goto done;
-    }
-    serialized=canonical_request(v,e);
-    if(!serialized||!fingerprint(serialized,fp)||!(canonical=yyjson_read(serialized,strlen(serialized),0))||!fields(yyjson_doc_get_root(canonical),cv))goto done;
     if(mixed){
-        status=vr_publish_mixed_receipt_tx(tx,task,fp,cancel,response,NULL,e);
-        if(status==200){
+        bool missing=false;
+        status=vr_publish_mixed_receipt_tx(tx,task,fp,cancel,response,&missing,e);
+        if(missing){
+            bool released=vr_db_transaction_rollback_checked(tx);tx=NULL;
+            if(!released){status=500;goto done;}
+            vr_error_clear(e);
+            status=vr_publish_all_mixed_v1(db,cfg,task,serialized,fp,cancel,response,e);
+        }else if(status==200){
             if(cancel&&atomic_load(cancel)){status=500;goto done;}
             bool committed=vr_db_transaction_commit(tx,e);tx=NULL;
             if(!committed||(cancel&&atomic_load(cancel)))status=500;
         }
     }
     else{
-        vr_db_transaction_rollback(tx);tx=NULL;
-        status=sau_errors(db,cfg,task,cv,cancel,response,e);
+        bool released=vr_db_transaction_rollback_checked(tx);tx=NULL;
+        if(!released)goto done;
+        if(negative_zero(body,length)){
+            status=fail(e,501,"SAU request cannot be fingerprinted safely");goto done;
+        }
+        status=publish_social_targets(db,cfg,task,v,cancel,response,e);
     }
 done:
     if(status!=200){free(*response);*response=NULL;}
     if(status==500)vr_error_set(e,VR_ERROR_INTERNAL,"internal server error");
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
-    yyjson_doc_free(input);yyjson_doc_free(canonical);free(serialized);return status;
+    yyjson_doc_free(input);free(serialized);return status;
 }
 
 int vr_publish_all_decode_draft(const char *body,size_t length,char **canonical,char fp[65],vr_error *e){
     if(!canonical||!fp)return fail(e,500,"internal server error");
     *canonical=NULL;fp[0]=0;
     yyjson_doc *input=NULL;yyjson_val *v[FIELDS]={0};int status=500;
-    if(!body||!length||length>LIMIT||!depth_ok(body,length)||!(input=yyjson_read(body,length,0))){
+    if(!body||!length||length>LIMIT||!depth_ok(body,length)||!(input=yyjson_read(body,length,YYJSON_READ_NUMBER_AS_RAW))){
         status=fail(e,400,"Failed to parse the request body as JSON");goto done;}
     if(!fields(yyjson_doc_get_root(input),v)){
         status=fail(e,422,"Failed to deserialize the JSON body into the target type");goto done;}
     if(yyjson_is_arr(yyjson_doc_get_root(input))&&yyjson_arr_size(yyjson_doc_get_root(input))>FIELDS){
         status=fail(e,400,"Failed to parse the request body as JSON");goto done;}
-    /* Both mixed request and independent social delivery fingerprints must
-     * avoid collapsing unqualified serde numeric representations. */
-    if(!integer_only(yyjson_doc_get_root(input))||negative_zero(body,length)){
-        status=fail(e,501,"publish_all numeric fingerprint is not qualified");goto done;}
-    *canonical=canonical_request(v,e);
-    if(!*canonical||!fingerprint(*canonical,fp))goto done;
-    status=200;
+    status=project_request(input,v,canonical,fp,e);
 done:
     yyjson_doc_free(input);
     if(status!=200){free(*canonical);*canonical=NULL;fp[0]=0;}

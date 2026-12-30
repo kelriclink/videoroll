@@ -136,6 +136,14 @@ def main():
             after=state(t);validate(after);assert after["assets"]==before["assets"] and after["refs"]==before["refs"] and after["storage"]==before["storage"]
             assert c_call(t)==x and state(t)==after
             print("PASS original positive two-SAU native mixed fixture / C existing receipt replay; no credentials/model/worker",flush=True)
+            t_http=seed(root);http_before=state(t_http)
+            http=c_call(t_http);assert http[0]==200,http
+            http_after=state(t_http);validate(http_after)
+            ca,ra=normalize(http_after),normalize(after)
+            assert ca==ra,[k for k in ca if ca[k]!=ra[k]]
+            assert all(http_after[k]==http_before[k] for k in ("assets","refs","storage"))
+            assert rust_call(t_http)==c_call(t_http)==http and state(t_http)==http_after
+            print("PASS C HTTP first admission, exact normalized persisted state and Rust receipt replay",flush=True)
             if not a.baseline:
                 env=dict(f.env_for(root,db),VR_SAU_FIXTURE_DATABASE_URL=db,VR_SAU_FIXTURE_ROOT=str(root),VR_SAU_FIXTURE_MARKER=marker)
                 # Refuse PG environment steering and alternative/symlink socket
@@ -166,7 +174,7 @@ def main():
                     v=json.loads(p.stdout)
                     if v["status"]==500:print("C fixture diagnostic:",p.stderr,flush=True)
                     return v["status"],v["body"]
-                tc=seed(root);prior=state(tc);assert c_call(tc)[0]==501 and prior==state(tc)
+                tc=seed(root);prior=state(tc)
                 y=driver_call(tc,trace=True);assert y[0]==200,y
                 sc=state(tc);validate(sc)
                 aa,bb=normalize(sc),normalize(after)

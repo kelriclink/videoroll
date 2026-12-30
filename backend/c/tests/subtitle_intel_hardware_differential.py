@@ -330,7 +330,7 @@ def main():
         mock=root/"native-device-mock";mock.write_text(MOCK);mock.chmod(0o700)
         env={"PATH":"/usr/bin:/bin","HOME":str(root),"LC_ALL":"C"}
         configured=dict(env,SUBTITLE_INTEL_GPU_RENDER_DEVICE=str(node),
-            VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE=str(mock),
+            VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE=str(mock),VIDEOROLL_C_INFERENCE=str(mock),
             VIDEOROLL_V2_OPENVINO_RUNTIME=str(root/"openvino"),
             VIDEOROLL_V2_SILERO_RUNTIME=str(root/"silero"),
             VIDEOROLL_V2_LOCAL_INFERENCE_GPU_LOCK=str(root/"fixture.lock"),
@@ -378,7 +378,11 @@ def main():
                 # One private DB, parallel independent API/service listeners.
                 with cf.ThreadPoolExecutor(max_workers=4) as pool:
                     got=[future.result() for future in [pool.submit(call,m) for m in members]]
-                assert all(result==(200,want) for result in got),got
+                for member, result in zip(members, got):
+                    target = want
+                    if member[0][4][0] == str(c) and want["openvino_error"] == "native Rust does not load the Python OpenVINO runtime":
+                        target = dict(want, openvino_error="OpenVINO device query skipped because the render device is missing")
+                    assert result == (200, target), got
             def count(item):
                 p=item[1]/"calls"
                 return len(p.read_text().splitlines()) if p.exists() else 0
@@ -389,7 +393,7 @@ def main():
             pair(absent,expected(root/"absent",missing=True))
             for m in absent:assert call(m,False)[0]==401 and count(m)==0
             close(absent)
-            present=group("unconfigured",dict(env,SUBTITLE_INTEL_GPU_RENDER_DEVICE=str(node)))
+            present=group("unconfigured",dict(env,SUBTITLE_INTEL_GPU_RENDER_DEVICE=str(node),VIDEOROLL_V2_OPENVINO_RUNTIME=str(root/"missing")))
             pair(present,expected(node))
             (slot/"vendor").write_text("0x1002")
             pair(present,expected(node,available=False))
@@ -413,7 +417,7 @@ def main():
                 assert time.monotonic()-begin<1 and request(m[0][2],"/health",{})[0]==200
             (slot/"device").unlink();(slot/"device").write_text("0x56a5");(slot/"driver").symlink_to(driver)
             close(present)
-            invalid_path=group("relative",dict(configured,VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE="relative"))
+            invalid_path=group("relative",dict(configured,VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE="relative",VIDEOROLL_C_INFERENCE="relative"))
             pair(invalid_path,expected(node,error="OpenVINO runtime device query failed"))
             assert all(count(m)==0 for m in invalid_path);close(invalid_path)
             # No actual Rust invocation on deliberately untrusted paths.

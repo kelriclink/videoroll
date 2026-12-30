@@ -6,7 +6,8 @@
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
 
-#define ROW_LIMIT 1024U
+/* Whole-video overviews can ground terminology in cues outside the chunk. */
+#define ROW_LIMIT 100000U
 #define MAX_FIELD_CHARS 1500U
 #define MAX_FIELD_BYTES (MAX_FIELD_CHARS*4U)
 typedef struct {char text[MAX_FIELD_BYTES+1U];size_t len;} field_text;

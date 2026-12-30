@@ -70,8 +70,8 @@ static void run(vr_db_pool *db,const char *root,const char *task){
     snprintf(canonical,sizeof(canonical),"{\"account_id\":null,\"account_ids\":" ACCOUNTS ",\"cover_key\":null,\"force_retry\":false,\"fresh_batch\":false,\"meta\":" META ",\"platform_meta\":{},\"platform_options\":{},\"platforms\":" TARGETS ",\"skip_review\":false,\"typeid_mode\":null,\"video_key\":\"%s\",\"video_parts\":null}",video);
     if(!sha(canonical,fp)||!sha(FINGERPRINT,review_fp)||!sha(VIDEO,video_sha))goto done;
     status=replay(db,task,request,&receipt,&err);
-    if(status!=501){detail=err.message;goto done;}
-    if(strcmp(err.message,"new mixed publication admission is not migrated")){detail=err.message;goto done;}
+    if(status!=503){detail=err.message;goto done;}
+    if(strcmp(err.message,"service unavailable: SAU publishing has not been explicitly enabled")){detail=err.message;goto done;}
     status=500;
     if(!vr_db_transaction_begin(db,&tx,&err)||!command(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,false,&err)||
        !command(tx,"SELECT pg_advisory_xact_lock(hashtextextended('vr2.publish.review.settings',0))",0,NULL,false,&err))goto done;

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "videoroll/download_runtime.h"
+#include "download_queue.h"
 #include "videoroll/worker_policy.h"
 
 #include "videoroll/download_reuse.h"
@@ -14,6 +15,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
+#include <limits.h>
 #include <poll.h>
 #include <time.h>
 #include <signal.h>
@@ -126,6 +128,9 @@ typedef struct {
     bool (*scope_check)(void *context, vr_error *error);
     void *scope_context;
     double scope_at;
+    const atomic_bool *cancel;
+    vr_storage_digest_guard callback;
+    void *callback_context;
 } verification_guard;
 
 static double verification_now(void) {
@@ -140,6 +145,12 @@ static bool verification_active(void *context, vr_error *error) {
         vr_error_set(error,VR_ERROR_CONFLICT,"local download worker stopping");
         return false;
     }
+    if (guard->cancel && atomic_load(guard->cancel)) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"media probe canceled");
+        return false;
+    }
+    if (guard->callback && !guard->callback(guard->callback_context,error)) return false;
+    if (!guard->database) return true;
     double now = verification_now();
     if (guard->scope_check && now<=0.0) {
         vr_error_set(error,VR_ERROR_INTERNAL,"manual scope clock unavailable");
@@ -196,7 +207,8 @@ static void probe_child_io_exit(int error_fd,int cause) {
 
 /* The probe opens the same regular file descriptor instead of resolving the key again. */
 static bool probe_duration_impl(const char *binary, int file, verification_guard *guard,
-                                bool rust_errors, int64_t *milliseconds, vr_error *error) {
+                                bool rust_errors, int64_t *milliseconds, vr_video_probe *media,
+                                bool subtitle, vr_error *error) {
     if (guard && !verification_active(guard,error)) return false;
     int output[2], spawn_error[2]={-1,-1};
     if (pipe(output)!=0) {
@@ -243,7 +255,7 @@ static bool probe_duration_impl(const char *binary, int file, verification_guard
         alarm(30U);
         execlp(binary, binary, "-v", "error", "-protocol_whitelist", "file",
                "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm",
-               "-show_entries", "format=duration:stream=codec_type",
+               "-show_entries", media ? "format=duration,format_name:stream=codec_type,codec_name,width,height,bit_rate,avg_frame_rate,r_frame_rate,pix_fmt,bits_per_raw_sample" : "format=duration:stream=codec_type",
                "-of", "json", "/proc/self/fd/0", (char *)NULL);
         probe_child_io_exit(spawn_error[1],errno);
     }
@@ -344,20 +356,83 @@ static bool probe_duration_impl(const char *binary, int file, verification_guard
     vr_json_value streams = vr_json_object_get_value(document, root, "streams");
     const char *duration_text;
     size_t duration_length;
-    bool video = false;
+    bool video = false, subrip = false;
+    if (media) *media=(vr_video_probe){.width=1920U,.height=1080U,.frame_rate=30.0,.bit_depth=8U};
     for (size_t index = 0; index < vr_json_value_size(document, streams); ++index) {
         vr_json_value stream = vr_json_array_get_value(document, streams, index);
         vr_json_value codec_type = vr_json_object_get_value(document, stream, "codec_type");
         const char *type;
         size_t type_length;
-        if (vr_json_value_is_string(document, codec_type, &type, &type_length) &&
-            type_length == 5U && memcmp(type, "video", 5U) == 0) {
+        if (!vr_json_value_is_string(document,codec_type,&type,&type_length)) continue;
+        if (!video && type_length == 5U && memcmp(type, "video", 5U) == 0) {
             video = true;
-            break;
+            if (media) {
+                uint64_t w=0,h=0;
+                vr_json_value_u64(document,vr_json_object_get_value(document,stream,"width"),&w);
+                vr_json_value_u64(document,vr_json_object_get_value(document,stream,"height"),&h);
+                media->width=w && w<=UINT32_MAX ? (uint32_t)w : 1920U;
+                media->height=h && h<=UINT32_MAX ? (uint32_t)h : 1080U;
+                const char *rate_keys[]={"avg_frame_rate","r_frame_rate"};
+                for (size_t k=0;k<sizeof(rate_keys)/sizeof(*rate_keys);++k) {
+                    const char *rate;
+                    size_t n;
+                    if (!vr_json_value_is_string(document,vr_json_object_get_value(document,stream,rate_keys[k]),&rate,&n)) continue;
+                    if (!n||n>=sizeof(media->frame_rate_rational)||strlen(rate)!=n) continue;
+                    size_t slash=strspn(rate,"0123456789");
+                    if (!slash||rate[slash]!='/'||slash+1U>=n||strspn(rate+slash+1U,"0123456789")!=n-slash-1U) continue;
+                    errno=0;
+                    unsigned long a=strtoul(rate,NULL,10),b=strtoul(rate+slash+1U,NULL,10);
+                    if (errno||!a||!b||a>INT_MAX||b>INT_MAX) continue;
+                    media->frame_rate=(double)a/(double)b;
+                    memcpy(media->frame_rate_rational,rate,n+1U);
+                    break;
+                }
+                const char *depth,*pix;
+                size_t depth_n,pix_n;
+                if (vr_json_value_is_string(document,vr_json_object_get_value(document,stream,"bits_per_raw_sample"),&depth,&depth_n)
+                    && depth_n&&depth_n<=2U&&strspn(depth,"0123456789")==depth_n) {
+                    unsigned long bits=strtoul(depth,NULL,10);
+                    if (bits>=8U&&bits<=16U) media->bit_depth=(unsigned)bits;
+                } else if (vr_json_value_is_string(document,vr_json_object_get_value(document,stream,"pix_fmt"),&pix,&pix_n)
+                    && strlen(pix)==pix_n) {
+                    if (strstr(pix,"p010")||strstr(pix,"p10")) media->bit_depth=10U;
+                    else if (strstr(pix,"p012")||strstr(pix,"p12")) media->bit_depth=12U;
+                    else if (strstr(pix,"p016")||strstr(pix,"p16")||!strncmp(pix,"rgb48",5U)||
+                        !strncmp(pix,"bgr48",5U)||!strncmp(pix,"rgba64",6U)||!strncmp(pix,"bgra64",6U)) media->bit_depth=16U;
+                    else if (strstr(pix,"p14")) media->bit_depth=14U;
+                    else if (strstr(pix,"p9")) media->bit_depth=9U;
+                }
+                const char *bitrate;
+                size_t bitrate_n;
+                if (vr_json_value_is_string(document,vr_json_object_get_value(document,stream,"bit_rate"),&bitrate,&bitrate_n)
+                    && bitrate_n && bitrate[0]>='1' && bitrate[0]<='9') {
+                    char *end;
+                    errno=0;
+                    unsigned long long n=strtoull(bitrate,&end,10);
+                    if (!errno&&end==bitrate+bitrate_n) media->video_bitrate=(uint64_t)n;
+                }
+            } else break;
+        } else if (media&&type_length==5U&&!memcmp(type,"audio",5U)) {
+            media->has_audio=true;
+        } else if (media&&!subrip&&type_length==8U&&!memcmp(type,"subtitle",8U)) {
+            const char *codec;
+            size_t n;
+            subrip=vr_json_value_is_string(document,vr_json_object_get_value(document,stream,"codec_name"),&codec,&n)&&
+                n==6U&&!memcmp(codec,"subrip",6U);
         }
     }
+    if (media&&subrip) {
+        const char *name;
+        size_t n;
+        if (vr_json_value_is_string(document,vr_json_object_get_value(document,format,"format_name"),&name,&n))
+            media->soft_sub=n>=8U&&!memcmp(name,"matroska",8U)&&(n==8U||name[8]==',');
+    }
+    if (subtitle && !media->has_audio) {
+        vr_json_document_free(document);
+        return true;
+    }
     bool valid = false;
-    if (video && vr_json_value_is_string(document, duration, &duration_text, &duration_length)) {
+    if ((video || subtitle) && vr_json_value_is_string(document, duration, &duration_text, &duration_length)) {
         char *end;
         double seconds = strtod(duration_text, &end);
         double rounded = round(seconds * 1000.0);
@@ -367,14 +442,19 @@ static bool probe_duration_impl(const char *binary, int file, verification_guard
             vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"source duration invalid");
             return false;
         }
-        if (end == duration_text + duration_length && isfinite(rounded) &&
-            seconds >= 0.1 && rounded < (double)INT64_MAX) {
+        if (end != duration_text && end == duration_text + duration_length && isfinite(rounded) &&
+            (subtitle ? seconds>0 && seconds<=172800.0 : seconds>=0.1 && rounded<(double)INT64_MAX)) {
             *milliseconds = (int64_t)rounded;
+            if (media) media->duration_seconds=seconds;
             valid = true;
         }
     }
     vr_json_document_free(document);
     if (valid) return true;
+    if (subtitle) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"subtitle source duration invalid");
+        return false;
+    }
     if (rust_errors) {
         vr_error_set(error,VR_ERROR_UNAVAILABLE,"media missing a valid video stream or duration");
         return false;
@@ -387,12 +467,44 @@ unavailable:
 
 static bool probe_duration(const char *binary, int file, verification_guard *guard,
                            int64_t *milliseconds, vr_error *error) {
-    return probe_duration_impl(binary,file,guard,false,milliseconds,error);
+    return probe_duration_impl(binary,file,guard,false,milliseconds,NULL,false,error);
+}
+
+bool vr_probe_video_dimensions(const char *binary,int file,uint32_t dimensions[2],vr_error *error) {
+    return vr_probe_video_dimensions_controlled(binary,file,dimensions,NULL,NULL,error);
+}
+
+bool vr_probe_video_dimensions_controlled(const char *binary,int file,uint32_t dimensions[2],
+    vr_storage_digest_guard callback,void *context,vr_error *error) {
+    vr_video_probe media;
+    if (!vr_probe_video_controlled(binary,file,&media,callback,context,error)) return false;
+    dimensions[0]=media.width;dimensions[1]=media.height;
+    return true;
+}
+
+bool vr_probe_video_controlled(const char *binary,int file,vr_video_probe *media,
+    vr_storage_digest_guard callback,void *context,vr_error *error) {
+    verification_guard guard={.callback=callback,.callback_context=context};
+    int64_t duration;
+    return probe_duration_impl(binary,file,&guard,true,&duration,media,false,error);
+}
+
+bool vr_probe_subtitle_media(const char *binary,int file,vr_video_probe *media,
+    vr_storage_digest_guard callback,void *context,vr_error *error) {
+    verification_guard guard={.callback=callback,.callback_context=context};
+    int64_t duration;
+    return probe_duration_impl(binary,file,&guard,true,&duration,media,true,error);
 }
 
 bool vr_download_probe_duration(const char *binary, int file,
                                 int64_t *milliseconds, vr_error *error) {
     return probe_duration(binary,file,NULL,milliseconds,error);
+}
+
+bool vr_download_probe_duration_cancelable(const char *binary,int file,
+    const atomic_bool *cancel,int64_t *milliseconds,vr_error *error) {
+    verification_guard guard = {.cancel=cancel};
+    return probe_duration_impl(binary,file,&guard,true,milliseconds,NULL,false,error);
 }
 
 bool vr_download_probe_duration_worker(vr_db_pool *database, const vr_config *config,
@@ -609,8 +721,7 @@ static bool ordinary_verified_checksum(const char *sha) {
     return sha && strlen(sha)==64U && strspn(sha,"0123456789abcdefABCDEF")==64U;
 }
 
-/* Immutable registered-raw proof captured before the manual enqueue claim.
- * The scope is local to this attempt; no new transport or fresh admission. */
+/* Bind the URL and the latest raw asset (including absence) to this attempt. */
 typedef struct {
     vr_db_pool *database;
     const vr_download_job_lease *lease;
@@ -723,7 +834,10 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     if (local && (!selected || acquire || manual_enqueued || manual_transfer)) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"local worker requires a reuse-only lease");return false;
     }
-    if (manual_transfer && (!manual_enqueued || !acquire || selected || !vr_download_manual_transfer_authorized())) {
+    /* A resident already owns the lease selected under VR_DOWNLOAD_RESIDENT_SCOPE.
+     * Independent manual transfer admission remains hard-disabled. */
+    if (manual_transfer && (!manual_enqueued || !acquire ||
+                            (!selected && !vr_download_manual_transfer_authorized()))) {
         vr_error_set(error,VR_ERROR_UNAVAILABLE,"manual enqueued transfer authority not qualified");return false;
     }
     *settled = false;
@@ -856,11 +970,11 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
             }
         }
     }
-    if (manual_transfer) {
+    if (manual_transfer && !selected) {
         const char *proof[]={fields[ID],fields[KEY],fields[SHA],fields[SIZE],fields[URL]};
         if (!fields[URL] || !vr_download_claim_manual_enqueued_transfer(database,task_id,workflow_id,
             config->job_lease_seconds,proof,&lease,&claimed,error)) goto done;
-    } else if (manual_enqueued) {
+    } else if (manual_enqueued && !manual_transfer) {
         /* Only verified, present, task-owned raw reuse. The earlier lookup is
          * not authority: claim checks the same latest asset proof atomically. */
         uint64_t verified_size=0;
@@ -998,7 +1112,7 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         vr_error_set(error,VR_ERROR_CONFLICT,"registered source checksum/size mismatch; reconcile source before retry");goto done;
     }
     /* A chosen media probe failure must settle, unlike discovery of a bad candidate. */
-    if (!probe_duration_impl(config->ffprobe_binary,fd,&guard,true,&ms,error)) {
+    if (!probe_duration_impl(config->ffprobe_binary,fd,&guard,true,&ms,NULL,false,error)) {
         mapped_failure=error->code==VR_ERROR_UNAVAILABLE || error->code==VR_ERROR_INVALID_ARGUMENT;
         goto done;
     }
@@ -1563,7 +1677,8 @@ static bool recovery_replaced_worker_fail(vr_db_pool *database,const vr_config *
 
 static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *config,
                                      const char *task_id, const char *workflow_id,
-                                     bool worker, bool allow_download, bool *settled, vr_error *error) {
+                                     bool worker, bool allow_download, const vr_download_job_lease *selected,
+                                     bool *settled, vr_error *error) {
     enum {RID, KEY, HASH, SIZE, URL, VIDEO, N};
     char *fields[N] = {0};
     vr_db_result *row = NULL;
@@ -1585,11 +1700,24 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "task and workflow must be UUIDs");
         return false;
     }
+    if (selected) {
+        lease=*selected;
+        claimed=true;
+        verification_guard initial={.database=database,.config=config,.lease=&lease,.suspended=&suspended};
+        if (!verification_active(&initial,error)) goto done;
+    }
     if (!vr_db_query_params(database, recovery_evidence, 2, params, &row, error)) goto done;
     if (vr_db_result_rows(row) == 0U) {
         vr_db_result_free(row); row=NULL;
-        /* Only the explicit Worker run can spend a retry on a qualified
-         * identity conflict. Checkpoint-only/tick keep their no-claim hold. */
+        if (selected) {
+            recovery_id_conflict proof;
+            bool replaced=false;
+            if (!recovery_identity_replaced(database,task_id,workflow_id,&lease,&proof,&replaced,error)) return false;
+            if (!replaced) return vr_download_worker_scope_defer(database,&lease,"unverified source recovery proof",error);
+            vr_error_set(error,VR_ERROR_CONFLICT,"historical source identity changed during recovery");
+            goto done;
+        }
+        /* Checkpoint-only/tick keep their no-claim hold. */
         okay=worker&&allow_download ?
             recovery_replaced_worker_fail(database,config,task_id,workflow_id,error) : true;
         goto done;
@@ -1616,7 +1744,7 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
     /* Network-capable runs own their lease before probing generation candidates,
      * just as Rust claims before entering ingest. Checkpoint-only commands still
      * avoid claiming when there is no local media. */
-    if (worker && allow_download) {
+    if (worker && allow_download && !claimed) {
         if (!vr_download_claim_recovery(database,task_id,workflow_id,config->job_lease_seconds,&lease,&claimed,error)) goto done;
         if (!claimed) { okay = true; goto done; }
         if (!vr_download_queue_paused(database,&suspended,error) || suspended) goto done;
@@ -1882,17 +2010,40 @@ done:
 bool vr_download_recovery_checkpoint(vr_db_pool *database, const vr_config *config,
                                      const char *task_id, const char *workflow_id,
                                      bool *settled, vr_error *error) {
-    return download_recovery_checkpoint(database,config,task_id,workflow_id,false,false,settled,error);
+    return download_recovery_checkpoint(database,config,task_id,workflow_id,false,false,NULL,settled,error);
 }
 
 bool vr_download_recovery_tick(vr_db_pool *database, const vr_config *config,
                                const char *task_id, const char *workflow_id,
                                bool *settled, vr_error *error) {
-    return download_recovery_checkpoint(database,config,task_id,workflow_id,true,false,settled,error);
+    return download_recovery_checkpoint(database,config,task_id,workflow_id,true,false,NULL,settled,error);
 }
 
 bool vr_download_recovery_run(vr_db_pool *database, const vr_config *config,
                                const char *task_id, const char *workflow_id,
                                bool *settled, vr_error *error) {
-    return download_recovery_checkpoint(database,config,task_id,workflow_id,true,true,settled,error);
+    return download_recovery_checkpoint(database,config,task_id,workflow_id,true,true,NULL,settled,error);
+}
+
+bool vr_download_resident_tick(vr_db_pool *database, const vr_config *config,
+                               bool *processed, bool *settled, vr_error *error) {
+    vr_download_job_lease lease={0};
+    vr_download_queue_kind kind;
+    if (!database || !config || !processed || !settled || !error) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid resident download arguments");
+        return false;
+    }
+    *processed=false;
+    *settled=false;
+    const char *backend=getenv("VIDEOROLL_V2_DUBBING_BACKEND");
+    if (config->remote_renderer_enabled || config->worker_gateway ||
+        (backend && strcmp(backend,"index-echo")==0)) return true;
+    if (!vr_download_claim_resident(database,config->job_lease_seconds,&lease,&kind,processed,error)) return false;
+    if (!*processed) return true;
+    if (kind==VR_QUEUE_RECOVERY)
+        return download_recovery_checkpoint(database,config,lease.task_id,lease.workflow_id,
+                                              true,true,&lease,settled,error);
+    const bool manual=kind==VR_QUEUE_MANUAL;
+    return ordinary_download(database,config,lease.task_id,lease.workflow_id,true,&lease,
+                             manual,manual,NULL,settled,error);
 }

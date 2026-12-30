@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
-#include "videoroll/publish_review_model_runtime.h"
+#include "publish_review_model_runtime_private.h"
+#include "model_client_private.h"
+#include "videoroll/curl_runtime.h"
 #include "videoroll/publish_review_social_draft.h"
 #include "videoroll/model_usage.h"
 #include "videoroll/crypto.h"
@@ -58,11 +60,9 @@ bool vr_review_trusted_authority_is_valid(const vr_review_trusted_authority *aut
 #endif
 }
 static int resolve(vr_db_pool *db,const vr_review_fixture_context *fixture,vr_model_provider *provider,vr_error *e){
-    /* No generic callback may select credentials, even in a future
-     * transport-enabled build. Only the exact validated fixture uses this
-     * legacy resolver; fixed production resolution is separate. */
-    if(!fixture)return fail(e,501,"review transport authority is not qualified");
-    int status=501;yyjson_doc *p=profile(db,e),*global=NULL,*catalog=NULL;
+    /* Only the fixed application call and validated fixture reach this resolver. */
+    if(!vr_curl_runtime_init(e))return fail(e,502,"AI review transport unavailable");
+    int status=fixture?501:502;yyjson_doc *p=profile(db,e),*global=NULL,*catalog=NULL;
     vr_db_result *r=NULL;char *pid=NULL,*mid=NULL;
     if(!p)goto done;
     bool valid=true;
@@ -82,7 +82,7 @@ static int resolve(vr_db_pool *db,const vr_review_fixture_context *fixture,vr_mo
     /* Full Value source bounds stay inside DB. Only the first selected
      * provider/model and fields needed by review resolution leave SQL;
      * unrelated catalog/model/unknown credential-bearing keys never do.
-     * Private review mode additionally vets destination and dummy token
+     * Fixture mode additionally vets destination and dummy token
      * BEFORE selected api_key_enc is released or decoded. */
     static const char sql[]=
       "WITH raw AS MATERIALIZED (SELECT COALESCE((SELECT value_json FROM app_settings WHERE key='subtitle.model_providers'),'{}'::jsonb) AS value),"
@@ -179,14 +179,26 @@ static char *prompt(const vr_model_provider *p,vr_review_text title,vr_review_te
 done:
     free(t);free(s);free(r);free(rule);free(user);yyjson_mut_doc_free(ud);yyjson_mut_doc_free(d);return body;
 }
+static bool configured_fetch(const vr_model_provider *provider,const char *body,size_t length,
+    uint64_t timeout,const atomic_bool *cancel,vr_model_result *result,vr_error *e){
+    vr_model_client *client=NULL;
+    if(!active(cancel)||!vr_model_client_start_configured(provider,body,length,
+        REVIEW_RESPONSE_MAX,timeout,&client,e))return false;
+    while(vr_model_client_result(client)->outcome==VR_MODEL_PENDING){
+        if(!active(cancel)){vr_model_client_cancel(client);break;}
+        if(!vr_model_client_poll(client,100U,e))break;
+    }
+    vr_model_client_take_result(client,result);
+    vr_model_client_free(client);return true;
+}
 static int review_model_run(vr_db_pool *db,const char *task,
     vr_review_text title,vr_review_text summary,vr_review_text subtitle,vr_review_text rules,
-    vr_review_transport transport,void *context,const vr_review_fixture_context *fixture,bool trusted,
+    vr_review_transport transport,void *context,const vr_review_fixture_context *fixture,bool trusted,bool configured,
     const vr_review_trusted_authority *authority,const atomic_bool *cancel,char **report,vr_error *e){
     if(!report)return fail(e,500,"internal server error");
     *report=NULL;
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT) || VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT != 1
-    return fail(e,501,"AI publication review transport is not enabled");
+    if(!configured)return fail(e,501,"AI publication review transport is not enabled");
 #endif
     /* The internal typed trusted branch has no transport/context/fixture
      * parameter; the only alternate authority is the validated fixture. */
@@ -196,6 +208,9 @@ static int review_model_run(vr_db_pool *db,const char *task,
 #if !defined(VR_REVIEW_TRUSTED_SOURCE)
         return fail(e,501,"review trusted transport is not qualified");
 #endif
+    }else if(configured){
+        if(authority||fixture||transport||context||!db||!e)
+            return fail(e,500,"invalid application review context");
     }else if(authority||!fixture||transport!=vr_review_fixture_transport||context!=(void*)fixture)
         return fail(e,501,"review transport authority is not qualified");
     if(!active(cancel)||(trusted&&!cancel))return fail(e,503,"review canceled");
@@ -211,7 +226,7 @@ static int review_model_run(vr_db_pool *db,const char *task,
         status=resolve(db,fixture,&provider,e);
     if(status!=200)goto done;
     status=vr_review_model_plan_make(title,summary,subtitle,rules,provider.context_window!=0,provider.context_window,&plan,&detail);
-    if(status!=200){fail(e,status,detail?detail:"AI review plan failed");goto done;}
+    if(status!=200){status=fail(e,configured&&status==501?502:status,detail?detail:"AI review plan failed");goto done;}
     acc=vr_review_model_accumulator_new(plan.count);if(!acc){status=fail(e,500,"review core allocation failed");goto done;}
     uint64_t timeout=provider.timeout_seconds;if(timeout<10)timeout=10;if(timeout>120)timeout=120;
     bool complete=false;
@@ -226,16 +241,17 @@ static int review_model_run(vr_db_pool *db,const char *task,
         if(trusted)observed=trusted_fetch(&origin,&provider,body,bytes,timeout*1000U,cancel,&result,e);
         else
 #endif
-            observed=transport(context,&provider,body,bytes,REVIEW_RESPONSE_MAX,timeout*1000U,cancel,&result,e);
+        if(configured)observed=configured_fetch(&provider,body,bytes,timeout*1000U,cancel,&result,e);
+        else observed=transport(context,&provider,body,bytes,REVIEW_RESPONSE_MAX,timeout*1000U,cancel,&result,e);
         vr_crypto_clear(body,bytes);free(body);
-        if((fixture||trusted)&&!observed&&!active(cancel)){
+        if(!observed&&!active(cancel)){
             yyjson_doc_free(result.envelope);status=fail(e,503,"review canceled");goto done;
         }
         if(!observed||result.outcome<VR_MODEL_SUCCESS||result.outcome>VR_MODEL_CANCELED||
            result.status<0||result.status>599||
            (result.outcome==VR_MODEL_SUCCESS&&(result.status<200||result.status>=300||!result.envelope))||
            (result.outcome==VR_MODEL_HTTP_ERROR&&(result.status<100||(result.status>=200&&result.status<300)))){
-            yyjson_doc_free(result.envelope);status=fail(e,501,"AI review transport outcome is not qualified");goto done;
+            yyjson_doc_free(result.envelope);status=fail(e,configured?502:501,"AI review transport unavailable");goto done;
         }
         if(result.outcome==VR_MODEL_CANCELED){
             yyjson_doc_free(result.envelope);status=fail(e,503,"review canceled");goto done;
@@ -251,10 +267,10 @@ static int review_model_run(vr_db_pool *db,const char *task,
         size_t raw_n=0;char *raw=result.envelope?yyjson_write(result.envelope,0,&raw_n):NULL;
         yyjson_doc_free(result.envelope);
         if(!raw){status=fail(e,500,"AI review envelope allocation failed");goto done;}
-        if(raw_n>REVIEW_RESPONSE_MAX){free(raw);status=fail(e,501,"AI review envelope exceeds qualified bounds");goto done;}
+        if(raw_n>REVIEW_RESPONSE_MAX){free(raw);status=fail(e,configured?502:501,"AI review envelope exceeds response limit");goto done;}
         status=vr_review_model_accumulator_accept(acc,(vr_review_text){raw,raw_n},&complete,&detail);
         free(raw);
-        if(status!=200){fail(e,status,detail?detail:"AI review report invalid");goto done;}
+        if(status!=200){status=fail(e,configured&&status==501?502:status,detail?detail:"AI review report invalid");goto done;}
         if(complete)break;
     }
     status=vr_review_model_accumulator_finish(acc,report,&detail);
@@ -264,7 +280,7 @@ static int review_model_run(vr_db_pool *db,const char *task,
         status=501;detail="review report privacy is not qualified";
     }
 #endif
-    if(status!=200)fail(e,status,detail?detail:"AI review aggregate failed");
+    if(status!=200)status=fail(e,configured&&status==501?502:status,detail?detail:"AI review aggregate failed");
 done:
     vr_review_model_accumulator_free(acc);vr_review_model_plan_clear(&plan);vr_model_provider_clear(&provider);return status;
 }
@@ -272,21 +288,28 @@ done:
 int vr_review_model_run(vr_db_pool *db,const char *task,
     vr_review_text title,vr_review_text summary,vr_review_text subtitle,vr_review_text rules,
     vr_review_transport transport,void *context,const atomic_bool *cancel,char **report,vr_error *e){
-    return review_model_run(db,task,title,summary,subtitle,rules,transport,context,NULL,false,NULL,cancel,report,e);
+    return review_model_run(db,task,title,summary,subtitle,rules,transport,context,NULL,false,false,NULL,cancel,report,e);
 }
 int vr_review_model_run_trusted(vr_db_pool *db,const char *task,
     vr_review_text title,vr_review_text summary,vr_review_text subtitle,vr_review_text rules,
     const vr_review_trusted_authority *authority,const atomic_bool *cancel,char **report,vr_error *e){
     if(report)*report=NULL;
     if(!trusted_authority_valid(authority))return fail(e,501,"review transport authority is not qualified");
-    return review_model_run(db,task,title,summary,subtitle,rules,NULL,NULL,NULL,true,authority,cancel,report,e);
+    return review_model_run(db,task,title,summary,subtitle,rules,NULL,NULL,NULL,true,false,authority,cancel,report,e);
 }
 int vr_review_model_run_fixture(vr_db_pool *db,const char *task,
     vr_review_text title,vr_review_text summary,vr_review_text subtitle,vr_review_text rules,
     const vr_review_fixture_context *fixture,const atomic_bool *cancel,char **report,vr_error *e){
-    if(!report)return fail(e,500,"internal server error");*report=NULL;
+    if(!report)return fail(e,500,"internal server error");
+    *report=NULL;
     if(!fixture||db!=fixture->database||!vr_review_fixture_validate(fixture,cancel,e))
         return fail(e,501,"social review model fixture not qualified");
     return review_model_run(db,task,title,summary,subtitle,rules,vr_review_fixture_transport,
-        (void*)fixture,fixture,false,NULL,cancel,report,e);
+        (void*)fixture,fixture,false,false,NULL,cancel,report,e);
+}
+
+int vr_review_model_run_v1(vr_db_pool *db,const char *task,
+    vr_review_text title,vr_review_text summary,vr_review_text subtitle,vr_review_text rules,
+    const atomic_bool *cancel,char **report,vr_error *e){
+    return review_model_run(db,task,title,summary,subtitle,rules,NULL,NULL,NULL,false,true,NULL,cancel,report,e);
 }

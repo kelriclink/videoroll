@@ -12,7 +12,14 @@ static const char reference_prefix[]=VR_TRANSLATION_REFERENCE_PREFIX;
 static const char *const kinds[]={"terminology","characters","ambiguities"};
 static const char *const fields[]={"source","name","term"};
 static const size_t caps[]={64,32,32};
-typedef struct {uint64_t base,budget;size_t bytes,attempts,work;normalized *cues;size_t count;vr_error *e;} fit_state;
+typedef struct {
+    uint64_t base,budget;
+    size_t bytes,attempts,work,system_bytes,system_chars;
+    normalized *cues;
+    size_t count;
+    vr_error *e;
+    bool index;
+} fit_state;
 typedef struct {yyjson_val *row;size_t index,kind;bool unrelated;} ranked_row;
 static bool fail(fit_state *s,vr_error_code code,const char *message){vr_error_set(s->e,code,"%s",message);return false;}
 static bool put(yyjson_mut_doc *d,yyjson_mut_val *obj,const char *key,yyjson_mut_val *v){
@@ -36,17 +43,17 @@ static bool allowed(fit_state *s,yyjson_mut_doc *trial,bool *fits){
     free(raw);
     yyjson_mut_doc *ref=yyjson_mut_doc_mut_copy(trial,NULL);
     if(!ref)return fail(s,VR_ERROR_OUT_OF_MEMORY,"unable to allocate translation context reference");
-    yyjson_mut_obj_remove_key(yyjson_mut_doc_get_root(ref),"translation_constraints");
+    if(!s->index)yyjson_mut_obj_remove_key(yyjson_mut_doc_get_root(ref),"translation_constraints");
     raw=yyjson_mut_write(ref,0,&n);yyjson_mut_doc_free(ref);
     if(!raw)return fail(s,VR_ERROR_OUT_OF_MEMORY,"unable to serialize context reference");
-    vr_json_document *d=NULL;char *canonical=NULL;size_t len=0;
-    bool ok=vr_json_parse(raw,n,FIT_DOC_LIMIT,&d,s->e)&&vr_json_write_canonical(d,FIT_DOC_LIMIT,&canonical,&len,s->e);
-    free(raw);vr_json_document_free(d);
+    char *canonical=NULL;size_t len=0;
+    bool ok=vr_json_canonicalize_serde(raw,n,FIT_DOC_LIMIT,&canonical,&len,s->e);
+    free(raw);
     if(!ok){free(canonical);return false;}
-    size_t chars=sizeof(reference_prefix)-1U;
+    size_t chars=s->system_chars;
     for(size_t i=0;i<len;i++)if(((unsigned char)canonical[i]&0xc0U)!=0x80U)chars++;
     free(canonical);
-    size_t bytes=len+sizeof(reference_prefix)-1U,half=bytes/2U+bytes%2U;
+    size_t bytes=len+s->system_bytes,half=bytes/2U+bytes%2U;
     uint64_t tokens=(uint64_t)(chars>half?chars:half);
     *fits=s->budget==UINT64_MAX||(s->base<=s->budget&&tokens<=s->budget-s->base);
     return true;
@@ -104,9 +111,9 @@ static bool add_text(fit_state *s,yyjson_mut_doc **selected,const char *const *p
     if(ok&&low&&!set_path(*selected,path,depth,yyjson_mut_strncpy(*selected,text,ends[low])))ok=fail(s,VR_ERROR_OUT_OF_MEMORY,"unable to add context text");
     free(ends);return ok;
 }
-bool vr_translation_fit_context(const char *raw,size_t length,const vr_translation_rows *batch,
-                                uint64_t base_tokens,uint64_t budget,yyjson_mut_doc **out,vr_error *e){
-    *out=NULL;fit_state s={.base=base_tokens,.budget=budget,.e=e};bool ok=false,fits=false;
+static bool fit_context(const char *raw,size_t length,const vr_translation_rows *batch,
+                        fit_state s,yyjson_mut_doc **out){
+    *out=NULL;vr_error *e=s.e;bool ok=false,fits=false;
     yyjson_doc *input=vr_translation_memory_document(raw,length,e);
     yyjson_mut_doc *selected=input?yyjson_doc_mut_copy(input,NULL):NULL;
     if(!input)goto done;
@@ -188,4 +195,17 @@ done:
     free(s.cues);yyjson_doc_free(input);
     if(ok)*out=selected;else yyjson_mut_doc_free(selected);
     return ok;
+}
+
+bool vr_translation_fit_context(const char *raw,size_t length,const vr_translation_rows *batch,
+                                uint64_t base_tokens,uint64_t budget,yyjson_mut_doc **out,vr_error *e){
+    return fit_context(raw,length,batch,(fit_state){.base=base_tokens,.budget=budget,.e=e,
+        .system_bytes=sizeof(reference_prefix)-1,.system_chars=sizeof(reference_prefix)-1},out);
+}
+
+bool vr_translation_fit_index_context(const char *raw,size_t length,const vr_translation_rows *batch,
+    size_t system_bytes,size_t system_chars,uint64_t user_tokens,uint64_t budget,
+    yyjson_mut_doc **out,vr_error *e){
+    return fit_context(raw,length,batch,(fit_state){.base=user_tokens,.budget=budget,.e=e,
+        .system_bytes=system_bytes,.system_chars=system_chars,.index=true},out);
 }

@@ -1,6 +1,9 @@
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "videoroll/http_server.h"
+#include "videoroll/egress_fetch_http.h"
+#include "videoroll/egress_policy.h"
 
 #include "videoroll/auth.h"
 #include "videoroll/admin_auth.h"
@@ -19,6 +22,9 @@
 #include "videoroll/publish_platforms.h"
 #include "videoroll/bilibili_settings.h"
 #include "videoroll/bilibili_auth.h"
+#include "videoroll/bilibili_account_control.h"
+#include "videoroll/bilibili_direct_prepare.h"
+#include "videoroll/bilibili_direct_enqueue.h"
 #include "videoroll/bilibili_recommend_trusted.h"
 #include "videoroll/bilibili_job.h"
 #include "videoroll/bilibili_read.h"
@@ -27,12 +33,14 @@
 #include "videoroll/publish_all_guard.h"
 #include "videoroll/social_publish_read.h"
 #include "videoroll/bili_p2_admission.h"
+#include "videoroll/sau_receipt_resolve.h"
 #include "videoroll/publish_draft.h"
 #include "videoroll/publish_review.h"
 #include "videoroll/subtitle_jobs.h"
 #include "videoroll/subtitle_dictionary.h"
 #include "videoroll/dictionary_import_core.h"
 #include "dictionary_http_stream.h"
+#include "model_upload_stream.h"
 #include "videoroll/knowledge_http.h"
 #include "videoroll/subtitle_knowledge.h"
 #include "videoroll/subtitle_knowledge_validate.h"
@@ -45,8 +53,7 @@
 #include "videoroll/subtitle_asr_execution.h"
 #include "videoroll/subtitle_diagnostic_execution.h"
 #include "videoroll/subtitle_embedding_test.h"
-#include "videoroll/subtitle_model_download_test.h"
-#include "videoroll/subtitle_model_delete.h"
+#include "videoroll/subtitle_model_store.h"
 #include "videoroll/subtitle_model_proxy_test.h"
 #include "videoroll/subtitle_model_proxy_execution.h"
 #include "videoroll/subtitle_knowledge_rebuild_preflight.h"
@@ -64,6 +71,7 @@
 #include <unicode/utf8.h>
 #include <unicode/uchar.h>
 #include "videoroll/task_read.h"
+#include "videoroll/download_runtime.h"
 #include "videoroll/task_playout.h"
 #include "videoroll/task_create.h"
 #include "videoroll/task_resume_recent.h"
@@ -83,9 +91,11 @@
 #include "videoroll/realtime.h"
 #include "videoroll/social_accounts.h"
 #include "videoroll/sau_native_read.h"
+#include "videoroll/sau_direct_admission.h"
 #include "videoroll/sau_login_service.h"
 #include "videoroll/dubbing_status.h"
 #include "videoroll/dubbing_engine_control_draft.h"
+#include "videoroll/dubbing_batch_settings.h"
 #include "videoroll/bilibili_discovery.h"
 
 #include <libwebsockets.h>
@@ -103,6 +113,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/un.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -121,16 +132,22 @@
 #define VR_HTTP_FILE_WRITE_CHUNK (64U * 1024U)
 #define VR_HTTP_HEADER_CAPACITY 4096U
 #define VR_WORKDIR_INFLIGHT_LIMIT 2U
+#define VR_MANUAL_DOWNLOAD_INFLIGHT_LIMIT 2U
+#define VR_YOUTUBE_SOURCE_IO_INFLIGHT_LIMIT 2U
 #define VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT 2U
 #define VR_WORKDIR_POLL_USECS 20000U
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
-typedef enum {VR_FS_WORKDIR,VR_FS_WORKDIR_CLEANUP,VR_FS_TERMINAL_CLEANUP,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_TEST,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK,VR_FS_DUB_ENGINE_CONTROL,VR_FS_YOUTUBE_SOURCE_DETAIL,VR_FS_SAU_LOGIN_START} vr_http_fs_kind;
+typedef enum {VR_FS_WORKDIR,VR_FS_WORKDIR_CLEANUP,VR_FS_TERMINAL_CLEANUP,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_P2_RESOLVE,VR_FS_SAU_RESOLVE,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_BILI_ACCOUNT_SAVE,VR_FS_BILI_ACCOUNT_DISABLE,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_WHISPER,VR_FS_MODEL_DOWNLOAD_EMBEDDING,VR_FS_MODEL_REMOVE_WHISPER,VR_FS_MODEL_REMOVE_EMBEDDING,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_BILI_DIRECT,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK,VR_FS_DUB_ENGINE_CONTROL,VR_FS_DUB_BATCH,VR_FS_DUB_MOSS_BATCH,VR_FS_DUB_PROVIDER,VR_FS_YOUTUBE_SOURCE_CREATE,VR_FS_YOUTUBE_SCAN_IDENTITY,VR_FS_YOUTUBE_SCAN_ROW,VR_FS_YOUTUBE_DOWNLOAD,VR_FS_SAU_LOGIN_START,VR_FS_SAU_PUBLISH,VR_FS_SAU_ACCOUNT_IMPORT,VR_FS_EGRESS_FETCH,
+              VR_FS_SUBTITLE_RECOVER,VR_FS_DUBBING_RECOVER} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
 #define VR_BILI_INFLIGHT_LIMIT 1U
 #define VR_BILI_DEADLINE_MS 20000
+#define VR_BILI_RECOMMEND_DEADLINE_MS 150000
+#define VR_BILI_RECOMMEND_BODY_SECONDS 15
+#define VR_BILI_RECOMMEND_PATH "/bilibili/archive/type/recommend"
 #define VR_QUEUE_INFLIGHT_LIMIT 2U
 
 typedef struct vr_http_queue_job vr_http_queue_job;
@@ -141,7 +158,10 @@ typedef struct {
 } vr_http_queue_state;
 
 typedef struct vr_http_bili_job vr_http_bili_job;
-typedef struct {atomic_uint inflight;atomic_bool stopping;} vr_http_bili_state;
+typedef struct {
+    atomic_uint inflight, recommend_inflight;
+    atomic_bool stopping;
+} vr_http_bili_state;
 
 typedef struct {
     char path[VR_HTTP_PATH_CAPACITY];
@@ -162,19 +182,31 @@ typedef struct {
     const char *worker_upload_detail;
     unsigned int worker_upload_error;
     bool wait_for_body;
+    bool sau_delete_request;
+    enum { VR_BILI_JSON_NONE, VR_BILI_JSON_RECOMMEND, VR_BILI_JSON_PUBLISH } bili_json_request;
+    bool bili_json_body_complete;
+    size_t bili_json_expected;
+    size_t egress_body_expected;
+    int64_t egress_body_deadline;
+    bool egress_request,egress_body_complete;
     bool response_pending;
     bool streaming_file;
     bool worker_upload_request;
     bool task_upload_request;
     bool dictionary_request,dictionary_body_complete,dictionary_early_response,knowledge_import_request;
-    bool sau_login_request,sau_login_body_complete;
-    size_t sau_login_expected;
+    bool sau_login_request,sau_publish_request,sau_import_request,sau_body_complete;
+    size_t sau_body_expected;
+    bool desktop_grant_request, desktop_grant_body_complete;
+    size_t desktop_grant_expected;
     atomic_bool *dictionary_busy_owner;
     size_t dictionary_expected;
     int64_t dictionary_deadline_ms;
     char dictionary_boundary[71];
     vr_http_workdir_job *workdir_job;
     vr_dictionary_http_stream *dictionary_stream;
+    vr_model_upload_stream *model_upload_stream;
+    bool model_upload_request, model_upload_body_complete, model_upload_rx_paused;
+    int64_t model_upload_deadline_ms;
     bool dictionary_rx_paused,dictionary_stream_terminal;
     vr_http_bili_job *bili_job;
     vr_http_queue_job *queue_job;
@@ -185,12 +217,22 @@ typedef struct {
     vr_db_pool *database;
     const char *service_role;
     atomic_uint workdir_inflight;
+    atomic_uint download_inflight;
+    /* The HTTP loop alone reads/writes IDs. Detached workers only release
+     * their slot after settling the request, even on socket disconnect. */
+    char download_tasks[VR_MANUAL_DOWNLOAD_INFLIGHT_LIMIT][37];
+    atomic_bool download_active[VR_MANUAL_DOWNLOAD_INFLIGHT_LIMIT];
+    atomic_uint source_io_inflight;
+    atomic_uint model_download_inflight;
+    atomic_uint model_upload_inflight;
     atomic_bool dictionary_import_busy,knowledge_import_busy;
     vr_http_bili_state *bili_state;
     atomic_uint social_accounts_inflight;
     vr_http_queue_state *queue_state;
     atomic_uint dubbing_status_inflight;
     atomic_uint discovery_inflight;
+    atomic_uint bili_publish_inflight;
+    atomic_uint task_publish_inflight;
     atomic_uint resource_inflight;
     atomic_uint overview_inflight;
     vr_resource_runtime *resources;
@@ -206,6 +248,8 @@ struct vr_http_workdir_job {
     bool social_accounts;
     vr_http_fs_kind kind;
     char task_id[37];
+    size_t download_slot;
+    char model_name[VR_HTTP_PATH_CAPACITY];
     bool social_health;
     bool native_sau_list;
     bool plain_error;
@@ -223,6 +267,7 @@ struct vr_http_workdir_job {
     char *request_body;
     size_t request_length;
     char *body;
+    vr_error source_io_error;
 };
 
 static void workdir_job_unref(vr_http_workdir_job *job) {
@@ -246,15 +291,189 @@ static void workdir_job_cancel(vr_http_session *session) {
     }
 }
 
+static bool dubbing_setting_kind(vr_http_fs_kind kind) {
+    return kind == VR_FS_DUB_BATCH || kind == VR_FS_DUB_MOSS_BATCH || kind == VR_FS_DUB_PROVIDER;
+}
+
+static bool model_download_kind(vr_http_fs_kind kind) {
+    return kind == VR_FS_MODEL_DOWNLOAD_WHISPER || kind == VR_FS_MODEL_DOWNLOAD_EMBEDDING;
+}
+
+typedef struct {
+    const char *name, *state;
+    size_t name_length, state_length;
+    bool unexpected;
+} sau_import_fields;
+
+static int sau_import_field(void *opaque,const char *name,const char *filename,
+                            bool filename_present,const char *bytes,size_t length){
+    (void)filename;
+    (void)filename_present;
+    sau_import_fields *fields=opaque;
+    if(!strcmp(name,"account_name")&&!fields->name){
+        fields->name=bytes;
+        fields->name_length=length;
+    }else if(!strcmp(name,"file")&&!fields->state){
+        fields->state=bytes;
+        fields->state_length=length;
+    }else{
+        fields->unexpected=true;
+        return 400;
+    }
+    return 200;
+}
+
+static unsigned int sau_import_run(vr_http_workdir_job *job){
+    sau_import_fields fields={0};
+    int status=vr_multipart_visit_fields_strict(job->dictionary_boundary,job->request_body,
+        job->request_length,VR_HTTP_BODY_LIMIT,&job->cancelled,sau_import_field,&fields);
+    const bool native=job->native_sau_list;
+    const char *response=NULL;
+    if(status==503)response="{\"detail\":\"service temporarily unavailable\"}";
+    else if(fields.unexpected)response=native?
+        "{\"detail\":\"invalid input: unexpected or duplicate multipart field\"}":
+        "{\"detail\":\"invalid input: unexpected SAU multipart field\"}";
+    else if(status!=200)response=native?
+        "{\"detail\":\"invalid input: invalid multipart form\"}":
+        "{\"detail\":\"invalid input: malformed SAU multipart form\"}";
+    else if(!fields.name)response=native?
+        "{\"detail\":\"invalid input: account_name is required\"}":
+        "{\"detail\":\"invalid input: SAU account_name missing\"}";
+    else if(!fields.state)response=native?
+        "{\"detail\":\"invalid input: file is required\"}":
+        "{\"detail\":\"invalid input: SAU storage_state file missing\"}";
+    if(response){
+        job->body=strdup(response);
+        return job->body?(status==503?503U:status==413?413U:400U):500U;
+    }
+    if(native)
+        return vr_sau_native_import(job->context->database,job->platform,fields.name,fields.name_length,
+            (const unsigned char *)fields.state,fields.state_length,&job->cancelled,&job->body);
+    return vr_social_account_import(job->context->config,job->platform,
+        fields.name,fields.name_length,(const unsigned char *)fields.state,fields.state_length,
+        &job->cancelled,&job->body);
+}
+
+static bool publish_receipt_kind(vr_http_fs_kind kind) {
+    return kind == VR_FS_P2_RESOLVE || kind == VR_FS_SAU_RESOLVE;
+}
+
+static bool youtube_source_io_kind(vr_http_fs_kind kind) {
+    return kind == VR_FS_YOUTUBE_SOURCE_CREATE || kind == VR_FS_YOUTUBE_SCAN_IDENTITY ||
+           kind == VR_FS_YOUTUBE_SCAN_ROW;
+}
+
+/* Keep database and upstream diagnostics out of publication responses. */
+static void workdir_publication_response(vr_http_workdir_job *job, int status,
+                                         const vr_error *error) {
+    if (status == 200 && job->body != NULL) {
+        job->status = 200U;
+        return;
+    }
+    if (job->body != NULL) vr_crypto_clear(job->body, strlen(job->body));
+    free(job->body);
+    job->body = NULL;
+    if (status < 400 || status > 599) status = 500;
+    job->status = (unsigned int)status;
+    const char *detail = status == 502 ? "upstream temporarily unavailable"
+        : status == 503 ? "service temporarily unavailable"
+        : status == 501 ? "C publication operation is not migrated yet"
+        : status >= 500 || !error->message[0] ? "internal server error"
+        : error->message;
+    if (job->plain_error && status < 500) {
+        job->body = strdup(detail);
+        return;
+    }
+    job->plain_error = false;
+    vr_json_document *doc = NULL;
+    size_t length = 0U;
+    if (vr_json_parse("{}", 2U, 128U, &doc, NULL) &&
+        vr_json_object_set_string(doc, "detail", detail, strlen(detail), NULL))
+        (void)vr_json_write(doc, &job->body, &length, NULL);
+    vr_json_document_free(doc);
+}
+
+static bool task_publish_kind(vr_http_fs_kind kind) {
+    return kind == VR_FS_REVIEW_RUN || kind == VR_FS_MANUAL_PUBLISH || kind == VR_FS_PUBLISH_ALL;
+}
+
 static void *workdir_job_run(void *argument) {
     vr_http_workdir_job *job = argument;
     vr_http_context *context = job->context;
-    atomic_uint *counter = job->social_accounts ? &context->social_accounts_inflight
+    atomic_uint *counter = job->kind == VR_FS_YOUTUBE_DOWNLOAD ? &context->download_inflight
+        : job->kind == VR_FS_BILI_DIRECT ? &context->bili_publish_inflight
+        : task_publish_kind(job->kind) ? &context->task_publish_inflight
+        : youtube_source_io_kind(job->kind) ? &context->source_io_inflight
+        : model_download_kind(job->kind) ? &context->model_download_inflight
+        : job->social_accounts ? &context->social_accounts_inflight
         : job->dubbing_status ? &context->dubbing_status_inflight
         : job->discovery ? &context->discovery_inflight : job->kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight :
           job->kind==VR_FS_SYSTEM_OVERVIEW ? &context->overview_inflight : &context->workdir_inflight;
-    if(job->kind==VR_FS_MODEL_DOWNLOAD_TEST){
-        job->status=(unsigned int)vr_subtitle_model_download_preflight(job->request_body,job->request_length,
+    if (job->kind == VR_FS_EGRESS_FETCH) {
+        vr_egress_fetch_error error={0};
+        if(vr_egress_fetch_http(job->request_body,job->request_length,&job->cancelled,&job->body,&error)){
+            job->status=200U;
+        }else{
+            job->status=error.status?error.status:502U;
+            vr_json_document *doc=NULL;
+            size_t length=0;
+            const char *detail=error.detail?error.detail:"egress fetch failed";
+            if(vr_json_parse("{}",2U,128U,&doc,NULL)&&vr_json_object_set_string(doc,"detail",detail,strlen(detail),NULL))
+                (void)vr_json_write(doc,&job->body,&length,NULL);
+            vr_json_document_free(doc);
+        }
+    } else if (job->kind == VR_FS_SUBTITLE_RECOVER || job->kind == VR_FS_DUBBING_RECOVER) {
+        vr_error error = {0};
+        const char *root = context->config->storage_root;
+        const bool recovered = job->kind == VR_FS_SUBTITLE_RECOVER
+            ? vr_worker_recover_failed_subtitle(context->database, root, job->job_id, &error)
+            : vr_worker_recover_failed_dubbing(context->database, root, job->job_id, &error);
+        if (recovered) {
+            job->status = 202U;
+            job->body = strdup("{\"state\":\"pending\"}");
+        } else if (error.code == VR_ERROR_NOT_FOUND) {
+            job->status = 404U;
+            job->body = strdup("{\"detail\":\"operation not found\"}");
+        } else if (error.code == VR_ERROR_CONFLICT || error.code == VR_ERROR_INVALID_ARGUMENT) {
+            job->status = 409U;
+            job->body = strdup("{\"detail\":\"operation cannot be safely recovered\"}");
+        } else if (error.code == VR_ERROR_UNAVAILABLE || error.code == VR_ERROR_LOCK_BUSY) {
+            job->status = 503U;
+            job->body = strdup("{\"detail\":\"recovery temporarily unavailable\"}");
+        }
+        if (job->body == NULL) job->status = 500U;
+    } else if (job->kind == VR_FS_YOUTUBE_DOWNLOAD) {
+        /* Mirror the Rust spawned manual operation. The socket only owns
+         * the response. A disconnect must not cancel an admitted lease. */
+        vr_error error = {0};
+        int status = vr_task_youtube_download_json(context->database, context->config,
+                                                   job->task_id, &job->body, &error);
+        atomic_store(&context->download_active[job->download_slot],false);
+        job->status = status >= 200 && status <= 599 ? (unsigned)status : 500U;
+    } else if(job->kind==VR_FS_MODEL_REMOVE_WHISPER||job->kind==VR_FS_MODEL_REMOVE_EMBEDDING){
+        job->status=(unsigned)vr_subtitle_model_remove(context->database,&context->queue_state->db_lane,
+            job->kind==VR_FS_MODEL_REMOVE_EMBEDDING,job->model_name,&job->cancelled,&job->body);
+    } else if (youtube_source_io_kind(job->kind)) {
+        /* Admission owns the operation. HTTP disconnect only discards the reply. */
+        size_t length = 0U;
+        bool succeeded;
+        if (job->kind == VR_FS_YOUTUBE_SOURCE_CREATE) {
+            succeeded = vr_youtube_sources_create_json(context->database, context->config,
+                job->request_body, job->request_length, &job->body, &length, &job->source_io_error);
+        } else if (job->kind == VR_FS_YOUTUBE_SCAN_IDENTITY) {
+            succeeded = vr_youtube_sources_scan_identity_json(context->database, context->config,
+                job->request_body, job->request_length, &job->body, &length, &job->source_io_error);
+        } else {
+            char path[sizeof("/youtube/sources//scan") + 36U];
+            (void)snprintf(path, sizeof(path), "/youtube/sources/%s/scan", job->task_id);
+            succeeded = vr_youtube_sources_scan_json(context->database, context->config,
+                path, job->request_body, job->request_length, &job->body, &length,
+                &job->source_io_error);
+        }
+        job->status = succeeded && job->body && length ? 200U : 500U;
+    } else if(model_download_kind(job->kind)){
+        job->status=(unsigned)vr_subtitle_model_download(context->database,&context->queue_state->db_lane,
+            job->kind==VR_FS_MODEL_DOWNLOAD_EMBEDDING,job->request_body,job->request_length,
             &job->cancelled,&job->body,&job->plain_error);
     } else if(job->kind==VR_FS_EMBEDDING_TEST){
 #ifdef VR_WITH_EMBEDDING_PROVIDER_TESTS
@@ -281,8 +500,13 @@ static void *workdir_job_run(void *argument) {
     } else if(job->kind==VR_FS_MODEL_PROXY_TEST){
         job->status=(unsigned int)vr_subtitle_model_proxy_diagnostic_run(context->database,job->request_body,
             job->request_length,&job->cancelled,&job->body,&job->plain_error);
+    } else if (dubbing_setting_kind(job->kind)) {
+        job->status = vr_dubbing_settings_update(context->config, context->database,
+            job->kind == VR_FS_DUB_PROVIDER ? VR_DUBBING_SETTING_PROVIDER :
+            job->kind == VR_FS_DUB_MOSS_BATCH ? VR_DUBBING_SETTING_MOSS_BATCH : VR_DUBBING_SETTING_BATCH, job->request_body, job->request_length,
+            &job->cancelled, &job->body, &job->plain_error);
     } else if(job->kind==VR_FS_DUB_ENGINE_CONTROL){
-        job->status=vr_dubbing_engine_control_preflight(job->request_body,job->request_length,
+        job->status=vr_dubbing_engine_control(context->config,context->database,job->request_body,job->request_length,
             &job->cancelled,&job->body,&job->plain_error);
     } else if(asr_test_kind(job->kind)){
         vr_asr_test_kind kind=job->kind==VR_FS_ASR_TEST_EXTERNAL?VR_ASR_TEST_EXTERNAL:
@@ -326,8 +550,13 @@ static void *workdir_job_run(void *argument) {
             job->status=vr_social_account_delete(context->config,job->session_id,&job->cancelled,&job->body);
         else if (job->kind==VR_FS_SAU_RECHECK)
             job->status=vr_sau_native_recheck(context->database,job->session_id,&job->cancelled,&job->body);
+        else if (job->kind==VR_FS_SAU_ACCOUNT_IMPORT)
+            job->status=sau_import_run(job);
+        else if (job->kind==VR_FS_SAU_PUBLISH)
+            job->status=vr_sau_direct_http(context->database,context->config->sau_external_publisher,
+                job->platform,job->request_body,job->request_length,&job->cancelled,&job->body,&job->plain_error);
         else if (job->kind==VR_FS_SAU_LOGIN_START)
-            job->status=vr_sau_login_http(context->config,job->native_sau_list,job->platform,
+            job->status=vr_sau_login_http(context->config,context->database,job->native_sau_list,job->platform,
                 job->request_body,job->request_length,&job->cancelled,&job->body,&job->plain_error);
         else if (job->kind==VR_FS_SOCIAL_ACCOUNT_CHECK)
             job->status=vr_social_account_check(context->config,job->session_id,&job->cancelled,&job->body);
@@ -352,30 +581,26 @@ static void *workdir_job_run(void *argument) {
         else
             job->status = vr_social_accounts_get(context->config, job->platform,
                                                  &job->cancelled, &job->body);
-    } else if (job->kind == VR_FS_P2_APPEND || job->kind == VR_FS_P2_READ) {
-        vr_error error;
-        int status=job->kind==VR_FS_P2_READ ? vr_bili_p2_read(context->database,job->task_id,job->job_id,
-            &job->cancelled,&job->body,&error) : vr_bili_p2_admit(context->database,context->config,job->task_id,job->job_id,
-            job->request_body,job->request_length,&job->cancelled,&job->body,&job->plain_error,&error);
-        job->status=(unsigned int)status;
-        if(status!=200){
-            if(job->plain_error)job->body=strdup(error.message);
-            else{
-                vr_json_document *doc=NULL;size_t length=0U;
-                if(!vr_json_parse("{}",2U,128U,&doc,NULL)||
-                   !vr_json_object_set_string(doc,"detail",error.message,strlen(error.message),NULL)||
-                   !vr_json_write(doc,&job->body,&length,NULL))job->status=500U;
-                vr_json_document_free(doc);
-            }
-        }
-    } else if (job->kind == VR_FS_YOUTUBE_SOURCE_DETAIL) {
-        char path[64];size_t length=0;vr_error error={0};
-        int n=snprintf(path,sizeof(path),"/youtube/sources/%s",job->task_id);
-        if(n>0&&(size_t)n<sizeof(path)&&vr_youtube_sources_get_json(context->database,path,&job->cancelled,&job->body,&length,&error))job->status=200U;
-        else job->status=error.code==VR_ERROR_NOT_FOUND?404U:
-            (error.code==VR_ERROR_UNAVAILABLE||error.code==VR_ERROR_LOCK_BUSY)?503U:500U;
-        if(!job->body)job->body=strdup(job->status==404U?"{\"detail\":\"resource not found: source not found\"}":
-            job->status==503U?"{\"detail\":\"source read temporarily unavailable\"}":"{\"detail\":\"internal server error\"}");
+    } else if (job->kind == VR_FS_P2_APPEND || job->kind == VR_FS_P2_READ ||
+               publish_receipt_kind(job->kind)) {
+        vr_error error = {0};
+        int status;
+        if (job->kind == VR_FS_P2_READ)
+            status = vr_bili_p2_read(context->database, job->task_id, job->job_id,
+                                    &job->cancelled, &job->body, &error);
+        else if (job->kind == VR_FS_P2_RESOLVE)
+            status = vr_bili_p2_resolve(context->database, context->config, job->task_id, job->job_id,
+                                       job->request_body, job->request_length, &job->cancelled,
+                                       &job->body, &job->plain_error, &error);
+        else if (job->kind == VR_FS_SAU_RESOLVE)
+            status = vr_sau_receipt_resolve(context->database, job->task_id, job->job_id,
+                                           job->request_body, job->request_length, &job->cancelled,
+                                           &job->body, &job->plain_error, &error);
+        else
+            status = vr_bili_p2_admit(context->database, context->config, job->task_id, job->job_id,
+                                      job->request_body, job->request_length, &job->cancelled,
+                                      &job->body, &job->plain_error, &error);
+        workdir_publication_response(job, status, &error);
     } else if (job->kind == VR_FS_SYSTEM_OVERVIEW) {
         size_t len=0;
         vr_error error={0};
@@ -388,8 +613,37 @@ static void *workdir_job_run(void *argument) {
     } else if (job->kind == VR_FS_SYSTEM_RESOURCES) {
         job->status=(unsigned int)vr_resource_runtime_read(context->resources,context->database,&job->cancelled,&job->body);
         if(!job->body)job->body=strdup(job->status==503U?"{\"detail\":\"resource sampling unavailable\"}":"{\"detail\":\"internal server error\"}");
+    } else if (job->kind == VR_FS_BILI_DIRECT) {
+        vr_error error = {0};
+        const int status = vr_bili_direct_enqueue_v1(context->database, context->config,
+            job->request_body ? job->request_body : "", job->request_length,
+            &job->cancelled, &job->body, &job->plain_error, &error);
+        workdir_publication_response(job, status, &error);
     } else if (job->kind == VR_FS_BILI_JOB_READ) {
         job->status=vr_bilibili_job_read(context->database,job->job_id,&job->cancelled,&job->body);
+    } else if (job->kind == VR_FS_BILI_ACCOUNT_SAVE || job->kind == VR_FS_BILI_ACCOUNT_DISABLE) {
+        vr_error error = {0};
+        const int status = job->kind == VR_FS_BILI_ACCOUNT_SAVE
+            ? vr_bilibili_named_account_save(context->database, job->request_body,
+                                             job->request_length, &job->body, &error)
+            : vr_bilibili_named_account_disable(context->database, job->job_id,
+                                                &job->body, &error);
+        job->status = (unsigned)status;
+        if (status == 422 || (status == 400 && !strcmp(error.message,"invalid JSON body"))) {
+            job->plain_error = true;
+            job->body = strdup(status == 422 ? "Failed to deserialize the JSON body into the target type"
+                                             : "Failed to parse the request body as JSON");
+        } else if (status == 400 || status == 404) {
+            const char *prefix = status == 400 ? "invalid input: " : "resource not found: ";
+            char detail[512];
+            vr_json_document *doc = NULL;
+            size_t length = 0U;
+            (void)snprintf(detail, sizeof(detail), "%s%s", prefix, error.message);
+            if (vr_json_parse("{}", 2U, sizeof(detail), &doc, NULL) &&
+                vr_json_object_set_string(doc, "detail", detail, strlen(detail), NULL))
+                (void)vr_json_write(doc, &job->body, &length, NULL);
+            vr_json_document_free(doc);
+        }
     } else if (job->kind == VR_FS_BILI_ACCOUNTS_READ) {
         job->status=vr_bilibili_accounts_read(context->database,&job->cancelled,&job->body);
     } else if (job->kind == VR_FS_SOCIAL_JOBS_READ) {
@@ -436,19 +690,10 @@ static void *workdir_job_run(void *argument) {
             }
         }
     } else if (job->kind == VR_FS_MANUAL_PUBLISH) {
-        vr_error error;
-        int status=vr_manual_publish_action(context->database,context->config,job->task_id,
+        vr_error error = {0};
+        const int status=vr_manual_publish_action(context->database,context->config,job->task_id,
             job->request_body,job->request_length,&job->cancelled,&job->body,&job->plain_error,&error);
-        job->status=(unsigned int)status;
-        if(status==200&&job->body){/* Exact durable receipt; no external publish. */}
-        else if(job->plain_error)job->body=strdup(error.message);
-        else{
-            vr_json_document *doc=NULL;size_t length=0U;
-            if(!vr_json_parse("{}",2U,128U,&doc,NULL)||
-               !vr_json_object_set_string(doc,"detail",error.message,strlen(error.message),NULL)||
-               !vr_json_write(doc,&job->body,&length,NULL))job->status=500U;
-            vr_json_document_free(doc);
-        }
+        workdir_publication_response(job, status, &error);
     } else if (job->kind == VR_FS_DUB_RETRY || job->kind==VR_FS_DUB_CREATE) {
         const char *runtime=context->config->youdub_runtime;
         if (!runtime) runtime=getenv("VIDEOROLL_YOUDUB_RUNTIME");
@@ -531,7 +776,10 @@ struct vr_http_bili_job {
     atomic_bool cancelled,done;
     vr_http_bili_state *state;
     vr_db_pool *database;
-    bool categories;
+    bool categories, recommendation, plain_error;
+    char *request_body;
+    size_t request_length;
+    char account_id[37];
     int64_t deadline_ms;
     int status;
     char *response;
@@ -546,6 +794,8 @@ static int64_t bili_http_now_ms(void){
 static void bili_job_unref(vr_http_bili_job *job){
     if(job&&atomic_fetch_sub(&job->references,1U)==1U){
         if(job->response){vr_crypto_clear(job->response,strlen(job->response));free(job->response);}
+        vr_crypto_clear(job->request_body,job->request_length);
+        free(job->request_body);
         vr_crypto_clear(job,sizeof(*job));free(job);
     }
 }
@@ -558,11 +808,20 @@ static void bili_job_cancel(vr_http_session *session){
 static void *bili_job_run(void *argument){
     vr_http_bili_job *job=argument;
     vr_http_bili_state *state=job->state;
-    job->status=vr_bilibili_metadata_read(job->database,job->categories,&job->cancelled,
-                           &state->stopping,job->deadline_ms,&job->response,&job->error);
+    atomic_uint *inflight=job->recommendation?&state->recommend_inflight:&state->inflight;
+    if(job->recommendation){
+        job->status=vr_bili_recommend_v1(job->database,job->request_body?job->request_body:"",job->request_length,
+            &job->cancelled,&state->stopping,job->deadline_ms,&job->response,&job->plain_error,&job->error);
+    }else if(job->account_id[0]){
+        job->status=vr_bilibili_named_account_check(job->database,job->account_id,&job->cancelled,
+            &state->stopping,job->deadline_ms,&job->response,&job->error);
+    }else{
+        job->status=vr_bilibili_metadata_read(job->database,job->categories,&job->cancelled,
+            &state->stopping,job->deadline_ms,&job->response,&job->error);
+    }
     atomic_store(&job->done,true);
     bili_job_unref(job);
-    atomic_fetch_sub(&state->inflight,1U);
+    atomic_fetch_sub(inflight,1U);
     return NULL;
 }
 
@@ -765,6 +1024,7 @@ static const char *http_method_name(int method) {
 
 static void reset_session(vr_http_session *session) {
     vr_dictionary_http_stream_cancel(&session->dictionary_stream);
+    vr_model_upload_stream_cancel(&session->model_upload_stream);
     workdir_job_cancel(session);
     if(session->dictionary_busy_owner)atomic_store(session->dictionary_busy_owner,false);
     bili_job_cancel(session);
@@ -1229,6 +1489,51 @@ static bool read_task_uuid_from_path(const char *path, const char *suffix,
     return read_uuid_from_path(path, "/tasks/", "id", suffix, output, message);
 }
 
+static bool read_task_asset_uuids(const char *path, const char *tail,
+                                 char task_id[37], char asset_id[37],
+                                 char message[VR_HTTP_PATH_CAPACITY + 256U]) {
+    static const char prefix[] = "/tasks/";
+    static const char assets[] = "/assets/";
+    if (strncmp(path, prefix, sizeof(prefix) - 1U) != 0) goto invalid_path;
+    const char *task = path + sizeof(prefix) - 1U;
+    const char *separator = strchr(task, '/');
+    if (separator == NULL || separator == task ||
+        strncmp(separator, assets, sizeof(assets) - 1U) != 0) goto invalid_path;
+    const char *asset = separator + sizeof(assets) - 1U;
+    const char *suffix = strchr(asset, '/');
+    if (suffix == NULL || suffix == asset || strcmp(suffix + 1U, tail) != 0)
+        goto invalid_path;
+
+    const char *values[] = {task, asset};
+    const char *keys[] = {"id", "asset_id"};
+    const size_t lengths[] = {(size_t)(separator - task), (size_t)(suffix - asset)};
+    char *ids[] = {task_id, asset_id};
+    char reasons[2][128];
+    bool valid[2];
+    /* Axum rejects invalid UTF-8 before parsing either UUID. */
+    for (size_t i = 0U; i < 2U; ++i) {
+        valid[i] = read_task_uuid(values[i], lengths[i], ids[i], reasons[i]);
+        if (!valid[i] && strcmp(reasons[i], "non-UTF8 input") == 0) {
+            (void)snprintf(message, VR_HTTP_PATH_CAPACITY + 256U,
+                           "Invalid URL: Invalid UTF-8 in `%s`", keys[i]);
+            return false;
+        }
+    }
+    for (size_t i = 0U; i < 2U; ++i) {
+        if (!valid[i]) {
+            (void)snprintf(message, VR_HTTP_PATH_CAPACITY + 256U,
+                           "Invalid URL: Cannot parse `%s` with value `%.*s`: UUID parsing failed: %s",
+                           keys[i], (int)lengths[i], values[i], reasons[i]);
+            return false;
+        }
+    }
+    return true;
+
+invalid_path:
+    (void)snprintf(message, VR_HTTP_PATH_CAPACITY + 256U, "Invalid URL: invalid task asset path");
+    return false;
+}
+
 static int get_task(struct lws *wsi, vr_http_session *session,
                     const vr_http_context *context, const char *path) {
     char id[37];
@@ -1244,6 +1549,26 @@ static int get_task(struct lws *wsi, vr_http_session *session,
     result = vr_task_get_json(context->database, context->config->storage_root,
                               id, &payload, &error);
     return respond_task_read(wsi, session, result, &payload);
+}
+
+static int get_task_pipeline(struct lws *wsi, vr_http_session *session,
+                             const vr_http_context *context, const char *path) {
+    char id[37], invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U], limit_value[32];
+    bool limit_provided;
+    long long limit;
+    vr_json_payload payload = {0};
+    vr_error error;
+    if (!read_task_uuid_from_path(path, "/pipeline", id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
+    }
+    if (!query_limit(wsi, limit_value, &limit, &limit_provided)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid limit query parameter\"}");
+    }
+    const vr_task_read_status status = vr_task_pipeline_json(
+        context->database, id, limit > 100 ? 100 : limit, &payload, &error);
+    return respond_task_read(wsi, session, status, &payload);
 }
 
 static int control_task(struct lws *wsi, vr_http_session *session,
@@ -1674,6 +1999,33 @@ static int list_task_publish_batches(struct lws *wsi, vr_http_session *session,
     return respond_task_read(wsi, session, result, &payload);
 }
 
+static int get_task_publish_batch(struct lws *wsi, vr_http_session *session,
+                                  const vr_http_context *context, const char *path) {
+    static const char prefix[] = "/tasks/";
+    static const char separator[] = "/publish_batches/";
+    char task_id[37], batch_id[37];
+    char detail[VR_HTTP_PATH_CAPACITY + 256U];
+    const char *middle = strchr(path + sizeof(prefix) - 1U, '/');
+    if (middle == NULL || !read_uuid_from_path(path, prefix, "task_id", middle, task_id, detail)) {
+        return queue_response_with_type(wsi, session, 400U,
+                                        middle ? detail : "Invalid URL: invalid task path",
+                                        "text/plain; charset=utf-8", NULL, NULL);
+    }
+    if (!read_uuid_from_path(middle, separator, "batch_id", NULL, batch_id, detail)) {
+        return queue_response_with_type(wsi, session, 400U, detail,
+                                        "text/plain; charset=utf-8", NULL, NULL);
+    }
+    vr_json_payload payload = {0};
+    vr_error error;
+    const vr_task_read_status status = vr_task_publish_batch_json(
+        context->database, task_id, batch_id, &payload, &error);
+    if (status == VR_TASK_READ_ITEM_NOT_FOUND) {
+        return queue_response(wsi, session, 404U,
+                              "{\"detail\":\"resource not found: publish batch not found\"}");
+    }
+    return respond_task_read(wsi, session, status, &payload);
+}
+
 static int get_task_publish_meta(struct lws *wsi, vr_http_session *session,
                                  const vr_http_context *context, const char *path) {
     char task_id[37];
@@ -2100,39 +2452,34 @@ static bool worker_json_content_type(struct lws *wsi) {
     }
     return true;
 }
-/* Pure typed admission only: raw first-hop proof is absent on LWS. Actual
- * model/partition operation belongs to separately owned private H1 role. */
-static int bilibili_recommend_preflight_handler(struct lws *wsi,vr_http_session *session){
-    if(!worker_json_content_type(wsi))
-        return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
-    bool plain=false;vr_error error;
-    int status=vr_bili_recommend_request_preflight(session->request_body?session->request_body:"",session->request_body_length,&plain,&error);
-    if(status!=200){
-        if(plain)return queue_response_with_type(wsi,session,(unsigned)status,error.message,"text/plain; charset=utf-8",NULL,NULL);
-        return queue_response(wsi,session,status==501?501U:500U,status==501?"{\"detail\":\"recommendation input not qualified\"}":"{\"detail\":\"internal server error\"}");
-    }
-    return queue_response(wsi,session,501U,"{\"detail\":\"Bilibili recommendation ingress not qualified\"}");
-}
-
-
-static int bilibili_metadata_handler(struct lws *wsi,vr_http_session *session,
-                                     const vr_http_context *context,bool categories){
+static int start_bili_job(struct lws *wsi,vr_http_session *session,
+                                   const vr_http_context *context,bool categories,
+                                   const char *account_id,bool recommendation){
     vr_http_bili_state *state=context->bili_state;
+    atomic_uint *inflight=recommendation?&state->recommend_inflight:&state->inflight;
     int64_t now=bili_http_now_ms();
     if(now<0||atomic_load(&state->stopping)||session->bili_job)
         return queue_response(wsi,session,503U,"{\"detail\":\"metadata worker unavailable\"}");
-    if(atomic_fetch_add(&state->inflight,1U)>=VR_BILI_INFLIGHT_LIMIT){
-        atomic_fetch_sub(&state->inflight,1U);
+    if(atomic_fetch_add(inflight,1U)>=VR_BILI_INFLIGHT_LIMIT){
+        atomic_fetch_sub(inflight,1U);
         return queue_response(wsi,session,503U,"{\"detail\":\"metadata worker busy\"}");
     }
     vr_http_bili_job *job=calloc(1U,sizeof(*job));
     if(!job){
-        atomic_fetch_sub(&state->inflight,1U);
+        atomic_fetch_sub(inflight,1U);
         return queue_response(wsi,session,503U,"{\"detail\":\"metadata worker unavailable\"}");
     }
     atomic_init(&job->references,2U);atomic_init(&job->cancelled,false);atomic_init(&job->done,false);
     job->state=state;job->database=context->database;job->categories=categories;
-    job->deadline_ms=now+VR_BILI_DEADLINE_MS;
+    if(account_id)memcpy(job->account_id,account_id,sizeof(job->account_id));
+    job->recommendation=recommendation;
+    if(recommendation){
+        job->request_body=session->request_body;
+        job->request_length=session->request_body_length;
+        session->request_body=NULL;
+        session->request_body_length=0U;
+    }
+    job->deadline_ms=now+(recommendation?VR_BILI_RECOMMEND_DEADLINE_MS:VR_BILI_DEADLINE_MS);
     pthread_attr_t attrs;int rc=pthread_attr_init(&attrs);pthread_t thread;
     if(rc==0){
         rc=pthread_attr_setdetachstate(&attrs,PTHREAD_CREATE_DETACHED);
@@ -2141,12 +2488,61 @@ static int bilibili_metadata_handler(struct lws *wsi,vr_http_session *session,
     }
     if(rc!=0){
         bili_job_unref(job);bili_job_unref(job);
-        atomic_fetch_sub(&state->inflight,1U);
+        atomic_fetch_sub(inflight,1U);
         return queue_response(wsi,session,503U,"{\"detail\":\"metadata worker unavailable\"}");
     }
     session->bili_job=job;
-    lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,25);
+    lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,recommendation?155:25);
     lws_set_timer_usecs(wsi,20000);
+    return 0;
+}
+
+static int bilibili_metadata_handler(struct lws *wsi,vr_http_session *session,
+                                     const vr_http_context *context,bool categories){
+    return start_bili_job(wsi,session,context,categories,NULL,false);
+}
+
+static int start_bili_json_job(struct lws *wsi, vr_http_session *session, vr_http_context *context);
+
+/* The dispatcher's role authentication runs before admitting the body. */
+static int bilibili_json_handler(struct lws *wsi, vr_http_session *session,
+                                 vr_http_context *context) {
+    if(!worker_json_content_type(wsi))
+        return queue_response_with_type(wsi,session,415U,"Expected request with \x60" "Content-Type: application/json\x60",
+            "text/plain; charset=utf-8",NULL,NULL);
+    char value[32],extra[2];
+    const int n=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH);
+    if(lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_TRANSFER_ENCODING)!=0||
+       lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_TRANSFER_ENCODING,0)>0||
+       lws_hdr_copy_fragment(wsi,extra,(int)sizeof(extra),WSI_TOKEN_HTTP_TRANSFER_ENCODING,0)>=0||
+       n<0||lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>0||
+       lws_hdr_copy_fragment(wsi,extra,(int)sizeof(extra),WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>=0||
+       (n==0&&lws_hdr_copy_fragment(wsi,extra,(int)sizeof(extra),WSI_TOKEN_HTTP_CONTENT_LENGTH,0)>=0)||
+       (n>0&&((size_t)n>=sizeof(value)||
+        lws_hdr_copy_fragment(wsi,value,(int)sizeof(value),WSI_TOKEN_HTTP_CONTENT_LENGTH,0)!=n||
+        memchr(value,0,(size_t)n)||value[n])))
+        return queue_response(wsi,session,400U,"{\"detail\":\"Bilibili JSON request requires unambiguous Content-Length\"}");
+    size_t expected=0U;
+    for(int i=0;i<n;++i){
+        if(value[i]<'0'||value[i]>'9')
+            return queue_response(wsi,session,400U,"{\"detail\":\"invalid Bilibili JSON Content-Length\"}");
+        const size_t digit=(size_t)(value[i]-'0');
+        if(expected>(VR_HTTP_BODY_LIMIT-digit)/10U)
+            return queue_response_with_type(wsi,session,413U,"Failed to buffer the request body: length limit exceeded",
+                "text/plain; charset=utf-8",NULL,NULL);
+        expected=expected*10U+digit;
+    }
+    session->bili_json_expected=expected;
+    if(!expected){
+        session->bili_json_body_complete=true;
+        return start_bili_json_job(wsi,session,context);
+    }
+    session->request_body=malloc(expected);
+    if(!session->request_body)
+        return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
+    session->wait_for_body=true;
+    lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,VR_BILI_RECOMMEND_BODY_SECONDS+2);
+    lws_set_timer_usecs(wsi,VR_BILI_RECOMMEND_BODY_SECONDS*1000000U);
     return 0;
 }
 
@@ -2164,6 +2560,31 @@ static int poll_bili_job(struct lws *wsi,vr_http_session *session){
     lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,10);
     unsigned int status=(unsigned int)job->status;char body[384];
     const char *payload=job->response;
+    if(job->recommendation){
+        int result;
+        if(status==200U&&payload)result=queue_response(wsi,session,status,payload);
+        else if(status>=400U&&status<600U&&job->plain_error&&job->error.message[0])
+            result=queue_response_with_type(wsi,session,status,job->error.message,"text/plain; charset=utf-8",NULL,NULL);
+        else if(status==502U)
+            result=queue_response(wsi,session,status,"{\"detail\":\"upstream temporarily unavailable\"}");
+        else if(status==503U)
+            result=queue_response(wsi,session,status,"{\"detail\":\"Bilibili recommendation interrupted\"}");
+        else if((status==400U||status==404U||status==409U)&&job->error.message[0]){
+            const char *prefix=status==400U?"invalid input: ":status==404U?"resource not found: ":"conflict: ";
+            (void)snprintf(body,sizeof(body),"%s%s",prefix,job->error.message);
+            result=queue_render_management_detail(wsi,session,status,body);
+        }
+        else result=queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
+        bili_job_unref(job);
+        return result;
+    }
+    if(job->account_id[0]&&(status==400U||status==409U||status==501U)){
+        const char *prefix=status==400U?"invalid input: ":status==409U?"conflict: ":"";
+        (void)snprintf(body,sizeof(body),"%s%s",prefix,job->error.message);
+        int result=queue_render_management_detail(wsi,session,status,body);
+        bili_job_unref(job);
+        return result;
+    }
     if(status==400){
         (void)snprintf(body,sizeof(body),"{\"detail\":\"invalid input: %s\"}",job->error.message);payload=body;
     }else if(status!=200||!payload){
@@ -2651,42 +3072,6 @@ static int enqueue_youtube_download(struct lws *wsi, vr_http_session *session,
                 : status == HTTP_STATUS_NOT_FOUND
                     ? "{\"detail\":\"resource not found\"}"
                     : status==HTTP_STATUS_BAD_GATEWAY ? "{\"detail\":\"upstream temporarily unavailable\"}" : "{\"detail\":\"internal server error\"}");
-    }
-    const int queued = queue_response(wsi, session, (unsigned int)status, response);
-    free(response);
-    return queued;
-}
-
-static int download_youtube_action(struct lws *wsi, vr_http_session *session,
-                                   const vr_http_context *context,
-                                   const char *path) {
-    char task_id[37];
-    char *response = NULL;
-    vr_error error;
-    int status;
-    if (!task_uuid_from_path(path, "/actions/youtube_download", task_id)) {
-        /* No new UUID spellings: retain the existing canonical admission.
-           Dynamic Axum Path diagnostic text is a separate hold. */
-        return queue_response_with_type(wsi,session,400U,"Invalid URL: invalid task_id",
-                                        "text/plain; charset=utf-8",NULL,NULL);
-    }
-    vr_error_clear(&error);
-    status = vr_task_youtube_download_json(context->database, context->config,
-                                           task_id, &response, &error);
-    if (response == NULL) {
-        unsigned int response_status = status >= 400 && status <= 599
-            ? (unsigned int)status : HTTP_STATUS_INTERNAL_SERVER_ERROR;
-        const char *detail = status == HTTP_STATUS_BAD_REQUEST
-            ? "{\"detail\":\"invalid YouTube download request\"}"
-            : status == HTTP_STATUS_NOT_FOUND
-                ? "{\"detail\":\"resource not found\"}"
-                : status == HTTP_STATUS_CONFLICT
-                    ? "{\"detail\":\"conflict\"}"
-                    : status == HTTP_STATUS_BAD_GATEWAY
-                        ? "{\"detail\":\"upstream temporarily unavailable\"}"
-                        : "{\"detail\":\"internal server error\"}";
-        free(response);
-        return queue_response(wsi, session, response_status, detail);
     }
     const int queued = queue_response(wsi, session, (unsigned int)status, response);
     free(response);
@@ -3996,17 +4381,34 @@ static int subtitle_resume_action_handler(struct lws *wsi, vr_http_session *sess
 }
 
 static int start_workdir_job_with_task(struct lws *,vr_http_session *,vr_http_context *,vr_http_fs_kind,const char *);
-static int youtube_source_detail_handler(struct lws *wsi,vr_http_session *session,vr_http_context *context){
-    char id[37],reason[VR_HTTP_PATH_CAPACITY+256U];
-    if(!vr_youtube_sources_mutation_path_valid(session->path)||
-       !read_uuid_from_path(session->path,"/youtube/sources/","id",NULL,id,reason))
-        return queue_response_with_type(wsi,session,400U,"Invalid URL: invalid YouTube source ID",
-            "text/plain; charset=utf-8",NULL,NULL);
-    return start_workdir_job_with_task(wsi,session,context,VR_FS_YOUTUBE_SOURCE_DETAIL,id);
+
+static int youtube_source_post_error(struct lws *wsi, vr_http_session *session,
+                                     bool asynchronous, const vr_error *error) {
+    unsigned int status = 500U;
+    const char *prefix = "", *message = "internal server error";
+    if (error->code == VR_ERROR_INVALID_ARGUMENT) {
+        status = 400U;
+        prefix = "invalid input: ";
+        message = error->message;
+    } else if (error->code == VR_ERROR_NOT_FOUND) {
+        status = 404U;
+        prefix = "resource not found: ";
+        message = error->message;
+    } else if (error->code == VR_ERROR_CONFLICT) {
+        status = 409U;
+        prefix = "conflict: ";
+        message = error->message;
+    } else if (error->code == VR_ERROR_UNAVAILABLE) {
+        status = asynchronous ? 503U : 502U;
+        message = asynchronous ? "scan worker temporarily unavailable" : "upstream temporarily unavailable";
+    }
+    char detail[sizeof(error->message) + 32U];
+    (void)snprintf(detail, sizeof(detail), "%s%s", prefix, message);
+    return queue_render_management_detail(wsi, session, status, detail);
 }
 
 static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
-                                   const vr_http_context *context,
+                                   vr_http_context *context,
                                    const char *handler) {
     char *response = NULL;
     size_t response_length = 0U;
@@ -4047,22 +4449,20 @@ static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
         succeeded = vr_youtube_sources_list_json(context->database, &response,
                                                   &response_length, &error);
     } else if (strcmp(handler, "create_source") == 0) {
-        succeeded = vr_youtube_sources_create_json(
-            context->database, context->config, session->request_body,
-            session->request_body_length, &response, &response_length, &error);
+        return start_workdir_job_with_task(wsi, session, context, VR_FS_YOUTUBE_SOURCE_CREATE, NULL);
     } else if (strcmp(handler, "patch_source") == 0) {
         succeeded = vr_youtube_sources_patch_json(
             context->database,session->path,session->request_body,
             session->request_body_length,&response,&response_length,&mutation_status,&plain_error,&error);
     } else if (strcmp(handler, "scan_source") == 0) {
-        succeeded = vr_youtube_sources_scan_identity_json(
-            context->database, context->config, session->request_body,
-            session->request_body_length, &response, &response_length, &error);
+        return start_workdir_job_with_task(wsi, session, context, VR_FS_YOUTUBE_SCAN_IDENTITY, NULL);
     } else if (strcmp(handler, "scan_source_by_row_id") == 0) {
-        succeeded = vr_youtube_sources_scan_json(
-            context->database, context->config, session->path,
-            session->request_body, session->request_body_length,
-            &response, &response_length, &error);
+        /* Preflight verified the path prefix, UUID and exact suffix. */
+        const char *local = !strncmp(session->path, "/api/v1", 7U) ? session->path + 7U : session->path;
+        char source_id[37];
+        memcpy(source_id, local + sizeof("/youtube/sources/") - 1U, sizeof(source_id) - 1U);
+        source_id[sizeof(source_id) - 1U] = '\0';
+        return start_workdir_job_with_task(wsi, session, context, VR_FS_YOUTUBE_SCAN_ROW, source_id);
     } else if (asynchronous) {
         succeeded = vr_youtube_sources_scan_start_json(
             context->database, context->config, session->path,
@@ -4089,17 +4489,7 @@ static int youtube_sources_handler(struct lws *wsi, vr_http_session *session,
             (void)snprintf(detail,sizeof(detail),"%s%s",prefix,message);
             return queue_render_management_detail(wsi,session,mutation_status,detail);
         }
-        if (post) {
-            unsigned int status=500U;const char *prefix="",*message="internal server error";
-            if (error.code==VR_ERROR_INVALID_ARGUMENT) {status=400U;prefix="invalid input: ";message=error.message;}
-            else if (error.code==VR_ERROR_NOT_FOUND) {status=404U;prefix="resource not found: ";message=error.message;}
-            else if (error.code==VR_ERROR_CONFLICT) {status=409U;prefix="conflict: ";message=error.message;}
-            else if (error.code==VR_ERROR_UNAVAILABLE) {
-                status=asynchronous?503U:502U;message=asynchronous?"scan worker temporarily unavailable":"upstream temporarily unavailable";
-            }
-            char detail[sizeof(error.message)+32U];(void)snprintf(detail,sizeof(detail),"%s%s",prefix,message);
-            return queue_render_management_detail(wsi,session,status,detail);
-        }
+        if (post) return youtube_source_post_error(wsi, session, asynchronous, &error);
         char body[384];
         unsigned int status = HTTP_STATUS_INTERNAL_SERVER_ERROR;
         const char *detail = "internal server error";
@@ -4226,12 +4616,24 @@ static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *sess
         session->response_pending = false;
         return -1;
     }
-    if((session->dictionary_request&&!session->dictionary_body_complete)||
-       (session->sau_login_request&&!session->sau_login_body_complete)){
+    if((session->egress_request&&!session->egress_body_complete)||
+       (session->bili_json_request&&!session->bili_json_body_complete)||
+       session->sau_delete_request||
+       (session->dictionary_request&&!session->dictionary_body_complete)||
+       (session->model_upload_request&&!session->model_upload_body_complete)||
+       ((session->sau_login_request||session->sau_publish_request||session->sau_import_request)&&!session->sau_body_complete)||
+       (session->desktop_grant_request&&!session->desktop_grant_body_complete)){
         session->dictionary_early_response=true;
         if(lws_add_http_header_by_token(wsi,WSI_TOKEN_CONNECTION,(const unsigned char*)"close",5,&position,end)!=0){
             session->response_pending=false;return -1;
         }
+    }
+    if (session->desktop_grant_request &&
+        lws_add_http_header_by_name(wsi, (const unsigned char *)"cache-control:",
+                                    (const unsigned char *)"private, no-store", 17,
+                                    &position, end) != 0) {
+        session->response_pending = false;
+        return -1;
     }
     if (set_cookie != NULL &&
         lws_add_http_header_by_token(wsi, WSI_TOKEN_HTTP_SET_COOKIE,
@@ -4259,11 +4661,11 @@ static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *sess
     }
     /* Axum HEAD runs the GET handler (including authentication) but sends
      * headers only. Keep Content-Length of that handler's representation. */
-    if(!strcmp(session->method,"HEAD")){
+    if(!strcmp(session->method,"HEAD") || session->response_length == 0U){
         vr_crypto_clear(session->response,session->response_length);
         free(session->response);session->response=NULL;
         session->response_length=0U;session->response_offset=0U;session->response_pending=false;
-        return lws_http_transaction_completed(wsi)?-1:0;
+        return session->dictionary_early_response || lws_http_transaction_completed(wsi) ? -1 : 0;
     }
     written = lws_callback_on_writable(wsi);
     return written < 0 ? -1 : 0;
@@ -4316,6 +4718,7 @@ static int queue_file_response_with_headers(struct lws *wsi,
         if (descriptor >= 0) (void)close(descriptor);
         return -1;
     }
+    const bool head = !strcmp(session->method, "HEAD");
     vr_crypto_clear(session->response, session->response_length);
     free(session->response);
     session->response = NULL;
@@ -4379,6 +4782,10 @@ static int queue_file_response_with_headers(struct lws *wsi,
         session->file_descriptor = -1;
         (void)close(descriptor);
         return -1;
+    }
+    if (head) {
+        reset_session(session); /* also closes the descriptor */
+        return lws_http_transaction_completed(wsi) ? -1 : 0;
     }
     written = lws_callback_on_writable(wsi);
     if (written < 0) {
@@ -4569,6 +4976,7 @@ static int stream_task_asset(struct lws *wsi, vr_http_session *session,
                              const char *tail) {
     char task_id[37];
     char asset_id[37];
+    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
     char range[VR_HTTP_HEADER_CAPACITY];
     char *storage_key = NULL;
     uint64_t file_size = 0U;
@@ -4579,10 +4987,9 @@ static int stream_task_asset(struct lws *wsi, vr_http_session *session,
     const int range_length = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_RANGE);
     int descriptor;
 
-    if (!task_asset_ids_from_path(path, tail, task_id, asset_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
-    }
+    if (!read_task_asset_uuids(path, tail, task_id, asset_id, invalid_uuid))
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                                        invalid_uuid, "text/plain; charset=utf-8", NULL, NULL);
     descriptor = vr_task_asset_open(context->database, context->config->storage_root,
                                     task_id, asset_id, &storage_key, &file_size, &error);
     if (descriptor < 0) {
@@ -5091,12 +5498,8 @@ static int retired_dubbing_workflow(struct lws *wsi, vr_http_session *session,
 
 /* Shared deferred GET lifecycle; operation-specific quotas prevent one
  * slow SAU origin starving workdir reports (or the reverse). */
-/* Match Axum's HEAD behavior for native SAU errors as well as success:
- * representation headers keep GET content length, but never write a body. */
 static int sau_native_reply(struct lws *wsi,vr_http_session *session,unsigned int status,
                             const char *body,const char *type) {
-    if (!strcmp(session->method,"HEAD"))
-        return queue_header_only(wsi,status,strlen(body),type,NULL);
     return queue_response_with_type(wsi,session,status,body,type,NULL,NULL);
 }
 
@@ -5106,19 +5509,46 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
                           bool dubbing_status, bool dubbing_summary,
                           bool discovery, bool discovery_refresh, bool social_health, bool native_sau_list, vr_http_fs_kind kind,
                           const char *task_id,const char *job_id) {
-    atomic_uint *counter = social_accounts ? &context->social_accounts_inflight
+    atomic_uint *counter = kind == VR_FS_YOUTUBE_DOWNLOAD ? &context->download_inflight
+        : kind == VR_FS_BILI_DIRECT ? &context->bili_publish_inflight
+        : task_publish_kind(kind) ? &context->task_publish_inflight
+        : youtube_source_io_kind(kind) ? &context->source_io_inflight
+        : model_download_kind(kind) ? &context->model_download_inflight
+        : social_accounts ? &context->social_accounts_inflight
         : dubbing_status ? &context->dubbing_status_inflight
         : discovery ? &context->discovery_inflight : kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight :
           kind==VR_FS_SYSTEM_OVERVIEW ? &context->overview_inflight : &context->workdir_inflight;
-    const unsigned int limit = social_accounts ? VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT
+    const unsigned int limit = kind == VR_FS_EGRESS_FETCH ? 40U
+        : kind == VR_FS_YOUTUBE_DOWNLOAD ? VR_MANUAL_DOWNLOAD_INFLIGHT_LIMIT
+        : youtube_source_io_kind(kind) ? VR_YOUTUBE_SOURCE_IO_INFLIGHT_LIMIT
+        : (kind == VR_FS_BILI_DIRECT || task_publish_kind(kind)) ? 2U
+        : model_download_kind(kind) ? 2U
+        : social_accounts ? VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT
         : dubbing_status ? 2U : discovery ? 1U : (kind==VR_FS_SYSTEM_RESOURCES||kind==VR_FS_SYSTEM_OVERVIEW) ? 4U : VR_WORKDIR_INFLIGHT_LIMIT;
-    if (atomic_fetch_add(counter, 1U) >= limit) {
+    size_t download_slot=VR_MANUAL_DOWNLOAD_INFLIGHT_LIMIT;
+    if (kind==VR_FS_YOUTUBE_DOWNLOAD) {
+        for (size_t i=0; i<VR_MANUAL_DOWNLOAD_INFLIGHT_LIMIT; ++i) {
+            if (!atomic_load(&context->download_active[i])) download_slot=i;
+            else if (strcasecmp(context->download_tasks[i],task_id)==0)
+                return queue_response(wsi,session,409U,
+                    "{\"detail\":{\"code\":\"YOUTUBE_DOWNLOAD_IN_PROGRESS\","
+                    "\"message\":\"youtube download is already in progress\"}}");
+        }
+    }
+    if (atomic_fetch_add(counter, 1U) >= limit ||
+        (kind==VR_FS_YOUTUBE_DOWNLOAD && download_slot==VR_MANUAL_DOWNLOAD_INFLIGHT_LIMIT)) {
         atomic_fetch_sub(counter, 1U);
         const char *body=social_accounts ? "{\"detail\":\"social account service busy\"}"
             : dubbing_status ? "{\"detail\":\"dubbing status service busy\"}"
             : discovery ? "{\"detail\":\"bilibili discovery busy\"}"
+            : kind==VR_FS_YOUTUBE_DOWNLOAD ? "{\"detail\":\"YouTube download service busy\"}"
+            : youtube_source_io_kind(kind) ? "{\"detail\":\"YouTube source service busy\"}"
+            : kind==VR_FS_BILI_DIRECT ? "{\"detail\":\"bilibili publish service busy\"}"
+            : task_publish_kind(kind) ? "{\"detail\":\"task publishing or review service busy\"}"
+            : model_download_kind(kind) ? "{\"detail\":\"model download service busy\"}"
             : kind==VR_FS_SYSTEM_RESOURCES ? "{\"detail\":\"resource sampling busy\"}"
             : kind==VR_FS_SYSTEM_OVERVIEW ? "{\"detail\":\"system overview busy\"}"
+            : kind==VR_FS_EGRESS_FETCH ? "{\"detail\":\"egress fetch service busy\"}"
                         : "{\"detail\":\"workdir scanner busy\"}";
         return native_sau_list?sau_native_reply(wsi,session,503U,body,"application/json"):
             queue_response(wsi,session,503U,body);
@@ -5136,7 +5566,18 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     job->context = context;
     job->social_accounts = social_accounts;
     job->kind = kind;
+    if(kind==VR_FS_MODEL_REMOVE_WHISPER||kind==VR_FS_MODEL_REMOVE_EMBEDDING){
+        const char *prefix=kind==VR_FS_MODEL_REMOVE_EMBEDDING?"/subtitle/embedding/models/":"/subtitle/models/";
+        const char *path=!strcmp(context->service_role,"subtitle_service")?session->path:contract_path(session->path);
+        if(path&&!strncmp(path,prefix,strlen(prefix)))
+            (void)snprintf(job->model_name,sizeof(job->model_name),"%s",path+strlen(prefix));
+    }
     if (task_id != NULL) memcpy(job->task_id, task_id, sizeof(job->task_id));
+    if (kind==VR_FS_YOUTUBE_DOWNLOAD) {
+        job->download_slot=download_slot;
+        memcpy(context->download_tasks[download_slot],task_id,sizeof(job->task_id));
+        atomic_store(&context->download_active[download_slot],true);
+    }
     job->social_health = social_health;
     job->native_sau_list = native_sau_list;
     job->dubbing_status = dubbing_status;
@@ -5147,17 +5588,17 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         size_t n=strlen(platform);
         if(n<sizeof(job->provider_id))memcpy(job->provider_id,platform,n+1U);
     } else job->platform = platform;
-    if(kind==VR_FS_BILI_JOB_READ){
+    if(kind==VR_FS_BILI_JOB_READ||kind==VR_FS_BILI_ACCOUNT_DISABLE){
         if(!job_id){free(job);atomic_fetch_sub(counter,1U);return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");}
         memcpy(job->job_id,job_id,sizeof(job->job_id));
     }
-    if (kind==VR_FS_DUB_RETRY || kind==VR_FS_DUB_CREATE || kind==VR_FS_MANUAL_PUBLISH || kind==VR_FS_P2_APPEND || kind==VR_FS_P2_READ || kind==VR_FS_PUBLISH_ALL || kind==VR_FS_REVIEW_RUN || kind==VR_FS_SOCIAL_JOBS_READ) {
-        if (!task_id || ((kind==VR_FS_DUB_RETRY||kind==VR_FS_P2_APPEND||kind==VR_FS_P2_READ) && !job_id)) {
+    if (kind==VR_FS_DUB_RETRY || kind==VR_FS_DUB_CREATE || kind==VR_FS_MANUAL_PUBLISH || kind==VR_FS_P2_APPEND || kind==VR_FS_P2_READ || kind==VR_FS_PUBLISH_ALL || kind==VR_FS_REVIEW_RUN || kind==VR_FS_SOCIAL_JOBS_READ || publish_receipt_kind(kind)) {
+        if (!task_id || ((kind==VR_FS_DUB_RETRY||kind==VR_FS_P2_APPEND||kind==VR_FS_P2_READ||publish_receipt_kind(kind)) && !job_id)) {
             free(job);atomic_fetch_sub(counter,1U);
             return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
         }
         if (job_id) memcpy(job->job_id,job_id,sizeof(job->job_id));
-        if ((kind==VR_FS_DUB_CREATE||kind==VR_FS_MANUAL_PUBLISH||kind==VR_FS_P2_APPEND||kind==VR_FS_PUBLISH_ALL||kind==VR_FS_REVIEW_RUN) && session->request_body_length) {
+        if ((kind==VR_FS_DUB_CREATE||kind==VR_FS_MANUAL_PUBLISH||kind==VR_FS_P2_APPEND||kind==VR_FS_PUBLISH_ALL||kind==VR_FS_REVIEW_RUN||publish_receipt_kind(kind)) && session->request_body_length) {
             job->request_body=malloc(session->request_body_length+1U);
             if (!job->request_body) {
                 free(job);atomic_fetch_sub(counter,1U);
@@ -5172,9 +5613,10 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         memcpy(job->session_id, session_id, sizeof(job->session_id));
         job->cancel_session = strcmp(session->method, "DELETE") == 0;
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL||kind==VR_FS_SAU_LOGIN_START) {
+    const bool take_body = kind==VR_FS_BILI_DIRECT||kind==VR_FS_BILI_ACCOUNT_SAVE||kind==VR_FS_EGRESS_FETCH||kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||model_download_kind(kind)||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL||dubbing_setting_kind(kind)||kind==VR_FS_SAU_LOGIN_START||kind==VR_FS_SAU_PUBLISH||kind==VR_FS_SAU_ACCOUNT_IMPORT||youtube_source_io_kind(kind);
+    if (take_body) {
         job->request_body=session->request_body;job->request_length=session->request_body_length;
-        if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE)memcpy(job->dictionary_boundary,session->dictionary_boundary,sizeof(job->dictionary_boundary));
+        if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||kind==VR_FS_SAU_ACCOUNT_IMPORT)memcpy(job->dictionary_boundary,session->dictionary_boundary,sizeof(job->dictionary_boundary));
     }
     pthread_attr_t attributes;
     pthread_t thread;
@@ -5188,30 +5630,43 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         /* Context PUT/dictionary import/embedding list/knowledge/promote/knowledge import body still belongs to session when no worker
          * starts; dictionary reservation is also still session-owned. Manual
          * dubbing/publish/P2 own a copy instead, which the job must release. */
-        if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL||kind==VR_FS_SAU_LOGIN_START) {
+        if (take_body) {
             job->request_body=NULL;job->request_length=0U;
         }
+        if (kind==VR_FS_YOUTUBE_DOWNLOAD) atomic_store(&context->download_active[download_slot],false);
         workdir_job_unref(job);workdir_job_unref(job); /* no thread was started */
         atomic_fetch_sub(counter, 1U);
         const char *body="{\"detail\":\"internal server error\"}";
         return native_sau_list?sau_native_reply(wsi,session,500U,body,"application/json"):
             queue_response(wsi,session,500U,body);
     }
-    if (kind==VR_FS_SUBTITLE_CONTEXT_WRITE||kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_EMBEDDING_MODELS_LIST||kind==VR_FS_KNOWLEDGE_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||asr_test_kind(kind)||kind==VR_FS_EMBEDDING_TEST||kind==VR_FS_MODEL_PROXY_TEST||kind==VR_FS_MODEL_DOWNLOAD_TEST||kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_DUB_ENGINE_CONTROL||kind==VR_FS_SAU_LOGIN_START) {
+    if (take_body) {
         session->request_body=NULL;session->request_body_length=0U;
         if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE)session->dictionary_busy_owner=NULL;
     }
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
      * acquisition and SQL deadlines. Never remove the connection timeout. */
-    int timeout=discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:kind==VR_FS_SYSTEM_OVERVIEW?16:(kind==VR_FS_WORKDIR_CLEANUP||kind==VR_FS_TERMINAL_CLEANUP)?3600:40;
+    int timeout=kind==VR_FS_EGRESS_FETCH?65:model_download_kind(kind)?3620:kind==VR_FS_YOUTUBE_DOWNLOAD?3600:discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:kind==VR_FS_SYSTEM_OVERVIEW?16:(kind==VR_FS_WORKDIR_CLEANUP||kind==VR_FS_TERMINAL_CLEANUP)?3600:40;
 #ifdef VR_WITH_KNOWLEDGE_WRITES
     if(kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_KNOWLEDGE_VALIDATE||
        kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE)timeout=225;
 #endif
+    if (youtube_source_io_kind(kind)) timeout = kind == VR_FS_YOUTUBE_SOURCE_CREATE ? 120 : 1800;
+    if (kind == VR_FS_DUB_ENGINE_CONTROL) timeout = 1860;
+    if (kind == VR_FS_DUB_PROVIDER) timeout = 120;
+    /* Each subtitle window can consume its own model request deadline. */
+    if (kind == VR_FS_BILI_DIRECT || task_publish_kind(kind)) timeout = 1800;
     lws_set_timeout(wsi,PENDING_TIMEOUT_USER_OK,timeout);
     lws_set_timer_usecs(wsi, VR_WORKDIR_POLL_USECS);
     return 0;
+}
+
+static int start_bili_json_job(struct lws *wsi, vr_http_session *session, vr_http_context *context) {
+    if (session->bili_json_request == VR_BILI_JSON_PUBLISH)
+        return start_deferred_job_impl(wsi, session, context, false, NULL, NULL,
+            false, false, false, false, false, false, VR_FS_BILI_DIRECT, NULL, NULL);
+    return start_bili_job(wsi, session, context, false, NULL, true);
 }
 
 static int bilibili_job_handler(struct lws *wsi,vr_http_session *session,
@@ -5238,6 +5693,15 @@ static int start_workdir_job_with_task(struct lws *wsi, vr_http_session *session
                                   false, false, false, false, false, false, kind, task_id,NULL);
 }
 
+static int download_youtube_action(struct lws *wsi, vr_http_session *session,
+                                   vr_http_context *context, const char *path) {
+    char task_id[37];
+    if (!task_uuid_from_path(path, "/actions/youtube_download", task_id))
+        return queue_response_with_type(wsi, session, 400U, "Invalid URL: invalid task_id",
+                                        "text/plain; charset=utf-8", NULL, NULL);
+    return start_workdir_job_with_task(wsi, session, context, VR_FS_YOUTUBE_DOWNLOAD, task_id);
+}
+
 static int start_workdir_job(struct lws *wsi, vr_http_session *session,
                              vr_http_context *context, vr_http_fs_kind kind) {
     return start_workdir_job_with_task(wsi, session, context, kind, NULL);
@@ -5253,22 +5717,20 @@ static bool subtitle_model_delete_route(const vr_route_contract *route){
     return !strcmp(route->service,"subtitle_service")&&!strcmp(route->method,"DELETE")&&
         (!strcmp(route->handler,"delete_whisper_model")||!strcmp(route->handler,"delete_embedding_model"));
 }
-static int subtitle_model_delete_handler(struct lws *wsi,vr_http_session *session,const char *path,const char *handler){
-    bool embedding=!strcmp(handler,"delete_embedding_model");
-    const char *prefix=embedding?"/subtitle/embedding/models/":"/subtitle/models/";
-    size_t n=strlen(prefix);
-    const char *name=path&&!strncmp(path,prefix,n)?path+n:NULL;
-    const char *body=NULL;
-    unsigned int status=vr_subtitle_model_delete_preflight(embedding,name,name?strlen(name):0U,&body);
-    return queue_response(wsi,session,status,body?body:"{\"detail\":\"internal server error\"}");
+static int subtitle_model_delete_handler(struct lws *wsi,vr_http_session *session,
+                                        vr_http_context *context,const char *handler){
+    return start_workdir_job(wsi,session,context,!strcmp(handler,"delete_embedding_model")?
+        VR_FS_MODEL_REMOVE_EMBEDDING:VR_FS_MODEL_REMOVE_WHISPER);
 }
-static bool subtitle_model_download_test_route(const vr_route_contract *route){
-    return !strcmp(route->service,"subtitle_service")&&!strcmp(route->method,"POST")&&!strcmp(route->handler,"download_whisper_model");
+static bool subtitle_model_download_route(const vr_route_contract *route){
+    return !strcmp(route->service,"subtitle_service")&&!strcmp(route->method,"POST")&&
+        (!strcmp(route->handler,"download_whisper_model")||!strcmp(route->handler,"download_embedding_model"));
 }
-static int subtitle_model_download_test_handler(struct lws *wsi,vr_http_session *session,vr_http_context *context){
+static int subtitle_model_download_handler(struct lws *wsi,vr_http_session *session,vr_http_context *context,const char *handler){
     if(!worker_json_content_type(wsi))
         return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
-    return start_workdir_job(wsi,session,context,VR_FS_MODEL_DOWNLOAD_TEST);
+    return start_workdir_job(wsi,session,context,!strcmp(handler,"download_embedding_model")?
+        VR_FS_MODEL_DOWNLOAD_EMBEDDING:VR_FS_MODEL_DOWNLOAD_WHISPER);
 }
 static bool subtitle_embedding_test_route(const vr_route_contract *route){
     return !strcmp(route->service,"subtitle_service")&&!strcmp(route->method,"POST")&&!strcmp(route->handler,"test_embedding");
@@ -5393,6 +5855,8 @@ static int dictionary_large_poll(struct lws *wsi,vr_http_session *session){
     }
     lws_set_timer_usecs(wsi,VR_WORKDIR_POLL_USECS);return 0;
 }
+
+#include "model_upload_http.inc"
 
 static int dictionary_import_admit(struct lws *wsi,vr_http_session *session,vr_http_context *context){
     char content_type[VR_HTTP_HEADER_CAPACITY];
@@ -5685,12 +6149,52 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
-    const bool bounded_fs = job->kind != VR_FS_WORKDIR && job->kind != VR_FS_DUB_RETRY && job->kind != VR_FS_DUB_CREATE && job->kind != VR_FS_DICTIONARY_IMPORT && job->kind != VR_FS_MANUAL_PUBLISH && job->kind != VR_FS_P2_APPEND && job->kind != VR_FS_P2_READ && job->kind != VR_FS_PUBLISH_ALL && job->kind != VR_FS_REVIEW_RUN && job->kind != VR_FS_DICTIONARY_PROMOTE_VALIDATE && job->kind != VR_FS_KNOWLEDGE_IMPORT_VALIDATE && job->kind != VR_FS_SOCIAL_JOBS_READ && job->kind != VR_FS_BILI_ACCOUNTS_READ && job->kind != VR_FS_BILI_JOB_READ && job->status == 503U;
-    const char *body=job->body?job->body:bounded_fs?"{\"detail\":\"model listing interrupted or exceeds bounds\"}":"{\"detail\":\"internal server error\"}";
-    unsigned int status=job->body?job->status:bounded_fs?503U:HTTP_STATUS_INTERNAL_SERVER_ERROR;
-    const int queued=job->native_sau_list&&!strcmp(session->method,"HEAD")
-        ? queue_header_only(wsi,status,strlen(body),"application/json",NULL)
-        : (job->plain_error&&job->body)||(job->kind==VR_FS_EMBEDDING_MODELS_LIST && (status==400U||status==422U))?queue_response_with_type(wsi,session,status,body,"text/plain; charset=utf-8",NULL,NULL):queue_response(wsi,session,status,body);
+    if (youtube_source_io_kind(job->kind) && job->status != 200U) {
+        const int queued = youtube_source_post_error(wsi, session, false, &job->source_io_error);
+        workdir_job_unref(job);
+        return queued;
+    }
+    if (job->kind == VR_FS_YOUTUBE_DOWNLOAD && !job->body) {
+        unsigned status = job->status >= 400U ? job->status : 500U;
+        const char *detail = status == HTTP_STATUS_BAD_REQUEST
+            ? "{\"detail\":\"invalid YouTube download request\"}"
+            : status == HTTP_STATUS_NOT_FOUND
+                ? "{\"detail\":\"resource not found\"}"
+                : status == HTTP_STATUS_CONFLICT
+                    ? "{\"detail\":\"conflict\"}"
+                    : status == HTTP_STATUS_BAD_GATEWAY
+                        ? "{\"detail\":\"upstream temporarily unavailable\"}"
+                        : "{\"detail\":\"internal server error\"}";
+        workdir_job_unref(job);
+        return queue_response(wsi, session, status, detail);
+    }
+    unsigned int status = job->status;
+    const char *body = job->body;
+    if (!body) {
+        if (status == 503U) {
+            switch (job->kind) {
+            case VR_FS_EMBEDDING_MODELS:
+            case VR_FS_EMBEDDING_MODELS_LIST:
+            case VR_FS_WHISPER_MODELS:
+            case VR_FS_REMOTE_MODELS:
+                body = "{\"detail\":\"model listing interrupted or exceeds bounds\"}";
+                break;
+            default:
+                body = "{\"detail\":\"service temporarily unavailable\"}";
+                break;
+            }
+        } else if (status == 502U) {
+            body = "{\"detail\":\"upstream temporarily unavailable\"}";
+        } else {
+            status = HTTP_STATUS_INTERNAL_SERVER_ERROR;
+            body = "{\"detail\":\"internal server error\"}";
+        }
+    }
+    const bool plain=(job->plain_error&&job->body)||
+        (job->kind==VR_FS_EMBEDDING_MODELS_LIST&&(status==400U||status==422U));
+    const int queued=plain
+        ? queue_response_with_type(wsi,session,status,body,"text/plain; charset=utf-8",NULL,NULL)
+        : queue_response(wsi,session,status,body);
     workdir_job_unref(job);
     return queued;
 }
@@ -5734,59 +6238,103 @@ static int social_accounts_handler(struct lws *wsi, vr_http_session *session,
     return start_deferred_job(wsi, session, context, true, platform, NULL, false, false, false, false, false, false);
 }
 
-/* Both roles share extraction after their existing authentication. Only the
- * gateway's fixed allow-list enters the worker; invalid platform is NULL
+/* Both roles share extraction after their existing authentication. Only a
+ * platform from the fixed allow-list enters the worker; invalid platform is NULL
  * (and still waits until JSON extraction, as in Rust). Never retain a
  * session path pointer in a detached worker. */
-static int social_login_start_handler(struct lws *wsi,vr_http_session *session,
+static const char *sau_native_platform(const char *raw,size_t len);
+static int sau_body_request_handler(struct lws *wsi,vr_http_session *session,
         vr_http_context *context,const char *path,bool native){
-    if(!session->sau_login_request)return -1;
-    if(!session->sau_login_body_complete){
+    const bool publish=session->sau_publish_request;
+    const bool import=session->sau_import_request;
+    if(!session->sau_login_request&&!publish&&!import)return -1;
+    if(!session->sau_body_complete){
         /* Header dispatch authenticated first on both roles. Frame exactly
          * one Content-Length, bound before allocation, and close any early
          * refusal before unread bytes can become a new request. */
-        if(!worker_json_content_type(wsi))
+        if(import){
+            const char *enabled=native?NULL:getenv("VIDEOROLL_C_SAU_IMPORT_PROXY");
+            if(!native&&(!enabled||strcmp(enabled,"true")))
+                return queue_response(wsi,session,501U,"{\"detail\":\"C SAU account import proxy not enabled\"}");
+            char media[VR_HTTP_HEADER_CAPACITY],extra[2];
+            const int n=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE);
+            if(n<=0||(size_t)n>=sizeof(media)||
+               lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_TYPE,1)>0||
+               lws_hdr_copy_fragment(wsi,extra,(int)sizeof(extra),WSI_TOKEN_HTTP_CONTENT_TYPE,1)>=0||
+               lws_hdr_copy(wsi,media,(int)sizeof(media),WSI_TOKEN_HTTP_CONTENT_TYPE)!=n||
+               memchr(media,0,(size_t)n)||
+               !vr_multipart_boundary_strict(media,(size_t)n,session->dictionary_boundary))
+                return queue_response_with_type(wsi,session,400U,"Invalid boundary for multipart/form-data request",
+                    "text/plain; charset=utf-8",NULL,NULL);
+        }else if(!worker_json_content_type(wsi))
             return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`",
                 "text/plain; charset=utf-8",NULL,NULL);
         const int cl=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH),
                   te=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_TRANSFER_ENCODING);
+        char extra[2];
         size_t expected=0U;
-        if(te>0)return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: SAU login requires unambiguous Content-Length\"}");
+        if(te!=0||lws_hdr_copy_fragment(wsi,extra,(int)sizeof(extra),WSI_TOKEN_HTTP_TRANSFER_ENCODING,0)>=0)
+            return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: SAU request requires unambiguous Content-Length\"}");
+        if(cl<0||(cl==0&&lws_hdr_copy_fragment(wsi,extra,(int)sizeof(extra),WSI_TOKEN_HTTP_CONTENT_LENGTH,0)>=0))
+            return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: invalid SAU content length\"}");
         if(cl>0){
-            char value[32],extra[32];
+            char value[32];
             if((size_t)cl>=sizeof(value)||lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>0||
                lws_hdr_copy_fragment(wsi,extra,(int)sizeof(extra),WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>=0||
                lws_hdr_copy_fragment(wsi,value,(int)sizeof(value),WSI_TOKEN_HTTP_CONTENT_LENGTH,0)!=cl||
                memchr(value,0,(size_t)cl)||value[cl])
-                return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: invalid SAU login content length\"}");
+                return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: invalid SAU content length\"}");
+            const size_t limit=publish?128U*1024U:VR_HTTP_BODY_LIMIT;
+            bool exceeds=false;
             for(int i=0;i<cl;++i){
                 unsigned char c=(unsigned char)value[i];
-                if(c<'0'||c>'9')return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: invalid SAU login content length\"}");
+                if(c<'0'||c>'9')return queue_response(wsi,session,400U,"{\"detail\":\"invalid input: invalid SAU content length\"}");
                 size_t digit=(size_t)(c-'0');
-                if(expected>(VR_HTTP_BODY_LIMIT-digit)/10U)
-                    return queue_response_with_type(wsi,session,413U,"Failed to buffer the request body: length limit exceeded",
-                        "text/plain; charset=utf-8",NULL,NULL);
-                expected=expected*10U+digit;
+                if(exceeds||expected>(limit-digit)/10U)exceeds=true;
+                else expected=expected*10U+digit;
             }
+            if(exceeds)return queue_response_with_type(wsi,session,413U,"Failed to buffer the request body: length limit exceeded",
+                "text/plain; charset=utf-8",NULL,NULL);
         }
         if(expected){
-            session->sau_login_expected=expected;session->wait_for_body=true;
+            session->request_body=malloc(expected);
+            if(!session->request_body)return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
+            session->sau_body_expected=expected;session->wait_for_body=true;
             lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,30);
             return 0;
         }
-        session->sau_login_body_complete=true;
+        session->sau_body_complete=true;
     }
-    const char *prefix=native?"/login-sessions/":"/settings/publish/social/login-sessions/";
+    const char *prefix=publish?"/sau/":import?(native?"/accounts/":"/settings/publish/social/accounts/"):
+        native?"/login-sessions/":"/settings/publish/social/login-sessions/";
     const size_t n=strlen(prefix);
     const char *platform=NULL;
     if(path&&!strncmp(path,prefix,n)){
         const char *raw=path+n;
-        if(!strcmp(raw,"douyin"))platform="douyin";
-        else if(!strcmp(raw,"xiaohongshu"))platform="xiaohongshu";
-        else if(!strcmp(raw,"kuaishou"))platform="kuaishou";
+        size_t len=strlen(raw);
+        if(publish){
+            static const char suffix[]="/publish";
+            size_t end=sizeof(suffix)-1U;
+            if(len>end&&!memcmp(raw+len-end,suffix,end))len-=end;
+            else len=0U;
+            int32_t at=0;
+            while(at<(int32_t)len){UChar32 cp;U8_NEXT((const uint8_t *)raw,at,(int32_t)len,cp);
+                if(cp<0)return queue_response_with_type(wsi,session,400U,"Invalid URL: Invalid UTF-8 in `platform`",
+                    "text/plain; charset=utf-8",NULL,NULL);}
+            platform=sau_native_platform(raw,len);
+        }else if(native){
+            platform=sau_native_platform(raw,len);
+        }else{
+            if(!strcmp(raw,"douyin"))platform="douyin";
+            else if(!strcmp(raw,"xiaohongshu"))platform="xiaohongshu";
+            else if(!strcmp(raw,"kuaishou"))platform="kuaishou";
+        }
     }
+    if(import&&!platform)
+        return queue_response(wsi,session,400U,native?"{\"detail\":\"invalid input: unsupported social platform\"}":
+            "{\"detail\":\"invalid input: unsupported SAU platform\"}");
     return start_deferred_job_impl(wsi,session,context,true,platform,NULL,false,false,
-        false,false,false,native,VR_FS_SAU_LOGIN_START,NULL,NULL);
+        false,false,false,native,import?VR_FS_SAU_ACCOUNT_IMPORT:publish?VR_FS_SAU_PUBLISH:VR_FS_SAU_LOGIN_START,NULL,NULL);
 }
 
 static int social_login_session_handler(struct lws *wsi, vr_http_session *session,
@@ -5840,9 +6388,7 @@ static int discovery_handler(struct lws *wsi, vr_http_session *session, vr_http_
     return start_deferred_job(wsi,session,context,false,NULL,NULL,false,false,true,refresh,false,false);
 }
 
-/* Egress is a dedicated DB-free process. No compatibility/API routes or
- * generic downloader are reachable from this boundary. Only health is
- * migrated; authenticated /fetch explicitly remains unimplemented. */
+/* Header-only responses for native health probes and method fallbacks. */
 static int queue_header_only(struct lws *wsi,unsigned int status,size_t length,
                               const char *type,const char *allow) {
     unsigned char buffer[LWS_PRE+512U];
@@ -5856,12 +6402,25 @@ static int queue_header_only(struct lws *wsi,unsigned int status,size_t length,
        lws_finalize_write_http_header(wsi,buffer+LWS_PRE,&p,end)!=0)return -1;
     return lws_http_transaction_completed(wsi)?-1:0;
 }
-static int egress_dispatch(struct lws *wsi,vr_http_session *session,const vr_http_context *context) {
+static int start_egress_fetch(struct lws *wsi,vr_http_session *session,vr_http_context *context) {
+    return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,false,false,
+        false,false,false,false,VR_FS_EGRESS_FETCH,NULL,NULL);
+}
+
+static int reject_egress_body(struct lws *wsi,vr_http_session *session,unsigned status,const char *body) {
+    session->wait_for_body=false;
+    lws_set_timer_usecs(wsi,LWS_SET_TIMER_USEC_CANCEL);
+    return queue_response(wsi,session,status,body);
+}
+
+/* The DB-free Egress role exposes health and authenticated fetch only. */
+static int egress_dispatch(struct lws *wsi,vr_http_session *session,vr_http_context *context) {
     if (!strcmp(session->path,"/health")&&!strcmp(session->method,"GET"))
         return queue_response(wsi,session,200U,"{\"status\":\"ok\"}");
     if(!strcmp(session->path,"/health")&&!strcmp(session->method,"HEAD"))
         return queue_header_only(wsi,200U,sizeof("{\"status\":\"ok\"}")-1U,"application/json",NULL);
     if (!strcmp(session->path,"/fetch")&&!strcmp(session->method,"POST")) {
+        session->egress_request=true;
         static const char name[]="x-videoroll-internal-token:";
         int len=lws_hdr_custom_length(wsi,name,(int)(sizeof(name)-1U));
         if (len<0) return queue_response(wsi,session,401U,"{\"detail\":\"internal service credentials required\"}");
@@ -5880,7 +6439,41 @@ static int egress_dispatch(struct lws *wsi,vr_http_session *session,const vr_htt
         }
         vr_crypto_clear(supplied,sizeof(supplied));vr_crypto_clear(expected,sizeof(expected));
         if(!valid)return queue_response(wsi,session,403U,"{\"detail\":\"invalid internal service credentials\"}");
-        return queue_response(wsi,session,501U,"{\"detail\":\"C egress fetch is not migrated yet\"}");
+        char value[32];
+        int cl=lws_hdr_total_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH);
+        if(lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_TRANSFER_ENCODING,0)>=0||
+           lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH,1)>=0||
+           (cl<=0&&lws_hdr_fragment_length(wsi,WSI_TOKEN_HTTP_CONTENT_LENGTH,0)>=0))
+            return queue_response(wsi,session,400U,"{\"detail\":\"egress requires unambiguous Content-Length\"}");
+        if(cl<=0){
+            session->egress_body_complete=true;
+            return start_egress_fetch(wsi,session,context);
+        }
+        if((size_t)cl>=sizeof(value)||lws_hdr_copy(wsi,value,(int)sizeof(value),WSI_TOKEN_HTTP_CONTENT_LENGTH)!=cl)
+            return queue_response(wsi,session,400U,"{\"detail\":\"invalid egress Content-Length\"}");
+        size_t length=0;
+        for(int i=0;i<cl;++i){
+            if(value[i]<'0'||value[i]>'9')
+                return queue_response(wsi,session,400U,"{\"detail\":\"invalid egress Content-Length\"}");
+            size_t digit=(size_t)(value[i]-'0');
+            if(length>(VR_EGRESS_BODY_LIMIT-digit)/10U)
+                return queue_response(wsi,session,413U,"{\"detail\":\"egress request body is too large\"}");
+            length=length*10U+digit;
+        }
+        if(!length){
+            session->egress_body_complete=true;
+            return start_egress_fetch(wsi,session,context);
+        }
+        int64_t now=bili_http_now_ms();
+        if(now<0)return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
+        session->request_body=malloc(length);
+        if(!session->request_body)return queue_response(wsi,session,500U,"{\"detail\":\"internal server error\"}");
+        session->egress_body_expected=length;
+        session->egress_body_deadline=now+10000;
+        session->wait_for_body=true;
+        lws_set_timeout(wsi,PENDING_TIMEOUT_HTTP_CONTENT,12);
+        lws_set_timer_usecs(wsi,10000000);
+        return 0;
     }
     if(!strcmp(session->path,"/health"))return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
     if(!strcmp(session->path,"/fetch"))return queue_header_only(wsi,405U,0U,NULL,"POST");
@@ -5997,18 +6590,13 @@ static int sau_native_import_disabled(struct lws *wsi,vr_http_session *session){
     for(size_t i=0;canonical&&i<len;++i){unsigned char c=(unsigned char)p[i];
         canonical=(c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_';}
     if(!canonical)return sau_native_reply(wsi,session,501U,hold,"application/json");
-    /* C startup always rejects enabled native check: no enabled branch. */
+    /* This path is used when C account import is disabled. */
     return sau_native_reply(wsi,session,409U,
         "{\"detail\":\"conflict: native SAU account check worker not explicitly enabled\"}","application/json");
 }
-/* B94 source-only adapter. LWS currently normalizes the HTTP target
- * before these callbacks; no trustworthy raw-method/path/peer proof is
- * available here. Not an environment or build switch: activation requires
- * a separately reviewed first-hop raw allowlist and exclusive ingress.
- * Both existing external behaviors (501) remain unchanged. */
-static bool sau_account_delete_ingress_qualified(void) { return false; }
+#include "sau_delete_ingress.inc"
 
-static int sau_account_delete_draft(struct lws *wsi,vr_http_session *session,
+static int sau_account_delete_handler(struct lws *wsi,vr_http_session *session,
                                     vr_http_context *context,const char *path,bool native) {
     const char *prefix=native?"/accounts/":"/settings/publish/social/accounts/";
     char id[37],message[VR_HTTP_PATH_CAPACITY+256U];
@@ -6033,23 +6621,37 @@ static int sau_native_dispatch(struct lws *wsi, vr_http_session *session, vr_htt
     bool login_session=vr_route_path_matches("/login-sessions/{session_id}",session->path);
     bool recheck=vr_route_path_matches("/accounts/{account_id}/check",session->path);
     bool account_resource=vr_route_path_matches("/accounts/{account_id}",session->path);
-    bool supported_path=accounts||account_resource||
-        recheck||
-        login_session||
-        vr_route_path_matches("/sau/{platform}/publish",session->path);
+    bool publish=vr_route_path_matches("/sau/{platform}/publish",session->path);
+    bool supported_path=accounts||account_resource||recheck||login_session||publish;
     if(!supported_path)return queue_header_only(wsi,404U,0U,NULL,NULL);
+    /* A refusal at headers must close the connection with an unread body. */
+    const bool import=account_resource&&!strcmp(session->method,"POST");
+    if(import)session->sau_import_request=true;
     unsigned int auth=sau_native_auth(wsi,context);
     if(auth==401U)return sau_native_reply(wsi,session,401U,"{\"detail\":\"internal service credentials required\"}","application/json");
     if(auth!=200U)return sau_native_reply(wsi,session,403U,"{\"detail\":\"invalid internal service credentials\"}","application/json");
-    if(accounts&&(!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD")))
-        return sau_native_accounts_handler(wsi,session,context);
-    if(login_session&&!strcmp(session->method,"POST"))
-        return social_login_start_handler(wsi,session,context,session->path,true);
-    if(login_session && (!strcmp(session->method,"GET") || !strcmp(session->method,"HEAD") ||
-       (context->config->sau_login_cancel_allowed && !strcmp(session->method,"DELETE"))))
-        return sau_native_session_handler(wsi,session,context);
-    /* Match Rust path extraction before checking worker availability. */
-    if(recheck&&!strcmp(session->method,"POST")){
+    const bool read = !strcmp(session->method,"GET") || !strcmp(session->method,"HEAD");
+    const bool post = !strcmp(session->method,"POST");
+    const bool remove = !strcmp(session->method,"DELETE");
+    if(accounts){
+        if(read)return sau_native_accounts_handler(wsi,session,context);
+        return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
+    }
+    if(publish){
+        if(post)return sau_body_request_handler(wsi,session,context,session->path,true);
+        return queue_header_only(wsi,405U,0U,NULL,"POST");
+    }
+    if(login_session){
+        if(post)return sau_body_request_handler(wsi,session,context,session->path,true);
+        if(read || (remove && context->config->sau_login_cancel_allowed))
+            return sau_native_session_handler(wsi,session,context);
+        if(remove)return sau_native_reply(wsi,session,501U,
+            "{\"detail\":\"C native SAU login cancellation is not enabled\"}","application/json");
+        return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD,POST,DELETE");
+    }
+    if(recheck){
+        if(!post)return queue_header_only(wsi,405U,0U,NULL,"POST");
+        /* Match Rust path extraction before checking worker availability. */
         char id[37],message[VR_HTTP_PATH_CAPACITY+256U];
         if(!read_uuid_from_path(session->path,"/accounts/","account_id","/check",id,message))
             return sau_native_reply(wsi,session,400U,message,"text/plain; charset=utf-8");
@@ -6059,22 +6661,83 @@ static int sau_native_dispatch(struct lws *wsi, vr_http_session *session, vr_htt
         return sau_native_reply(wsi,session,409U,
             "{\"detail\":\"conflict: native SAU account check worker not explicitly enabled\"}","application/json");
     }
-    if(account_resource&&!strcmp(session->method,"DELETE")&&sau_account_delete_ingress_qualified())
-        return sau_account_delete_draft(wsi,session,context,session->path,true);
-    if(account_resource&&!strcmp(session->method,"POST"))
+    if(import){
+        if(context->config->sau_native_import)
+            return sau_body_request_handler(wsi,session,context,session->path,true);
         return sau_native_import_disabled(wsi,session);
-    if(accounts)return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
-    return sau_native_reply(wsi,session,501U,"{\"detail\":\"C native SAU operation is not migrated yet\"}","application/json");
+    }
+    if(remove){
+        if(sau_account_delete_ingress_qualified(wsi,session,context->config,true))
+            return sau_account_delete_handler(wsi,session,context,session->path,true);
+        return sau_native_reply(wsi,session,501U,
+            "{\"detail\":\"C native SAU account deletion requires a trusted Unix ingress\"}","application/json");
+    }
+    return queue_header_only(wsi,405U,0U,NULL,"POST,DELETE");
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
                            vr_http_context *context) {
     const bool internal_service = strcmp(context->service_role, "orchestrator_api") != 0;
     const char *path = internal_service ? session->path : contract_path(session->path);
+    const bool read_method = !strcmp(session->method, "GET") || !strcmp(session->method, "HEAD");
+    const bool root_health = !strcmp(session->path, "/health");
+    if (root_health || (!internal_service && !strcmp(session->path, "/api/v1/health"))) {
+        if (internal_service && strcmp(session->method, "GET") != 0) {
+            /* The standalone service allowlist runs before the GET handler. */
+            return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND, "{\"detail\":\"Not Found\"}");
+        }
+        if (!read_method) return queue_header_only(wsi, 405U, 0U, NULL, "GET,HEAD");
+        return queue_response(wsi, session, HTTP_STATUS_OK,
+                              !internal_service && root_health
+                                  ? "{\"status\":\"ok\",\"service\":\"videoroll-v2\"}"
+                                  : "{\"status\":\"ok\"}");
+    }
+    if (!internal_service && !strcmp(session->path, "/ready")) {
+        if (!read_method) return queue_header_only(wsi, 405U, 0U, NULL, "GET,HEAD");
+        vr_db_result *result = NULL;
+        vr_error error;
+        if (!vr_db_query_params(context->database, "SELECT 1", 0, NULL, &result, &error)) {
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"internal server error\"}");
+        }
+        vr_db_result_free(result);
+        return queue_response(wsi, session, HTTP_STATUS_OK, "{\"database\":\"ok\"}");
+    }
     const vr_route_contract *route = path == NULL ? NULL :
         (internal_service
              ? vr_legacy_route_find_in_service(context->service_role, session->method, path)
              : vr_legacy_route_find(session->method, path));
+    /* Axum supplies HEAD for native GET handlers. Browser gateway routes
+     * match the original request method, and desktop authorization is
+     * handled by its private listener. */
+    if (!internal_service && route == NULL && path && !strcmp(session->method, "HEAD")) {
+        const vr_route_contract *get = vr_legacy_route_find("GET", path);
+        if (get && !strcmp(get->service, "orchestrator_api") &&
+            !strchr(get->path, ':') && strcmp(get->handler, "bilibili_discovery") &&
+            strcmp(get->handler, "authorize_grant")) {
+            route = get;
+        }
+    }
+    static const vr_route_contract bili_account_save_route = {
+        .service="orchestrator_api", .method="POST", .path="/bilibili/accounts",
+        .handler="save_named_account"
+    }, bili_account_disable_route = {
+        .service="orchestrator_api", .method="DELETE", .path="/bilibili/accounts/{account_id}",
+        .handler="disable_named_account"
+    }, bili_account_check_route = {
+        .service="orchestrator_api", .method="POST", .path="/bilibili/accounts/{account_id}/check",
+        .handler="check_named_account"
+    };
+    if (!internal_service && path) {
+        if (!strcmp(session->method, "POST") && !strcmp(path, bili_account_save_route.path))
+            route = &bili_account_save_route;
+        else if (!strcmp(session->method, "POST") &&
+                 vr_route_path_matches(bili_account_check_route.path, path))
+            route = &bili_account_check_route;
+        else if (!strcmp(session->method, "DELETE") &&
+                 vr_route_path_matches(bili_account_disable_route.path, path))
+            route = &bili_account_disable_route;
+    }
     /* Refusal only: share the existing outer classifier without claiming
      * raw URI proof or admitting the allowed named-account DELETE. This
      * synthetic auth sentinel is not a registered legacy/business route. */
@@ -6089,15 +6752,6 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     static const vr_route_contract overview_route={
         .service="orchestrator_api",.method="GET",.path="/system/overview",.handler="system_overview"
     };
-    const bool read_method=!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD");
-    /* Native YouTube service get_one is not a legacy browser allowlisted
-     * operation or one of the frozen 217 Python routes. Separate internal
-     * role only, still through the existing HMAC boundary below. */
-    static const vr_route_contract youtube_source_detail_route={
-        .service="youtube_ingest",.method="GET",.path="/youtube/sources/{id}",.handler="get_one"
-    };
-    if(internal_service&&read_method&&!strcmp(context->service_role,"youtube_ingest")&&path&&
-       vr_route_path_matches(youtube_source_detail_route.path,path))route=&youtube_source_detail_route;
     if(!internal_service&&path&&!strcmp(path,overview_route.path)){
         if(!read_method)return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
         route=&overview_route;
@@ -6110,6 +6764,20 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if(read_method)route=&profile_routes[0];
         else if(!strcmp(session->method,"PUT"))route=&profile_routes[1];
         else return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD,PUT");
+    }
+    static const vr_route_contract dubbing_setting_routes[] = {
+        {.service="orchestrator_api",.method="PUT",.path="/settings/dubbing/batch",.handler="dubbing_batch"},
+        {.service="orchestrator_api",.method="PUT",.path="/settings/dubbing/moss-batch",.handler="dubbing_batch"},
+        {.service="orchestrator_api",.method="PUT",.path="/settings/dubbing/provider",.handler="dubbing_provider"}
+    };
+    if (!internal_service && path) {
+        for (size_t i = 0; i < sizeof(dubbing_setting_routes) / sizeof(dubbing_setting_routes[0]); ++i) {
+            if (!strcmp(path, dubbing_setting_routes[i].path)) {
+                if (strcmp(session->method, "PUT")) return queue_header_only(wsi, 405U, 0U, NULL, "PUT");
+                route = &dubbing_setting_routes[i];
+                break;
+            }
+        }
     }
     static const vr_route_contract cleanup_progress_route = {
         .service="orchestrator_api",.method="GET",.path="/maintenance/storage/cleanup-terminal",
@@ -6138,14 +6806,32 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         .handler="social_health", .c_migration_status="implemented", .contract_status="inventory_only"
     };
     if (!internal_service && route==NULL && path!=NULL &&
-        !strcmp(session->method,"GET") && !strcmp(path,sau_health_route.path))
+        read_method && !strcmp(path,sau_health_route.path))
         route=&sau_health_route;
     static const vr_route_contract p2_read_route = {
         .service="orchestrator_api", .method="GET", .path="/tasks/{task_id}/publish_jobs/{publish_job_id}/p2",
         .handler="get_bilibili_p2", .c_migration_status="partial", .contract_status="inventory_only"
     };
-    if(!internal_service && route==NULL && path!=NULL && !strcmp(session->method,"GET") &&
-       vr_route_path_matches(p2_read_route.path,path))route=&p2_read_route;
+    if (!internal_service && route == NULL && path &&
+        vr_route_path_matches(p2_read_route.path, path)) {
+        if (!read_method) return queue_header_only(wsi, 405U, 0U, NULL, "GET,HEAD");
+        route = &p2_read_route;
+    }
+    static const vr_route_contract p2_resolve_route = {
+        .service="orchestrator_api", .method="POST", .path="/tasks/{id}/publish_jobs/{publish_job_id}/p2/resolve",
+        .handler="resolve_bilibili_p2"
+    }, sau_resolve_route = {
+        .service="orchestrator_api", .method="POST", .path="/tasks/{id}/publish_jobs/{job_id}/sau/resolve",
+        .handler="resolve_mixed_sau_receipt"
+    };
+    if(!internal_service && route==NULL && path!=NULL){
+        const vr_route_contract *receipt_route = vr_route_path_matches(p2_resolve_route.path,path) ? &p2_resolve_route :
+            vr_route_path_matches(sau_resolve_route.path,path) ? &sau_resolve_route : NULL;
+        if(receipt_route){
+            if(strcmp(session->method,"POST"))return queue_header_only(wsi,405U,0U,NULL,"POST");
+            route=receipt_route;
+        }
+    }
     static const vr_route_contract social_list_route = {
         .service="orchestrator_api", .method="GET", .path="/tasks/{task_id}/social_publish_jobs",
         .handler="social_publish_jobs", .c_migration_status="partial", .contract_status="inventory_only"
@@ -6153,36 +6839,66 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         .service="orchestrator_api", .method="GET", .path="/tasks/{task_id}/social_publish_jobs/{job_id}",
         .handler="social_publish_job", .c_migration_status="partial", .contract_status="inventory_only"
     };
-    if(!internal_service && route==NULL && path!=NULL && !strcmp(session->method,"GET")){
-        if(vr_route_path_matches(social_list_route.path,path))route=&social_list_route;
-        else if(vr_route_path_matches(social_detail_route.path,path))route=&social_detail_route;
+    if (!internal_service && route == NULL && path) {
+        const vr_route_contract *social_route =
+            vr_route_path_matches(social_list_route.path, path) ? &social_list_route :
+            vr_route_path_matches(social_detail_route.path, path) ? &social_detail_route : NULL;
+        if (social_route) {
+            if (!read_method) return queue_header_only(wsi, 405U, 0U, NULL, "GET,HEAD");
+            route = social_route;
+        }
+    }
+    /* Match the browser gateway's any(method) fallback without routing
+     * requests to operations outside the authenticated allowlist. */
+    static const vr_route_contract browser_refusal_route = {
+        .service="orchestrator_api", .path="/", .handler="refuse_browser_service_method"
+    };
+    static const vr_route_contract task_pipeline_route = {
+        .service = "orchestrator_api", .method = "GET", .path = "/tasks/{id}/pipeline",
+        .handler = "get_task_pipeline"
+    }, publish_batch_route = {
+        .service = "orchestrator_api", .method = "GET",
+        .path = "/tasks/{id}/publish_batches/{batch_id}", .handler = "get_task_publish_batch"
+    };
+    static const vr_route_contract media_recovery_routes[] = {
+        {.service = "orchestrator_api", .method = "POST",
+         .path = "/pipeline/jobs/{job_id}/recover-subtitle", .handler = "recover_subtitle"},
+        {.service = "orchestrator_api", .method = "POST",
+         .path = "/pipeline/jobs/{job_id}/recover-dubbing", .handler = "recover_dubbing"}
+    };
+    if (!internal_service && route == NULL && path != NULL &&
+        vr_route_path_matches(task_pipeline_route.path, path)) {
+        route = &task_pipeline_route;
+    }
+    if (!internal_service && route == NULL && path != NULL &&
+        vr_route_path_matches(publish_batch_route.path, path)) {
+        route = &publish_batch_route;
+    }
+    if (!internal_service && route == NULL && path != NULL) {
+        for (size_t i = 0; i < sizeof(media_recovery_routes) / sizeof(media_recovery_routes[0]); ++i) {
+            if (vr_route_path_matches(media_recovery_routes[i].path, path)) {
+                route = &media_recovery_routes[i];
+                break;
+            }
+        }
+    }
+    const char *browser_refusal = NULL;
+    if (!internal_service && route == NULL && path) {
+        if (vr_route_path_matches("/subtitle/{service_path:path}", path))
+            browser_refusal = "{\"detail\":\"subtitle browser operation not found\"}";
+        else if (vr_route_path_matches("/youtube/{service_path:path}", path))
+            browser_refusal = "{\"detail\":\"youtube browser operation not found\"}";
+        else if (vr_route_path_matches("/bilibili/{service_path:path}", path))
+            browser_refusal = "{\"detail\":\"bilibili browser operation not found\"}";
+        if (browser_refusal != NULL) route = &browser_refusal_route;
     }
     char authorization[VR_HTTP_HEADER_CAPACITY];
     char internal_token[VR_HTTP_HEADER_CAPACITY];
     char cookie[VR_HTTP_HEADER_CAPACITY];
 
-    if (strcmp(session->method, "GET") == 0 && path != NULL && strcmp(path, "/health") == 0) {
-        return queue_response(wsi, session, HTTP_STATUS_OK,
-                              !internal_service && strcmp(session->path, "/health") == 0
-                                  ? "{\"status\":\"ok\",\"service\":\"videoroll-v2\"}"
-                                  : "{\"status\":\"ok\"}");
-    }
-    if (!internal_service && strcmp(session->method, "GET") == 0 &&
-        strcmp(session->path, "/ready") == 0 && path != NULL && strcmp(path, "/ready") == 0) {
-        const vr_http_context *request_context = context;
-        vr_db_result *result = NULL;
-        vr_error ignored_error;
-        if (!vr_db_query_params(request_context->database, "SELECT 1", 0, NULL,
-                                &result, &ignored_error)) {
-            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                                  "{\"detail\":\"internal server error\"}");
-        }
-        vr_db_result_free(result);
-        return queue_response(wsi, session, HTTP_STATUS_OK, "{\"database\":\"ok\"}");
-    }
     if (!internal_service && route == NULL) {
         return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND,
-                              "{\"detail\":\"Not Found\"}");
+                              "{\"detail\":\"resource not found: unsupported route\"}");
     }
     if (internal_service) {
         const char *method_allow=!strcmp(context->service_role,"subtitle_service") &&
@@ -6245,8 +6961,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
         if (subtitle_asr_test_route(route)) return subtitle_asr_test_handler(wsi,session,context,route->handler);
         if (subtitle_embedding_test_route(route)) return subtitle_embedding_test_handler(wsi,session,context);
-        if (subtitle_model_download_test_route(route)) return subtitle_model_download_test_handler(wsi,session,context);
-        if (subtitle_model_delete_route(route)) return subtitle_model_delete_handler(wsi,session,path,route->handler);
+        if (subtitle_model_upload_route(route)) return subtitle_model_upload_admit(wsi,session,context);
+        if (subtitle_model_download_route(route)) return subtitle_model_download_handler(wsi,session,context,route->handler);
+        if (subtitle_model_delete_route(route)) return subtitle_model_delete_handler(wsi,session,context,route->handler);
         if (subtitle_model_proxy_test_route(route)) return subtitle_model_proxy_test_handler(wsi,session,context);
         if (subtitle_knowledge_rebuild_route(route)) return subtitle_knowledge_rebuild_handler(wsi,session,context);
         if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
@@ -6264,8 +6981,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (subtitle_dictionary_lookup_route(route)) return subtitle_dictionary_lookup_handler(wsi,session,context);
         if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
         if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
-        if(!strcmp(session->method,"POST")&&!strcmp(route->service,"bilibili_publisher")&&!strcmp(route->handler,"recommend_archive_type"))
-            return bilibili_recommend_preflight_handler(wsi,session);
+        if (session->bili_json_request && !strcmp(route->service,"bilibili_publisher") &&
+            (!strcmp(route->handler,"recommend_archive_type") || !strcmp(route->handler,"publish")))
+            return bilibili_json_handler(wsi,session,context);
         if(strcmp(route->service,"bilibili_publisher")==0&&strcmp(route->handler,"get_job")==0)
             return bilibili_job_handler(wsi,session,context,path);
         if(strcmp(route->service,"bilibili_publisher")==0&&
@@ -6277,7 +6995,6 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if (strcmp(route->service, "subtitle_service") == 0 &&
             (strcmp(route->handler, "create_job") == 0 || strcmp(route->handler, "get_job") == 0))
             return subtitle_job_handler(wsi, session, context, path);
-        if(route==&youtube_source_detail_route)return youtube_source_detail_handler(wsi,session,context);
         if (strcmp(session->method, "GET") == 0 &&
             strcmp(route->handler, "list_sources") == 0) {
             return youtube_sources_handler(wsi, session, context, route->handler);
@@ -6304,7 +7021,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return queue_response(wsi, session, HTTP_STATUS_NOT_IMPLEMENTED,
                               "{\"detail\":\"C handler is not migrated yet\"}");
     }
-    if (strcmp(session->method, "GET") == 0 && strcmp(path, "/auth/status") == 0) {
+    if (read_method && strcmp(path, "/auth/status") == 0) {
         const vr_http_context *request_context = context;
         char password_hash[512];
         char body[96];
@@ -6385,18 +7102,18 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return queued;
         }
     }
-    if (strcmp(session->method, "GET") == 0 &&
+    if (read_method &&
         strcmp(route->handler, "remote_auto_youtube_legacy") == 0) {
         return queue_response(
             wsi, session, 410U,
             "{\"detail\":\"Remote API query-token requests were removed; use POST JSON with Authorization: Bearer and Idempotency-Key.\"}");
     }
-    if (strcmp(session->method, "GET") == 0 &&
+    if (read_method &&
         strcmp(route->handler, "download_artifact") == 0 &&
         !strcmp(route->service, "orchestrator_api")) {
         return download_worker_artifact(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
+    if (read_method &&
         strcmp(route->handler, "registered_output") == 0 &&
         !strcmp(route->service, "orchestrator_api")) {
         return probe_worker_output(wsi, session, context, path);
@@ -6490,6 +7207,29 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                   "{\"detail\":\"not authorized\"}");
         }
     }
+    if (route == &task_pipeline_route) {
+        return read_method ? get_task_pipeline(wsi, session, context, path)
+                           : queue_header_only(wsi, 405U, 0U, NULL, "GET,HEAD");
+    }
+    if (route == &publish_batch_route) {
+        return read_method ? get_task_publish_batch(wsi, session, context, path)
+                           : queue_header_only(wsi, 405U, 0U, NULL, "GET,HEAD");
+    }
+    if (route == &media_recovery_routes[0] || route == &media_recovery_routes[1]) {
+        if (strcmp(session->method, "POST") != 0)
+            return queue_header_only(wsi, 405U, 0U, NULL, "POST");
+        const bool subtitle = route == &media_recovery_routes[0];
+        const char *suffix = subtitle ? "/recover-subtitle" : "/recover-dubbing";
+        char job_id[37], detail[VR_HTTP_PATH_CAPACITY + 256U];
+        if (!read_uuid_from_path(path, "/pipeline/jobs/", "job_id", suffix, job_id, detail))
+            return queue_response_with_type(wsi, session, 400U, detail,
+                                            "text/plain; charset=utf-8", NULL, NULL);
+        return start_deferred_job_impl(wsi, session, context, false, NULL, NULL,
+            false, false, false, false, false, false,
+            subtitle ? VR_FS_SUBTITLE_RECOVER : VR_FS_DUBBING_RECOVER, NULL, job_id);
+    }
+    if (route == &browser_refusal_route)
+        return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND, browser_refusal);
     if(!strcmp(route->handler,"cleanup_terminal_storage_resources")&&
        !cleanup_flag_enabled("VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP"))
         return queue_render_management_detail(wsi,session,409U,"conflict: terminal storage cleanup disabled; enable explicitly");
@@ -6505,9 +7245,31 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if(route==&overview_route)return start_workdir_job(wsi,session,context,VR_FS_SYSTEM_OVERVIEW);
     if(route==&queue_pause_route||route==&cleanup_progress_route||route==&profile_routes[0]||route==&profile_routes[1])
         return subtitle_broker_handler(wsi,session,context,route->handler);
+    if (route == &bili_account_save_route) {
+        if (!worker_json_content_type(wsi))
+            return queue_response_with_type(wsi, session, 415U,
+                "Expected request with `Content-Type: application/json`", "text/plain; charset=utf-8", NULL, NULL);
+        return start_deferred_job_impl(wsi, session, context, false, NULL, NULL,
+            false, false, false, false, false, false, VR_FS_BILI_ACCOUNT_SAVE, NULL, NULL);
+    }
+    if (route == &bili_account_disable_route) {
+        char id[37], detail[VR_HTTP_PATH_CAPACITY+256U];
+        if (!read_uuid_from_path(path, "/bilibili/accounts/", "account_id", NULL, id, detail))
+            return queue_response_with_type(wsi, session, 400U, detail,
+                                            "text/plain; charset=utf-8", NULL, NULL);
+        return start_deferred_job_impl(wsi, session, context, false, NULL, NULL,
+            false, false, false, false, false, false, VR_FS_BILI_ACCOUNT_DISABLE, NULL, id);
+    }
+    if (route == &bili_account_check_route) {
+        char id[37], detail[VR_HTTP_PATH_CAPACITY+256U];
+        if (!read_uuid_from_path(path, "/bilibili/accounts/", "account_id", "/check", id, detail))
+            return queue_response_with_type(wsi, session, 400U, detail,
+                                            "text/plain; charset=utf-8", NULL, NULL);
+        return start_bili_job(wsi,session,context,false,id,false);
+    }
     if(route==&bili_delete_refusal_route)
         return queue_response(wsi,session,404U,"{\"detail\":\"bilibili browser operation not found\"}");
-    if(!strcmp(route->service,"orchestrator_api")&&!strcmp(route->handler,"system_resources")&&!strcmp(session->method,"GET"))
+    if(!strcmp(route->service,"orchestrator_api")&&!strcmp(route->handler,"system_resources")&&read_method)
         return start_workdir_job(wsi,session,context,VR_FS_SYSTEM_RESOURCES);
     /* Original browser gateway accepts only enumerated GET paths. This
      * wildcard is not a proxy; only dispatch its concrete read extension
@@ -6541,8 +7303,8 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             (!strcmp(path,"/bilibili/auth/settings") || !strcmp(path,"/bilibili/publish/settings"));
         if (!allowed) return queue_response(wsi,session,404U,
             "{\"detail\":\"bilibili browser operation not found\"}");
-        if(!strcmp(session->method,"POST")&&!strcmp(path,"/bilibili/archive/type/recommend"))
-            return bilibili_recommend_preflight_handler(wsi,session);
+        if (session->bili_json_request)
+            return bilibili_json_handler(wsi,session,context);
     }
 
     if(route==&social_list_route||route==&social_detail_route){
@@ -6567,11 +7329,15 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
         return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,false,false,false,false,false,false,VR_FS_SOCIAL_JOBS_READ,task_id,job_id);
     }
-    if (route==&p2_read_route || (!strcmp(session->method,"POST")&&!strcmp(route->service,"orchestrator_api")&&
+    if (route==&p2_read_route || route==&p2_resolve_route || route==&sau_resolve_route ||
+        (!strcmp(session->method,"POST")&&!strcmp(route->service,"orchestrator_api")&&
         !strcmp(route->path,"/tasks/{task_id}/publish_jobs/{publish_job_id}/append_p2"))) {
         static const char prefix[]="/tasks/",middle[]="/publish_jobs/";
         const bool read=route==&p2_read_route;
-        const char *suffix=read?"/p2":"/append_p2";
+        const vr_http_fs_kind kind=read ? VR_FS_P2_READ : route==&p2_resolve_route ? VR_FS_P2_RESOLVE :
+            route==&sau_resolve_route ? VR_FS_SAU_RESOLVE : VR_FS_P2_APPEND;
+        const char *suffix=read?"/p2":kind==VR_FS_P2_RESOLVE?"/p2/resolve":
+            kind==VR_FS_SAU_RESOLVE?"/sau/resolve":"/append_p2";
         char task[37],pub[37],reason[128],detail[VR_HTTP_PATH_CAPACITY+256U];
         const char *first=path+sizeof(prefix)-1U,*sep=strstr(first,middle);
         const char *second=sep?sep+sizeof(middle)-1U:NULL,*end=second?strchr(second,'/'):NULL;
@@ -6579,7 +7345,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         if(strncmp(path,prefix,sizeof(prefix)-1U)||!sep||!end||strcmp(end,suffix))
             return queue_response_with_type(wsi,session,400U,"Invalid URL: invalid task path","text/plain; charset=utf-8",NULL,NULL);
         if(!read_task_uuid(first,(size_t)(sep-first),task,reason)){bad=first;n=(size_t)(sep-first);field="id";}
-        else if(!read_task_uuid(second,(size_t)(end-second),pub,reason)){bad=second;n=(size_t)(end-second);field="publish_job_id";}
+        else if(!read_task_uuid(second,(size_t)(end-second),pub,reason)){bad=second;n=(size_t)(end-second);field=kind==VR_FS_SAU_RESOLVE?"job_id":"publish_job_id";}
         if(bad){
             if(!strcmp(reason,"non-UTF8 input"))snprintf(detail,sizeof(detail),"Invalid URL: Invalid UTF-8 in `%s`",field);
             else snprintf(detail,sizeof(detail),"Invalid URL: Cannot parse `%s` with value `%.*s`: UUID parsing failed: %s",field,(int)n,bad,reason);
@@ -6587,7 +7353,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         }
         if(!read&&!worker_json_content_type(wsi))
             return queue_response_with_type(wsi,session,415U,"Expected request with `Content-Type: application/json`","text/plain; charset=utf-8",NULL,NULL);
-        return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,false,false,false,false,false,false,read?VR_FS_P2_READ:VR_FS_P2_APPEND,task,pub);
+        return start_deferred_job_impl(wsi,session,context,false,NULL,NULL,false,false,false,false,false,false,kind,task,pub);
     }
     if (!strcmp(session->method,"POST")&&!strcmp(route->service,"orchestrator_api")&&
         !strcmp(route->handler,"publish_all_platforms")) {
@@ -6878,8 +7644,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (subtitle_asr_settings_route(route)) return subtitle_asr_settings_handler(wsi,session,context,route->handler);
     if (subtitle_asr_test_route(route)) return subtitle_asr_test_handler(wsi,session,context,route->handler);
     if (subtitle_embedding_test_route(route)) return subtitle_embedding_test_handler(wsi,session,context);
-    if (subtitle_model_download_test_route(route)) return subtitle_model_download_test_handler(wsi,session,context);
-    if (subtitle_model_delete_route(route)) return subtitle_model_delete_handler(wsi,session,path,route->handler);
+    if (subtitle_model_upload_route(route)) return subtitle_model_upload_admit(wsi,session,context);
+    if (subtitle_model_download_route(route)) return subtitle_model_download_handler(wsi,session,context,route->handler);
+    if (subtitle_model_delete_route(route)) return subtitle_model_delete_handler(wsi,session,context,route->handler);
     if (subtitle_model_proxy_test_route(route)) return subtitle_model_proxy_test_handler(wsi,session,context);
     if (subtitle_knowledge_rebuild_route(route)) return subtitle_knowledge_rebuild_handler(wsi,session,context);
     if (subtitle_auto_profile_route(route)) return subtitle_auto_profile_handler(wsi,session,context);
@@ -6890,6 +7657,16 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(session->method, "GET") == 0 &&
         strcmp(route->handler, "bilibili_discovery") == 0)
         return discovery_handler(wsi,session,context);
+    if (route == &dubbing_setting_routes[0] || route == &dubbing_setting_routes[1] ||
+        route == &dubbing_setting_routes[2]) {
+        if (!worker_json_content_type(wsi)) {
+            return queue_response_with_type(wsi, session, 415U,
+                "Expected request with `Content-Type: application/json`", "text/plain; charset=utf-8", NULL, NULL);
+        }
+        return start_workdir_job(wsi, session, context,
+            route == &dubbing_setting_routes[2] ? VR_FS_DUB_PROVIDER :
+            route == &dubbing_setting_routes[1] ? VR_FS_DUB_MOSS_BATCH : VR_FS_DUB_BATCH);
+    }
     if (!strcmp(route->service,"orchestrator_api")&&!strcmp(session->method,"PUT")&&
         !strcmp(path,"/settings/dubbing/native")) {
         if(!worker_json_content_type(wsi))
@@ -6898,7 +7675,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return start_workdir_job(wsi,session,context,VR_FS_DUB_ENGINE_CONTROL);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
-        strcmp(session->method, "GET") == 0 &&
+        read_method &&
         (strcmp(path, "/settings/dubbing") == 0 || strcmp(path, "/settings/dubbing/native") == 0)) {
         return start_deferred_job(wsi, session, context, false, NULL, NULL, true,
                                   strcmp(path, "/settings/dubbing") == 0, false, false, false, false);
@@ -6917,12 +7694,12 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (subtitle_dictionary_write_route(route)) return subtitle_dictionary_write_handler(wsi,session,context,path,route->handler);
     if (subtitle_dictionary_read_route(route)) return subtitle_dictionary_handler(wsi,session,context,route->handler);
     if (strcmp(route->service, "orchestrator_api") == 0 &&
-        strcmp(session->method, "GET") == 0 &&
+        read_method &&
         strcmp(route->handler, "get_workdir_maintenance") == 0) {
         return start_deferred_job(wsi, session, context, false, NULL, NULL, false, false, false, false, false, false);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
-        strcmp(session->method, "GET") == 0 &&
+        read_method &&
         strcmp(route->handler, "list_social_publish_accounts") == 0) {
         return social_accounts_handler(wsi, session, context);
     }
@@ -6938,13 +7715,16 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     }
 #endif
     if (strcmp(route->service,"orchestrator_api")==0 && !strcmp(session->method,"DELETE") &&
-        !strcmp(route->handler,"delete_social_publish_account") && sau_account_delete_ingress_qualified())
-        return sau_account_delete_draft(wsi,session,context,path,false);
+        !strcmp(route->handler,"delete_social_publish_account") && sau_account_delete_ingress_qualified(wsi,session,context->config,false))
+        return sau_account_delete_handler(wsi,session,context,path,false);
+    if(!strcmp(route->service,"orchestrator_api")&&!strcmp(session->method,"POST")&&
+       !strcmp(route->handler,"import_social_publish_account"))
+        return sau_body_request_handler(wsi,session,context,path,false);
     if(!strcmp(route->service,"orchestrator_api")&&!strcmp(session->method,"POST")&&
        !strcmp(route->handler,"start_social_login_session"))
-        return social_login_start_handler(wsi,session,context,path,false);
+        return sau_body_request_handler(wsi,session,context,path,false);
     if (strcmp(route->service, "orchestrator_api") == 0 &&
-        ((strcmp(session->method, "GET") == 0 &&
+        ((read_method &&
           strcmp(route->handler, "get_social_login_session") == 0) ||
          (strcmp(session->method, "DELETE") == 0 &&
           strcmp(route->handler, "cancel_social_login_session") == 0))) {
@@ -6981,7 +7761,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return youtube_sources_handler(wsi, session, context, route->handler);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
-        ((strcmp(session->method, "GET") == 0 &&
+        ((read_method &&
           strcmp(route->handler, "get_alerts") == 0) ||
          (strcmp(session->method, "POST") == 0 &&
           (strcmp(route->handler, "post_alert_report") == 0 ||
@@ -6991,7 +7771,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return alerts_handler(wsi, session, context, path, route->handler);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
-        ((strcmp(session->method, "GET") == 0 &&
+        ((read_method &&
           (strcmp(route->handler, "get_ai_usage") == 0 ||
            strcmp(route->handler, "get_ai_usage_pricing") == 0)) ||
          (strcmp(session->method, "PUT") == 0 &&
@@ -6999,7 +7779,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return ai_usage_handler(wsi, session, context, route->handler);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
-        ((strcmp(session->method, "GET") == 0 &&
+        ((read_method &&
           (strcmp(route->handler, "recent_native_jobs") == 0 ||
            strcmp(route->handler, "connection") == 0)) ||
          (strcmp(session->method, "PUT") == 0 &&
@@ -7007,7 +7787,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return management_handler(wsi, session, context, route->handler);
     }
     if (strcmp(route->service, "orchestrator_api") == 0 &&
-        ((strcmp(session->method, "GET") == 0 &&
+        ((read_method &&
           (strcmp(route->handler, "workers") == 0 ||
            strcmp(route->handler, "enrollments") == 0 ||
            strcmp(route->handler, "executions") == 0 ||
@@ -7026,16 +7806,14 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return render_management_handler(wsi, session, context, path,
                                          route->handler);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "list_tasks") == 0) {
+    if (read_method && strcmp(route->handler, "list_tasks") == 0) {
         return list_tasks(wsi, session, context);
     }
     if (strcmp(session->method, "POST") == 0 &&
         strcmp(route->handler, "create_task") == 0) {
         return create_task(wsi, session, context);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "get_task") == 0) {
+    if (read_method && strcmp(route->handler, "get_task") == 0) {
         return get_task(wsi, session, context, path);
     }
     if (strcmp(session->method, "POST") == 0 &&
@@ -7060,20 +7838,17 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "download_youtube") == 0) {
         return download_youtube_action(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "get_cached_youtube_meta") == 0) {
+    if (read_method && strcmp(route->handler, "get_cached_youtube_meta") == 0) {
         return get_task_youtube_metadata(wsi, session, context, path);
     }
     if (strcmp(session->method, "POST") == 0 &&
         strcmp(route->handler, "fetch_youtube_meta") == 0) {
         return post_task_youtube_metadata(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "get_youtube_download_progress") == 0) {
+    if (read_method && strcmp(route->handler, "get_youtube_download_progress") == 0) {
         return get_task_youtube_download_progress(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "list_task_assets") == 0) {
+    if (read_method && strcmp(route->handler, "list_task_assets") == 0) {
         return list_task_assets(wsi, session, context, path);
     }
     if (strcmp(session->method, "DELETE") == 0 &&
@@ -7084,63 +7859,52 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "add_task_asset_to_playout") == 0) {
         return add_task_asset_to_playout(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
+    if (read_method &&
         (strcmp(route->handler, "download_task_asset") == 0 ||
          strcmp(route->handler, "stream_task_asset") == 0)) {
         const char *tail = strcmp(route->handler, "download_task_asset") == 0
             ? "download" : "stream";
         return stream_task_asset(wsi, session, context, path, tail);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "list_task_subtitle_jobs") == 0) {
+    if (read_method && strcmp(route->handler, "list_task_subtitle_jobs") == 0) {
         return list_task_subtitle_jobs(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "list_task_playout_assets") == 0) {
+    if (read_method && strcmp(route->handler, "list_task_playout_assets") == 0) {
         return list_task_playout_assets(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "list_converted_videos") == 0) {
+    if (read_method && strcmp(route->handler, "list_converted_videos") == 0) {
         return list_converted_videos(wsi, session, context);
     }
     if (strcmp(session->method, "POST") == 0 &&
         strcmp(route->handler, "retired_legacy_workflow") == 0) {
         return retired_dubbing_workflow(wsi, session, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "dubbing_history") == 0) {
+    if (read_method && strcmp(route->handler, "dubbing_history") == 0) {
         return list_task_dubbing_jobs(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "list_task_publish_jobs") == 0) {
+    if (read_method && strcmp(route->handler, "list_task_publish_jobs") == 0) {
         return list_task_publish_jobs(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "list_task_publish_batches") == 0) {
+    if (read_method && strcmp(route->handler, "list_task_publish_batches") == 0) {
         return list_task_publish_batches(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "get_task_publish_meta") == 0) {
+    if (read_method && strcmp(route->handler, "get_task_publish_meta") == 0) {
         return get_task_publish_meta(wsi, session, context, path);
     }
     if (strcmp(session->method, "PUT") == 0 &&
         strcmp(route->handler, "put_task_publish_meta") == 0) {
         return put_task_publish_meta(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "get_task_publish_review") == 0) {
+    if (read_method && strcmp(route->handler, "get_task_publish_review") == 0) {
         return get_task_publish_review(wsi, session, context, path);
     }
-    if (strcmp(session->method, "GET") == 0 &&
-        strcmp(route->handler, "get_task_publish_meta_draft") == 0) {
+    if (read_method && strcmp(route->handler, "get_task_publish_meta_draft") == 0) {
         return get_task_publish_meta_draft(wsi, session, context, path);
     }
     if (strcmp(session->method, "POST") == 0 &&
         strcmp(route->handler, "generate_task_publish_meta_draft") == 0) {
         return post_task_publish_meta_draft(wsi, session, context, path);
     }
-    if(!strcmp(session->method,"POST")&&!strcmp(route->service,"bilibili_publisher")&&!strcmp(route->handler,"recommend_archive_type"))
-        return bilibili_recommend_preflight_handler(wsi,session);
     if(strcmp(route->service,"bilibili_publisher")==0&&strcmp(route->handler,"get_job")==0)
         return bilibili_job_handler(wsi,session,context,path);
     if(strcmp(route->service,"bilibili_publisher")==0&&
@@ -7148,7 +7912,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return bilibili_metadata_handler(wsi,session,context,strcmp(route->handler,"get_archive_types")==0);
     if (strcmp(path,"/bilibili/publish/settings")==0||strcmp(path,"/bilibili/auth/settings")==0)
         return bilibili_settings_handler(wsi,session,context,path);
-    if (strcmp(session->method, "GET") == 0 &&
+    if (read_method &&
         strcmp(route->handler, "read_publish_platform_settings") == 0) {
         return publish_platform_settings(wsi, session, context, path, false);
     }
@@ -7156,7 +7920,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "put_publish_platform_setting") == 0) {
         return publish_platform_settings(wsi, session, context, path, true);
     }
-    if (strcmp(session->method, "GET") == 0 &&
+    if (read_method &&
         strcmp(route->handler, "get_storage_settings") == 0) {
         return get_storage_settings(wsi, session, context);
     }
@@ -7164,11 +7928,11 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "put_storage_settings") == 0) {
         return put_storage_settings(wsi, session, context);
     }
-    if (strcmp(session->method, "GET") == 0 &&
+    if (read_method &&
         strcmp(route->handler, "get_remote_api_settings_view") == 0) {
         return get_remote_api_settings(wsi, session, context);
     }
-    if (strcmp(session->method, "GET") == 0 &&
+    if (read_method &&
         strcmp(route->handler, "get_publish_review_settings_view") == 0) {
         return get_publish_review_settings(wsi, session, context);
     }
@@ -7180,7 +7944,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "put_publish_review_settings_view") == 0) {
         return put_publish_review_settings(wsi, session, context);
     }
-    if (strcmp(session->method, "GET") == 0 &&
+    if (read_method &&
         strcmp(route->handler, "get_youtube_settings_view") == 0) {
         return get_youtube_settings(wsi, session, context);
     }
@@ -7301,6 +8065,8 @@ static bool remote_auto_post_path(const vr_http_session *session) {
     return path != NULL && strcmp(path, "/remote/auto/youtube") == 0;
 }
 
+#include "desktop_grants.inc"
+
 static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                            void *user, void *input, size_t length) {
     vr_http_session *session = user;
@@ -7308,6 +8074,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
 
     switch (reason) {
     case LWS_CALLBACK_HTTP_CONFIRM_UPGRADE:
+        if (context && strcmp(context->service_role, "desktop_authorizer") == 0) return -1;
         if(context&&!strcmp(context->service_role,"orchestrator_api"))
             return vr_realtime_http_confirm(context->realtime,wsi);
         return 0;
@@ -7358,19 +8125,42 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
          * is data (for example %3F), not a delimiter. Never truncate it:
          * doing so can dispatch a different valid mutation. */
         (void)snprintf(session->method, sizeof(session->method), "%s", method_name);
+#if defined(LWS_WITH_UNIX_SOCK) && defined(LWS_WITH_CUSTOM_HEADERS)
+        if (strcmp(context->service_role, "desktop_authorizer") == 0)
+            return desktop_authorizer_dispatch(wsi, session, context);
+#endif
+        if (strcmp(context->service_role, "orchestrator_api") == 0 && desktop_grant_path(session))
+            return desktop_grant_begin(wsi, session, context);
         if (strcmp(context->service_role,"egress_gateway")==0)
             return egress_dispatch(wsi,session,context);
-        /* Social-publisher normally dispatches at headers, not body
-         * completion. The login POST is the one bounded JSON exception.
-         * Both roles authenticate with their existing dispatchers now. */
+        /* Authenticate SAU writes before buffering their bounded JSON or
+         * multipart bodies. Other SAU routes finish dispatch at headers. */
         if(!strcmp(session->method,"POST")){
             const bool native=!strcmp(context->service_role,"social_publisher");
             const bool api=!strcmp(context->service_role,"orchestrator_api");
-            const char *login_path=native?session->path:api?contract_path(session->path):NULL;
-            if(login_path&&vr_route_path_matches(native?"/login-sessions/{platform}":
-                    "/settings/publish/social/login-sessions/{platform}",login_path)){
+            const char *sau_path=native?session->path:api?contract_path(session->path):NULL;
+            if(native&&vr_route_path_matches("/sau/{platform}/publish",session->path)){
+                session->sau_publish_request=true;
+                return sau_native_dispatch(wsi,session,context);
+            }
+            if(api&&sau_path&&vr_route_path_matches("/settings/publish/social/accounts/{platform}",sau_path)){
+                session->sau_import_request=true;
+                return dispatch_request(wsi,session,context);
+            }
+            if(sau_path&&vr_route_path_matches(native?"/login-sessions/{platform}":
+                    "/settings/publish/social/login-sessions/{platform}",sau_path)){
                 session->sau_login_request=true;
                 return native?sau_native_dispatch(wsi,session,context):dispatch_request(wsi,session,context);
+            }
+        }
+        if (!strcmp(session->method,"DELETE")) {
+            const bool native = !strcmp(context->service_role,"social_publisher");
+            const char *path = native ? session->path :
+                !strcmp(context->service_role,"orchestrator_api") ? contract_path(session->path) : NULL;
+            if (path && vr_route_path_matches(native ? "/accounts/{account_id}" :
+                    "/settings/publish/social/accounts/{account_id}", path)) {
+                session->sau_delete_request = true;
+                return native ? sau_native_dispatch(wsi,session,context) : dispatch_request(wsi,session,context);
             }
         }
         if (strcmp(context->service_role,"social_publisher")==0)
@@ -7391,12 +8181,25 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                                          normalized, route->handler);
             }
         }
+        const char *model_path = !strcmp(context->service_role,"orchestrator_api") ?
+            contract_path(session->path) : !strcmp(context->service_role,"subtitle_service") ? session->path : NULL;
+        if (model_path && !strcmp(model_path,"/subtitle/models/upload") && !strcmp(session->method,"POST")) {
+            session->model_upload_request=true;
+            return dispatch_request(wsi,session,context);
+        }
         const char *dictionary_path=strcmp(context->service_role,"orchestrator_api")==0?contract_path(session->path):session->path;
         if(strcmp(session->method,"POST")==0&&dictionary_path&&(strcmp(dictionary_path,"/subtitle/dictionaries/import")==0||strcmp(dictionary_path,"/subtitle/knowledge/import")==0)&&
            (strcmp(context->service_role,"orchestrator_api")==0||strcmp(context->service_role,"subtitle_service")==0)){
             session->dictionary_request=true;
             session->knowledge_import_request=strcmp(dictionary_path,"/subtitle/knowledge/import")==0;
             return dispatch_request(wsi,session,context);
+        }
+        const char *bili_path = !strcmp(context->service_role,"orchestrator_api") ?
+            contract_path(session->path) : !strcmp(context->service_role,"bilibili_publisher") ? session->path : NULL;
+        if (bili_path && !strcmp(session->method,"POST")) {
+            if (!strcmp(bili_path,VR_BILI_RECOMMEND_PATH)) session->bili_json_request = VR_BILI_JSON_RECOMMEND;
+            else if (!strcmp(bili_path,"/bilibili/publish")) session->bili_json_request = VR_BILI_JSON_PUBLISH;
+            if (session->bili_json_request) return dispatch_request(wsi,session,context);
         }
         content_length = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH);
         session->wait_for_body = content_length > 0;
@@ -7406,14 +8209,43 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         return 0;
     }
     case LWS_CALLBACK_HTTP_BODY:
-        if(session&&session->sau_login_request){
+        if (session && session->sau_delete_request)
+            return session->response_pending || length == 0U ? 0 : -1;
+        if(session&&session->bili_json_request){
+            if(session->response_pending)return 0;
+            if(!session->wait_for_body||session->bili_json_body_complete||
+               session->request_body_length>session->bili_json_expected||
+               length>session->bili_json_expected-session->request_body_length)return -1;
+            if(length)memcpy(session->request_body+session->request_body_length,input,length);
+            session->request_body_length+=length;
+            return 0;
+        }
+        if (session && session->desktop_grant_request)
+            return desktop_grant_feed(wsi, session, input, length);
+        if(session&&(session->sau_login_request||session->sau_publish_request||session->sau_import_request)){
             if(session->response_pending&&session->dictionary_early_response)return 0;
             if(!session->wait_for_body||session->response_pending||
-               session->request_body_length>session->sau_login_expected||
-               length>session->sau_login_expected-session->request_body_length)return -1;
-            return append_request_body(wsi,session,input,length);
+               session->request_body_length>session->sau_body_expected||
+               length>session->sau_body_expected-session->request_body_length)return -1;
+            if(length){
+                memcpy(session->request_body+session->request_body_length,input,length);
+                session->request_body_length+=length;
+            }
+            return 0;
         }
-        if (strcmp(context->service_role,"egress_gateway")==0||strcmp(context->service_role,"social_publisher")==0) return 0;
+        if(!strcmp(context->service_role,"egress_gateway")){
+            if(!session||!session->wait_for_body)return 0;
+            int64_t now=bili_http_now_ms();
+            if(now<0||now>=session->egress_body_deadline)
+                return reject_egress_body(wsi,session,408U,"{\"detail\":\"egress request body deadline exceeded\"}");
+            if(session->request_body_length>session->egress_body_expected||
+               length>session->egress_body_expected-session->request_body_length)
+                return reject_egress_body(wsi,session,413U,"{\"detail\":\"egress request body is too large\"}");
+            if(length)memcpy(session->request_body+session->request_body_length,input,length);
+            session->request_body_length+=length;
+            return 0;
+        }
+        if(!strcmp(context->service_role,"social_publisher"))return 0;
         if(session&&session->response_pending&&session->dictionary_early_response)return 0;
         if(session&&session->dictionary_stream_terminal)return session->response_pending?0:-1;
         if (session == NULL || session->response_pending) {
@@ -7445,23 +8277,51 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             }
             return 0;
         }
+        if(session->model_upload_stream)return subtitle_model_upload_feed(wsi,session,input,length);
         if(session->dictionary_stream)return dictionary_large_feed(wsi,session,input,length);
         if(session->dictionary_busy_owner)return dictionary_import_feed(wsi,session,input,length);
         if (remote_auto_post_path(session))
             return append_remote_auto_body(wsi, session, input, length);
         return append_request_body(wsi, session, input, length);
     case LWS_CALLBACK_HTTP_BODY_COMPLETION:
-        if(session&&session->sau_login_request){
+        if (session && session->sau_delete_request) return 0;
+        if(session&&session->bili_json_request){
+            if(session->response_pending||session->bili_json_body_complete)return 0;
+            if(!session->wait_for_body||session->request_body_length!=session->bili_json_expected)return -1;
+            session->wait_for_body=false;
+            session->bili_json_body_complete=true;
+            lws_set_timer_usecs(wsi,LWS_SET_TIMER_USEC_CANCEL);
+            return start_bili_json_job(wsi,session,context);
+        }
+        if (session && session->desktop_grant_request) {
+            if (session->desktop_grant_body_complete ||
+                (session->response_pending && session->dictionary_early_response)) return 0;
+            if (!session->wait_for_body || session->response_pending) return -1;
+            return desktop_grant_finish(wsi, session, context);
+        }
+        if(session&&(session->sau_login_request||session->sau_publish_request||session->sau_import_request)){
             if(session->response_pending&&session->dictionary_early_response)return 0;
-            if(session->sau_login_body_complete)return 0;
+            if(session->sau_body_complete)return 0;
             if(!session->wait_for_body||session->response_pending||
-               session->request_body_length!=session->sau_login_expected)return -1;
-            session->wait_for_body=false;session->sau_login_body_complete=true;
+               session->request_body_length!=session->sau_body_expected)return -1;
+            session->wait_for_body=false;session->sau_body_complete=true;
             bool native=!strcmp(context->service_role,"social_publisher");
-            return social_login_start_handler(wsi,session,context,
+            return sau_body_request_handler(wsi,session,context,
                 native?session->path:contract_path(session->path),native);
         }
-        if (strcmp(context->service_role,"egress_gateway")==0||strcmp(context->service_role,"social_publisher")==0) return 0;
+        if(!strcmp(context->service_role,"egress_gateway")){
+            if(!session||!session->wait_for_body)return 0;
+            int64_t now=bili_http_now_ms();
+            if(now<0||now>=session->egress_body_deadline)
+                return reject_egress_body(wsi,session,408U,"{\"detail\":\"egress request body deadline exceeded\"}");
+            if(session->request_body_length!=session->egress_body_expected)
+                return reject_egress_body(wsi,session,400U,"{\"detail\":\"incomplete egress request body\"}");
+            session->wait_for_body=false;
+            session->egress_body_complete=true;
+            lws_set_timer_usecs(wsi,LWS_SET_TIMER_USEC_CANCEL);
+            return start_egress_fetch(wsi,session,context);
+        }
+        if(!strcmp(context->service_role,"social_publisher"))return 0;
         if(session&&session->response_pending&&session->dictionary_early_response)return 0;
         if(session&&session->dictionary_stream_terminal)return session->response_pending?0:-1;
         if (session == NULL || session->response_pending) {
@@ -7474,6 +8334,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if (session->task_upload_request) {
             return finish_task_upload(wsi, session);
         }
+        if(session->model_upload_stream)return subtitle_model_upload_complete(wsi,session);
         if(session->dictionary_stream)return dictionary_large_finish(wsi,session);
         if(session->dictionary_busy_owner){session->dictionary_body_complete=true;return dictionary_import_finish(wsi,session,context);}
         return dispatch_request(wsi, session, context);
@@ -7482,8 +8343,15 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
     case LWS_CALLBACK_TIMER:
         if (session == NULL) return 0;
         if(lws_get_opaque_user_data(wsi))return vr_realtime_timer(wsi,lws_get_opaque_user_data(wsi));
+        if(session->egress_body_expected&&session->wait_for_body)
+            return reject_egress_body(wsi,session,408U,"{\"detail\":\"egress request body deadline exceeded\"}");
+        if(session->bili_json_request&&session->wait_for_body){
+            session->wait_for_body=false;
+            return queue_response(wsi,session,408U,"{\"detail\":\"Bilibili JSON request body deadline exceeded\"}");
+        }
         if (session->bili_job != NULL) return poll_bili_job(wsi, session);
         if (session->queue_job != NULL) return poll_queue_job(wsi, session);
+        if(session->model_upload_stream)return subtitle_model_upload_poll(wsi,session);
         if(session->dictionary_stream)return dictionary_large_poll(wsi,session);
         if(session->dictionary_busy_owner)return -1;
         return poll_workdir_job(wsi, session);
@@ -7634,7 +8502,24 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         return -1;
     }
     vr_error_clear(error);
-    if (strcmp(service_role, "orchestrator_api") != 0 &&
+    if (!sau_account_delete_config_valid(config,service_role,error)) return -1;
+    const bool desktop_authorizer = strcmp(service_role, "desktop_authorizer") == 0;
+    if (desktop_authorizer) {
+#if defined(LWS_WITH_UNIX_SOCK) && defined(LWS_WITH_CUSTOM_HEADERS)
+        if (!config->http_socket_path || config->bind_port != 0U || config->bind_host[0] ||
+            config->desktop_proxy_uid == 0U || config->desktop_proxy_uid == UINT32_MAX ||
+            config->desktop_proxy_uid == (uint32_t)geteuid()) {
+            vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                "desktop authorizer requires an exclusive Unix socket and a distinct nonroot proxy UID");
+            return -1;
+        }
+#else
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+            "desktop authorizer requires libwebsockets Unix sockets and custom header support");
+        return -1;
+#endif
+    }
+    if (!desktop_authorizer && strcmp(service_role, "orchestrator_api") != 0 &&
         !vr_auth_internal_service_token(config, service_token,
                                         sizeof(service_token), error)) {
         return -1;
@@ -7646,15 +8531,25 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     http_context.resources = NULL;
     http_context.realtime = NULL;
     atomic_init(&http_context.workdir_inflight, 0U);
+    atomic_init(&http_context.download_inflight, 0U);
+    for (size_t i=0;i<VR_MANUAL_DOWNLOAD_INFLIGHT_LIMIT;++i)
+        atomic_init(&http_context.download_active[i],false);
+    atomic_init(&http_context.source_io_inflight, 0U);
+    atomic_init(&http_context.model_download_inflight, 0U);
+    atomic_init(&http_context.model_upload_inflight, 0U);
     atomic_init(&http_context.dictionary_import_busy,false);
     atomic_init(&http_context.knowledge_import_busy,false);
-    atomic_init(&bili_state.inflight,0U);atomic_init(&bili_state.stopping,false);
+    atomic_init(&bili_state.inflight,0U);
+    atomic_init(&bili_state.recommend_inflight,0U);
+    atomic_init(&bili_state.stopping,false);
     http_context.bili_state=&bili_state;
     atomic_init(&http_context.social_accounts_inflight, 0U);
     atomic_init(&queue_state.inflight,0U);atomic_init(&queue_state.stopping,false);
     http_context.queue_state=&queue_state;
     atomic_init(&http_context.dubbing_status_inflight, 0U);
     atomic_init(&http_context.discovery_inflight, 0U);
+    atomic_init(&http_context.bili_publish_inflight, 0U);
+    atomic_init(&http_context.task_publish_inflight, 0U);
     atomic_init(&http_context.resource_inflight, 0U);
     atomic_init(&http_context.overview_inflight, 0U);
     memset(&info, 0, sizeof(info));
@@ -7665,6 +8560,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     info.uid = (uid_t)-1;
     info.gid = (gid_t)-1;
     info.options = LWS_SERVER_OPTION_VALIDATE_UTF8;
+    if (desktop_authorizer) info.max_http_header_data = 32768U;
     if(config->http_socket_path){
         if(config->bind_port!=0U||config->bind_host[0]!='\0'){
             vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"exclusive HTTP filesystem socket cannot also bind TCP");
@@ -7777,12 +8673,19 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         (void)close(uds_parent);
     }
     /* Context destruction cancels every deferred job. Keep DB and stack alive until all drain. */
-    while (atomic_load(&http_context.workdir_inflight) != 0U ||
+    while (atomic_load(&http_context.download_inflight) != 0U ||
+           atomic_load(&http_context.source_io_inflight) != 0U ||
+           atomic_load(&http_context.model_download_inflight) != 0U ||
+           atomic_load(&http_context.model_upload_inflight) != 0U ||
+           atomic_load(&http_context.workdir_inflight) != 0U ||
            atomic_load(&bili_state.inflight) != 0U ||
+           atomic_load(&bili_state.recommend_inflight) != 0U ||
            atomic_load(&http_context.social_accounts_inflight) != 0U ||
            atomic_load(&queue_state.inflight) != 0U ||
            atomic_load(&http_context.dubbing_status_inflight) != 0U ||
            atomic_load(&http_context.discovery_inflight) != 0U ||
+           atomic_load(&http_context.bili_publish_inflight) != 0U ||
+           atomic_load(&http_context.task_publish_inflight) != 0U ||
            atomic_load(&http_context.resource_inflight) != 0U ||
            atomic_load(&http_context.overview_inflight) != 0U) {
         const struct timespec delay = {.tv_nsec = 20000000L};

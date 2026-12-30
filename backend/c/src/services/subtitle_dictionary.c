@@ -446,9 +446,18 @@ static bool promote_uuid(vr_json_document *doc,vr_json_value value,char id[37]){
     id[at]=0;return true;
 }
 static bool promote_cancelled(const atomic_bool *cancelled){return cancelled&&atomic_load(cancelled);}
-static int64_t promote_now_ms(void){
-    struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return -1;
-    return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
+static bool promote_lock(pthread_mutex_t *lane,const atomic_bool *cancelled,int64_t deadline){
+    int64_t now=vr_knowledge_term_now_ms();
+    if(!lane||now<0||now>=deadline)return false;
+    if(deadline-now>3000)deadline=now+3000;
+    while(vr_knowledge_term_active(cancelled,deadline)){
+        int rc=pthread_mutex_trylock(lane);
+        if(!rc)return true;
+        if(rc!=EBUSY)return false;
+        const struct timespec pause={.tv_nsec=10000000L};
+        (void)nanosleep(&pause,NULL);
+    }
+    return false;
 }
 
 #define PROMOTE_SPACE_SQL "U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000'"
@@ -587,16 +596,10 @@ int vr_dictionary_promote_preflight(vr_db_pool *db,pthread_mutex_t *lane,const a
         status=400;payload="{\"detail\":\"invalid input: confidence must be between 0 and 1\"}";goto done;
     }
     if(!lane)goto done;
-    int64_t now=promote_now_ms();if(now<0)goto done;int64_t deadline=now+3000,hard_deadline=now+30000;
-    for(;;){
-        if(promote_cancelled(cancelled))goto interrupted;
-        int rc=pthread_mutex_trylock(lane);
-        if(!rc){locked=true;break;}
-        now=promote_now_ms();
-        if(rc!=EBUSY||now<0||now>=deadline)goto interrupted;
-        const struct timespec pause={.tv_nsec=10000000L};(void)nanosleep(&pause,NULL);
-    }
-    if(promote_cancelled(cancelled))goto interrupted;
+    int64_t now=vr_knowledge_term_now_ms();if(now<0)goto done;int64_t hard_deadline=now+30000;
+    if(!promote_lock(lane,cancelled,hard_deadline))goto interrupted;
+    locked=true;
+    if(!vr_knowledge_term_active(cancelled,hard_deadline))goto interrupted;
     if(!vr_db_transaction_begin(db,&tx,error)||
        !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&result,error))goto done;
     vr_db_result_free(result);result=NULL;
@@ -651,15 +654,13 @@ done:
 }
 
 
-/* Source-only full provider path, independent of existing no-key HTTP
- * handler. No repository target defines this additional numeric gate.
- * Trusted owning worker must independently qualify auth/raw ingress/MIME
- * and opaque selected provider owner; no caller key or generic callback. */
+/* Provider-backed promotion runs under the authenticated knowledge worker.
+ * The worker validates ingress and supplies the opaque settings authority. */
 int vr_dictionary_promote_execute(vr_db_pool *db,const char *raw,size_t raw_length,
     const vr_diagnostic_route_owner *owner,pthread_mutex_t *lane,vr_knowledge_effects *effects,
     const atomic_bool *cancelled,int64_t deadline,
     char **response,vr_error *error){
-    if(!response||*response||!effects||effects->uncertain)return 500;
+    if(!response||*response||!effects||effects->uncertain||!error)return 500;
     *response=NULL;vr_error_clear(error);
 #if !defined(VR_WITH_UNQUALIFIED_DICTIONARY_PROMOTION) || VR_WITH_UNQUALIFIED_DICTIONARY_PROMOTION != 1 || \
     !defined(VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES) || VR_WITH_UNQUALIFIED_KNOWLEDGE_WRITES != 1 || \
@@ -670,6 +671,7 @@ int vr_dictionary_promote_execute(vr_db_pool *db,const char *raw,size_t raw_leng
 #else
     if(!vr_knowledge_snapshot_owner(owner,db,lane))return 501;
     vr_json_document *doc=NULL;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
+    bool locked=false;
     vr_knowledge_term_row row={0};char *domain=NULL;char id[37],item[37]={0};double confidence=.85;
     const char *status_input="approved";size_t status_length=8U;
     int status=500;const char *payload="{\"detail\":\"internal server error\"}";
@@ -685,6 +687,9 @@ int vr_dictionary_promote_execute(vr_db_pool *db,const char *raw,size_t raw_leng
         status=400;payload="{\"detail\":\"invalid input: confidence must be between 0 and 1\"}";goto done;
     }
     status=500;
+    if(!promote_lock(lane,cancelled,deadline))goto interrupted;
+    locked=true;
+    if(!vr_knowledge_term_active(cancelled,deadline))goto interrupted;
     if(!vr_db_transaction_begin(db,&tx,error)||
        !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3000ms'",0,NULL,&r,error))goto done;
     vr_db_result_free(r);r=NULL;
@@ -722,10 +727,10 @@ int vr_dictionary_promote_execute(vr_db_pool *db,const char *raw,size_t raw_leng
     vr_db_result_free(r);r=NULL;
     status=promote_project(tx,id,status_input,status_length,confidence,domain,cancelled,deadline,&row,error);
     if(status!=200){if(status==503)goto interrupted;goto done;}
-    /* Original Entry/settings snapshot is retained in owned row. Release
-     * PostgreSQL SHARE/read locks before embedding or the persistence
-     * transaction. Never call B96 while holding the active no-key lane. */
+    /* The projected row owns its data. Release the database locks before
+     * embedding, which takes the same mutex to load provider settings. */
     bool released=vr_db_transaction_rollback_checked(tx);tx=NULL;
+    (void)pthread_mutex_unlock(lane);locked=false;
     if(!released||!vr_knowledge_term_active(cancelled,deadline))goto interrupted;
     status=vr_knowledge_dictionary_execute_row(db,&row,owner,lane,effects,cancelled,deadline,item,error);
     if(status==200){
@@ -738,12 +743,26 @@ int vr_dictionary_promote_execute(vr_db_pool *db,const char *raw,size_t raw_leng
     else if(status==409)payload="{\"detail\":\"conflict: V1 dictionary writes disabled\"}";
     else if(status==501)payload="{\"detail\":\"dictionary promotion embedding and persistence are not qualified\"}";
     else if(status==502)payload="{\"detail\":\"upstream temporarily unavailable\"}";
-    else if(status==400)payload="{\"detail\":\"invalid input: dictionary promotion embedding configuration invalid\"}";
+    else if(status==400){
+        yyjson_mut_doc *reply=yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *obj=reply?yyjson_mut_obj(reply):NULL;
+        const char *detail=error->message[0]?error->message:"invalid input: dictionary promotion embedding configuration invalid";
+        if(obj&&yyjson_mut_obj_add_strcpy(reply,obj,"detail",detail)){
+            yyjson_mut_doc_set_root(reply,obj);
+            *response=yyjson_mut_write(reply,0U,NULL);
+        }
+        yyjson_mut_doc_free(reply);
+        if(!*response)status=500;
+    }
     goto done;
 interrupted:
     status=503;payload="{\"detail\":\"dictionary promotion validation interrupted or busy\"}";
 done:
-    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
+    vr_db_result_free(r);
+    if(tx&&!vr_db_transaction_rollback_checked(tx)){
+        status=503;payload="{\"detail\":\"dictionary promotion validation interrupted or busy\"}";
+    }
+    if(locked)(void)pthread_mutex_unlock(lane);
     vr_json_document_free(doc);free(domain);promote_project_clear(&row);
     if(!*response)*response=strdup(payload);
     return *response?status:500;

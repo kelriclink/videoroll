@@ -4,6 +4,9 @@
 #include "videoroll/config.h"
 #ifdef VR_HAVE_BACKEND_LIBRARIES
 #include "videoroll/admin_auth.h"
+#include "app/download_worker.h"
+#include "app/background_worker.h"
+#include "services/dubbing_worker.h"
 #include "videoroll/db.h"
 #include "videoroll/catalog_dns.h"
 #include "videoroll/download_reuse.h"
@@ -17,6 +20,11 @@
 #include "videoroll/social_publish_reconcile.h"
 #include "videoroll/storage_integrity.h"
 #include "videoroll/storage_retention.h"
+#include "videoroll/bili_p2_admission.h"
+#include "videoroll/native_subtitle_lease.h"
+#include "videoroll/subtitle_external.h"
+#include "videoroll/render_dispatch.h"
+#include "videoroll/render_subtitles.h"
 #include "videoroll/youtube_sources.h"
 #include "app/abandoned_upload_gc.h"
 #include "app/bili_auto_append.h"
@@ -32,11 +40,11 @@
 #endif
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifdef VR_HAVE_BACKEND_LIBRARIES
 #include <errno.h>
 #include <signal.h>
-#include <stdlib.h>
 #include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
@@ -64,6 +72,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s bili-subtitle-reconcile-worker\n", program);
     (void)printf("  %s historical-p2-tick\n", program);
     (void)printf("  %s historical-p2-worker\n", program);
+    (void)printf("  %s historical-p2-reconcile-tick\n", program);
     (void)printf("  %s download-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-manual-enqueued-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-reuse TASK_ID WORKFLOW_ID\n", program);
@@ -72,6 +81,19 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-ordinary-local-worker\n", program);
     (void)printf("  %s download-ordinary-local-pool\n", program);
     (void)printf("  %s worker-group ROLE [ROLE...]\n", program);
+    (void)printf("  %s download-worker\n", program);
+    (void)printf("  %s subtitle-worker\n", program);
+    (void)printf("  %s render-worker\n", program);
+    (void)printf("  %s subtitle-snapshot-tick TASK_ID WORKFLOW_ID\n", program);
+    (void)printf("  %s subtitle-tick TASK_ID WORKFLOW_ID\n", program);
+    (void)printf("  %s dubbing-worker\n", program);
+    (void)printf("  %s publish-worker\n", program);
+    (void)printf("  %s outbox-worker\n", program);
+    (void)printf("  %s publish-batch-settle TASK_ID BATCH_ID\n", program);
+    (void)printf("  %s dubbing-tick TASK_ID WORKFLOW_ID\n", program);
+    (void)printf("  %s render-ass TASK_ID WORKFLOW_ID [--overlay-band]\n", program);
+    (void)printf("  %s render-dispatch-tick [TASK_ID WORKFLOW_ID]\n", program);
+    (void)printf("  %s render-local-tick [TASK_ID WORKFLOW_ID]\n", program);
     (void)printf("  %s worker-maintenance\n", program);
     (void)printf("  %s worker-maintenance-with-reboot-recovery\n", program);
     (void)printf("  %s worker-maintenance-tick\n", program);
@@ -104,7 +126,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-recovery-checkpoint TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-tick TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-recovery-run TASK_ID WORKFLOW_ID\n", program);
-    (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest|egress-gateway|social-publisher\n", program);
+    (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest|egress-gateway|social-publisher|desktop-authorizer\n", program);
 }
 
 static int print_contract_audit(void) {
@@ -164,7 +186,13 @@ static int run_role(const char *service_role) {
     vr_error error;
     const bool egress = strcmp(service_role,"egress_gateway") == 0;
     const bool sau = strcmp(service_role,"social_publisher") == 0;
-    if (!(egress ? vr_config_load_egress(&config,&error) : sau ? vr_config_load_sau_readonly(&config,&error) : vr_config_load(&config, &error))) {
+    const bool desktop = strcmp(service_role, "desktop_authorizer") == 0;
+    const bool configured = egress ? vr_config_load_egress(&config, &error)
+        : sau ? vr_config_load_sau_readonly(&config, &error)
+        : desktop ? vr_config_load_desktop_authorizer(&config, &error)
+        : vr_config_load(&config, &error);
+    if (!configured || ((!strcmp(service_role,"bilibili_publisher") || !strcmp(service_role,"subtitle_service") ||
+         !strcmp(service_role,"youtube_ingest")) && !vr_config_validate_service_bind(&config,&error))) {
         (void)fprintf(stderr, "configuration error: %s\n", error.message);
         return 2;
     }
@@ -177,7 +205,7 @@ static int run_role(const char *service_role) {
         return 0;
     }
     vr_db_pool *database = NULL;
-    if (!vr_db_pool_open(config.database_url, 12U, 10U, &database, &error)) {
+    if (!vr_db_pool_open(config.database_url, desktop ? 2U : 12U, 10U, &database, &error)) {
         (void)fprintf(stderr, "database error: %s\n", error.message);
         return 1;
     }
@@ -206,6 +234,7 @@ static const char *service_name(const char *argument) {
     if (strcmp(argument, "youtube-ingest") == 0) return "youtube_ingest";
     if (strcmp(argument, "egress-gateway") == 0) return "egress_gateway";
     if (strcmp(argument, "social-publisher") == 0) return "social_publisher";
+    if (strcmp(argument, "desktop-authorizer") == 0) return "desktop_authorizer";
     return NULL;
 }
 
@@ -234,6 +263,31 @@ static int render_tick(void) {
     return 0;
 #else
     (void)fprintf(stderr, "render-tick requires a build with backend libraries\n");
+    return 2;
+#endif
+}
+
+static int historical_p2_reconcile_tick(void) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error = {0};
+    vr_db_pool *database = NULL;
+    unsigned long changed = 0;
+    if (!vr_config_load(&config, &error) ||
+        !vr_db_pool_open(config.database_url, 1U, 10U, &database, &error)) {
+        (void)fprintf(stderr, "historical P2 recovery setup: %s\n", error.message);
+        return 1;
+    }
+    bool ok = vr_bili_p2_reconcile_historical_stale(database, &config, &changed, &error);
+    vr_db_pool_close(database);
+    if (!ok) {
+        (void)fprintf(stderr, "historical P2 recovery: %s\n", error.message);
+        return 1;
+    }
+    (void)printf("historical P2 claims marked unknown: %lu\n", changed);
+    return 0;
+#else
+    (void)fprintf(stderr, "historical-p2-reconcile-tick requires a build with backend libraries\n");
     return 2;
 #endif
 }
@@ -979,6 +1033,68 @@ int main(int argc, char **argv) {
     /* Fixed self-exec resolver, no configuration or database initialization. */
     if (argc == 5 && strcmp(argv[1], "internal-catalog-resolve") == 0)
         return vr_catalog_dns_child(argv[2],argv[3],argv[4]);
+    if (argc==4 && !strcmp(argv[1],"dubbing-tick")) {
+        vr_config config;
+        vr_error error={0};
+        vr_db_pool *db=NULL;
+        bool handed_off=false;
+        bool okay=vr_config_load(&config,&error)&&vr_db_pool_open(config.database_url,1U,10U,&db,&error)&&
+            vr_dubbing_tick(db,&config,argv[2],argv[3],&handed_off,&error);
+        if (db) vr_db_pool_close(db);
+        if (!okay) {fprintf(stderr,"dubbing-tick: %s\n",error.message);return 1;}
+        puts(handed_off?"handed-off":"idle");
+        return 0;
+    }
+    if ((argc==2 || argc==4) && (!strcmp(argv[1],"render-dispatch-tick")||!strcmp(argv[1],"render-local-tick"))) {
+        vr_config config;
+        vr_error error={0};
+        vr_db_pool *db=NULL;
+        bool remote=!strcmp(argv[1],"render-dispatch-tick"),completed=false;
+        bool okay=vr_config_load(&config,&error)&&vr_db_pool_open(config.database_url,1U,10U,&db,&error)&&
+            (remote?vr_render_dispatch_tick:vr_render_local_tick)(db,&config,argc==4?argv[2]:NULL,
+                argc==4?argv[3]:NULL,&completed,&error);
+        if (db) vr_db_pool_close(db);
+        if (!okay) {fprintf(stderr,"%s: %s\n",argv[1],error.message);return 1;}
+        puts(completed?(remote?"dispatched":"rendered"):"idle");
+        return 0;
+    }
+    if ((argc==4 || (argc==5 && !strcmp(argv[4],"--overlay-band"))) && !strcmp(argv[1],"render-ass")) {
+        vr_config config;
+        vr_error error={0};
+        vr_db_pool *db=NULL;
+        char *script=NULL;
+        size_t length=0;
+        bool okay=vr_config_load(&config,&error) && vr_db_pool_open(config.database_url,1U,10U,&db,&error) &&
+            vr_render_snapshot_ass(db,&config,argv[2],argv[3],argc==5,&script,&length,&error);
+        if (db) vr_db_pool_close(db);
+        if (!okay) {fprintf(stderr,"render-ass: %s\n",error.message);return 1;}
+        okay=fwrite(script,1,length,stdout)==length && fflush(stdout)==0;
+        free(script);
+        return okay ? 0 : 1;
+    }
+    if (argc==4 && (!strcmp(argv[1],"subtitle-snapshot-tick") || !strcmp(argv[1],"subtitle-tick"))) {
+        vr_config config;
+        vr_error error={0};
+        vr_db_pool *db=NULL;
+        bool settled=false;
+        if (!vr_config_load(&config,&error)) {
+            fprintf(stderr,"subtitle recovery configuration: %s\n",error.message);
+            return 2;
+        }
+        if (config.remote_renderer_enabled || config.worker_gateway) {
+            fprintf(stderr,"subtitle recovery requires local execution\n");
+            return 2;
+        }
+        bool recover=!strcmp(argv[1],"subtitle-snapshot-tick");
+        bool okay=vr_db_pool_open(config.database_url,1U,10U,&db,&error) && (recover ?
+            vr_native_subtitle_snapshot_tick(db,config.storage_root,argv[2],argv[3],
+                                             config.job_lease_seconds,&settled,&error) :
+            vr_subtitle_external_tick(db,&config,argv[2],argv[3],&settled,&error));
+        if (db) vr_db_pool_close(db);
+        if (!okay) {fprintf(stderr,"%s: %s\n",argv[1],error.message);return 1;}
+        puts(settled ? (recover ? "settled" : "worked") : "idle");
+        return 0;
+    }
 #endif
     if (argc == 1 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage(argv[0]);
@@ -1078,6 +1194,9 @@ int main(int argc, char **argv) {
                       !strcmp(argv[1], "bili-subtitle-reconcile-tick") || !strcmp(argv[1], "bili-subtitle-reconcile-worker"))) {
         return bili_reconcile(argv[1]);
     }
+    if (strcmp(argv[1], "historical-p2-reconcile-tick") == 0 && argc == 2) {
+        return historical_p2_reconcile_tick();
+    }
     if (strcmp(argv[1], "historical-p2-tick") == 0 && argc == 2) {
         return historical_p2_tick();
     }
@@ -1163,8 +1282,39 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "download-ordinary-tick") == 0 && argc == 2) {
         return download_ordinary_tick();
     }
+    if (argc == 2 && (!strcmp(argv[1], "download-worker") || !strcmp(argv[1], "subtitle-worker") ||
+                      !strcmp(argv[1], "render-worker") || !strcmp(argv[1], "dubbing-worker"))) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_media_worker_main(!strcmp(argv[1], "dubbing-worker") ? VR_MEDIA_DUBBING :
+                                    !strcmp(argv[1], "render-worker") ? VR_MEDIA_RENDER :
+                                    !strcmp(argv[1], "subtitle-worker") ? VR_MEDIA_SUBTITLE : VR_MEDIA_DOWNLOAD);
+#else
+        (void)fprintf(stderr, "%s requires a build with backend libraries\n", argv[1]);
+        return 2;
+#endif
+    }
     if (strcmp(argv[1], "download-manual-enqueued-reuse") == 0 && argc == 4) {
         return download_manual_enqueued_reuse(argv[2],argv[3]);
+    }
+    if (argc == 2 && (!strcmp(argv[1], "publish-worker") || !strcmp(argv[1], "outbox-worker"))) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_background_worker_main(!strcmp(argv[1], "outbox-worker"));
+#else
+        (void)fprintf(stderr, "%s requires a build with backend libraries\n", argv[1]);
+        return 2;
+#endif
+    }
+    if (!strcmp(argv[1], "publish-batch-settle")) {
+        if (argc != 4) {
+            (void)fprintf(stderr, "usage: publish-batch-settle TASK_ID BATCH_ID\n");
+            return 2;
+        }
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_publish_batch_settle_main(argv[2],argv[3]);
+#else
+        (void)fprintf(stderr, "publish-batch-settle requires a build with backend libraries\n");
+        return 2;
+#endif
     }
     if (strcmp(argv[1], "download-ordinary-run") == 0 && argc == 4) {
         return download_reuse(argv[2], argv[3], false, false, true, true);

@@ -1,6 +1,7 @@
 #include "videoroll/json.h"
 
 #include "yyjson.h"
+#include "serde_number.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -1063,6 +1064,7 @@ typedef struct {
     size_t length;
     size_t capacity;
     size_t limit;
+    bool serde_numbers;
 } vr_canonical_buffer;
 
 typedef struct {
@@ -1232,6 +1234,15 @@ static bool canonical_value(vr_canonical_buffer *buffer, const yyjson_val *value
         }
         return canonical_append_byte(buffer, ']', error);
     }
+    if (buffer->serde_numbers && yyjson_is_num(value)) {
+        char number[64];
+        size_t n = vr_serde_write_number(value, number);
+        if (!n) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "unable to serialize JSON number");
+            return false;
+        }
+        return canonical_append(buffer, number, n, error);
+    }
     {
         size_t length = 0U;
         char *serialized = yyjson_val_write(value, 0U, &length);
@@ -1247,10 +1258,10 @@ static bool canonical_value(vr_canonical_buffer *buffer, const yyjson_val *value
     }
 }
 
-bool vr_json_write_canonical(const vr_json_document *document, size_t max_bytes,
-                             char **output, size_t *output_length,
-                             vr_error *error) {
-    vr_canonical_buffer buffer = {0};
+static bool write_canonical(const vr_json_document *document, size_t max_bytes,
+                            char **output, size_t *output_length, bool serde_numbers,
+                            vr_error *error) {
+    vr_canonical_buffer buffer = {.serde_numbers = serde_numbers};
     const yyjson_val *root;
     if (document == NULL || output == NULL || output_length == NULL || max_bytes == 0U ||
         document->mutable_document != NULL || document->document == NULL) {
@@ -1270,4 +1281,44 @@ bool vr_json_write_canonical(const vr_json_document *document, size_t max_bytes,
     *output_length = buffer.length;
     vr_error_clear(error);
     return true;
+}
+
+bool vr_json_write_canonical(const vr_json_document *document, size_t max_bytes,
+                             char **output, size_t *output_length, vr_error *error) {
+    return write_canonical(document, max_bytes, output, output_length, false, error);
+}
+
+/* Validate superseded keys as well. serde_json parses each member before
+ * inserting it into the last-value-wins map. */
+static bool serde_numbers(yyjson_val *value, unsigned depth) {
+    if (depth > 127U) return false;
+    if (yyjson_is_raw(value)) return vr_serde_parse_number(value);
+    size_t i, count;
+    yyjson_val *key, *item;
+    yyjson_arr_foreach(value, i, count, item) {
+        if (!serde_numbers(item, depth + 1U)) return false;
+    }
+    yyjson_obj_foreach(value, i, count, key, item) {
+        if (!serde_numbers(item, depth + 1U)) return false;
+    }
+    return true;
+}
+
+bool vr_json_canonicalize_serde(const char *input, size_t length, size_t limit,
+                                char **output, size_t *output_length, vr_error *error) {
+    if (output) *output = NULL;
+    if (output_length) *output_length = 0U;
+    if (!input || !length || length > limit || !output || !output_length) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid canonical JSON input");
+        return false;
+    }
+    vr_json_document doc = {.document = yyjson_read(input, length, YYJSON_READ_NUMBER_AS_RAW)};
+    if (!doc.document || !serde_numbers(yyjson_doc_get_root(doc.document), 0U)) {
+        yyjson_doc_free(doc.document);
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid JSON or number out of range");
+        return false;
+    }
+    bool ok = write_canonical(&doc, limit, output, output_length, true, error);
+    yyjson_doc_free(doc.document);
+    return ok;
 }

@@ -1535,9 +1535,7 @@ int vr_task_youtube_download_progress(vr_db_pool *database, const char *storage_
         " THEN regexp_replace(a.storage_key,'^.*/','') ELSE NULL END,"
         " 'error',CASE WHEN j.state='succeeded' THEN NULL ELSE j.last_error END,"
         " 'updated_at'," VR_PROGRESS_RFC3339("j.updated_at") ") END::text,"
-        " CASE WHEN j.state='succeeded' AND a.size_bytes IS NULL AND a.storage_key IS NOT NULL"
-        " THEN a.storage_key END,"
-        " (j.state='succeeded' AND a.size_bytes IS NULL AND a.storage_key IS NOT NULL)::text"
+        " CASE WHEN j.state='succeeded' AND a.size_bytes IS NULL THEN a.storage_key END"
         " FROM (SELECT 1) AS singleton LEFT JOIN latest j ON true"
         " LEFT JOIN metrics m ON true LEFT JOIN raw a ON true"
         " LEFT JOIN saved s ON true LEFT JOIN operation_inbox i"
@@ -1571,19 +1569,18 @@ int vr_task_youtube_download_progress(vr_db_pool *database, const char *storage_
         goto done;
     }
     serialized_length = strlen(serialized);
-    bool stat_needed = strcmp(vr_db_result_value(row, 0U, 2U, NULL), "true") == 0;
-    const char *storage_key = stat_needed ? vr_db_result_value(row, 0U, 1U, NULL) : NULL;
-    if (stat_needed && storage_key != NULL) {
+    const char *storage_key = vr_db_result_value(row, 0U, 1U, NULL);
+    if (storage_key != NULL) {
         uint64_t file_size = 0U;
         int descriptor = vr_storage_open_file(storage_root, storage_key, &file_size, error);
         if (descriptor < 0) goto done;
         (void)close(descriptor);
         vr_json_document *document = NULL;
-        size_t size = file_size > (uint64_t)INT64_MAX ? (size_t)INT64_MAX : (size_t)file_size;
+        int64_t size = file_size > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)file_size;
         if (!vr_json_parse(serialized, serialized_length, 2U * 1024U * 1024U,
                            &document, error) ||
-            !vr_json_object_set_i64(document, "downloaded_bytes", (int64_t)size, error) ||
-            !vr_json_object_set_i64(document, "total_bytes", (int64_t)size, error) ||
+            !vr_json_object_set_i64(document, "downloaded_bytes", size, error) ||
+            !vr_json_object_set_i64(document, "total_bytes", size, error) ||
             !vr_json_write(document, response, &serialized_length, error)) {
             vr_json_document_free(document);
             goto done;

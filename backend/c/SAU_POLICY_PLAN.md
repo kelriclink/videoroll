@@ -1,9 +1,22 @@
 # Standalone native SAU: remaining migration gates
-Scope is the original Rust standalone service, separate from orchestrator SAU
-proxy routes and the legacy Python API count. Only health, account listing and
-login session GET are implemented in this C worktree. No account/session
-mutation, browser process, credential access/decryption, external requests,
-or live flags are enabled by this change.
+This plan covers the original Rust standalone SAU service. The C listener
+serves health, account listing and login session reads. Login cancellation,
+recheck admission, login admission and publication admission have separate
+opt-in paths.
+`VIDEOROLL_C_SAU_EXTERNAL_LOGIN=true`, off by default, admits sessions on a
+loopback or Unix listener with canonical ingress. It requires the existing
+Rust login and checker workers on the same database and a matching
+`SOCIAL_LOGIN_BROWSER_URL` if configured. The starting receipt confirms
+transactional admission. Rust still owns browser execution and recovery.
+`VIDEOROLL_C_SAU_EXTERNAL_PUBLISHER=true`, off by default, admits native
+publish jobs via the existing database contract on a loopback or Unix listener.
+The original Rust process still owns publication execution, browser access and
+recovery. The legacy browser outbox remains unsupported. The separate API import
+proxy uses `VIDEOROLL_C_SAU_IMPORT_PROXY=true`, off by default, to forward
+canonical multipart requests to the configured SAU owner. Standalone import
+can use `VIDEOROLL_C_SAU_NATIVE_IMPORT=true` with the external Rust checker for
+the supported canonical JSON subset. Browser execution, unsupported number
+formats and account deletion remain open. See the C README for restrictions.
 
 ## Source/behaviour and isolated acceptance map
 
@@ -87,7 +100,7 @@ real credential payload; the test-only parser does not promise secure
 zeroization of parser allocations.
 
 
-## Dormant canonical equality subset (not an import implementation)
+## Canonical equality subset used by opt-in import
 
 Original import uses `format!("dbplain:v1:{}", canonical(...))` and, while
 account row locked, compares the full stored string only for active queued
@@ -95,8 +108,8 @@ account plus a pending operation. Equal bytes alone never authorize reuse
 or mutation. Rust serde_json Value serializes nested objects in UTF-8 key
 order, last decoded duplicate wins, arrays retain order, absent root
 origins becomes [], and strings use exact compact escapes. Verified
-`serde_json` 1.0.154 (zmij floating formatter). The new C test-only canonical
-helper emits into a fixed 2 MiB scratch buffer, parses at most 1 MiB with
+`serde_json` 1.0.154 (zmij floating formatter). The C canonical encoder
+emits into a fixed 2 MiB scratch buffer, parses at most 1 MiB with
 a bounded yyjson pool (max16 MiB), rejects 128 open containers, sorts
 decoded key bytes with original index tie-break, serializes only the
 last occurrence, inserts missing root origins, and preserves arrays and
@@ -106,8 +119,9 @@ including overwritten duplicate values. Exact integer subset is
 are explicitly UNSUPPORTED, never a digest/equality result. Rust -0
 serializes as -0.0 and out-of-integer-range numbers can be rounded to
 float; do not silently use yyjson/Ryu syntax as a substitute for pinned
-serde_json parsing and zmij output. Floating cookie expiry is common, so
-this conservative subset **cannot activate import or dedupe**.
+serde_json parsing and zmij output. Floating cookie expiry is common. Keep
+those exports on the original Rust import path until the C parser and
+formatter reproduce the same canonical bytes.
 
 C compares the full two canonical byte buffers (constant-time comparison
 when lengths match), not hashes. The fingerprint function exists solely
@@ -117,11 +131,11 @@ free; no credential/key/normalized bytes are printed by C; no actual
 account data used. Rust oracle receives synthetic bytes only, its
 canonical output is captured privately in the test process and hashed
 there, not logged. No promise of process-wide zeroization or OS paging
-control; the future production credential workflow requires separate
+control; verification of real credential handling requires separate
 memory/lifetime review. Caller-owned input clearing remains the caller's
-responsibility. Output and memory bounds are fail-closed. No actual DB
-reads, comparisons, credential decryption, multipart, filesystem state,
-browser or external service.
+responsibility. Output and memory bounds are fail-closed. The differential
+tests exercise the encoder alone, with no database, multipart input,
+filesystem state, browser or external service.
 
 `sau_canonical_policy_differential.py` compared 121 exact supported
 synthetic digest/length vectors against the original canonical function;
@@ -130,7 +144,8 @@ synthetic digest/length vectors against the original canonical function;
 arrays/many duplicates, nested ordering, UTF-8/escapes, integer extrema,
 default origins and deterministic randomized trees were included.
 Standalone C build and ASan/UBSan/leak tests verify this test-only target.
-Required next before import: exact numeric parser/formatter parity including
-f64 boundaries, canonical output authorization and lifetime, multipart and
-account ownership/transaction gates, actual synthetic runtime acceptance and
-raw admission blocker. Route statuses and runtime flags unchanged.
+The opt-in standalone import wires this subset to a multipart handler and
+account transaction. Full parity still requires exact number parsing and
+formatting, including f64 boundaries, and isolated verification of the
+complete HTTP-to-worker flow. The independent raw ingress issue remains
+open for account deletion.

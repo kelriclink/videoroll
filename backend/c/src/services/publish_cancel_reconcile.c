@@ -3,6 +3,7 @@
 #include "videoroll/agent_verification.h"
 #include "publish_batch_reconcile_internal.h"
 #include "sau_receipt_attest_internal.h"
+#include "sau_receipt_reconcile.h"
 #include <yyjson.h>
 #include <stdint.h>
 #include <limits.h>
@@ -212,7 +213,13 @@ bool vr_publish_batch_settle_parent(vr_db_transaction *tx, const char *task,
     if (state == ACTIVE) return conflict(error, "expected terminal publish batch state");
     return settle_parent(tx, task, batch, request, state, error);
 }
-/* The new SAU entry is deliberately not a normal production transaction
+
+bool vr_publish_sau_receipt_reconcile(vr_db_transaction *tx, const char *task,
+                                      const char *batch, vr_error *error) {
+    return vr_publish_batch_reconcile_native(tx, task, batch, error);
+}
+
+/* The draft SAU worker entry is deliberately not a normal production transaction
  * API. B106 already owns the synthetic marker, Task and native ledgers.
  * The separate fixture gate + namespace + socket/marker are rechecked here
  * before any additional read or write, and normal B80 uses reconcile(true)

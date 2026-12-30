@@ -1,8 +1,10 @@
+#include "social_publish_v1.h"
 #include "videoroll/manual_publish_guard.h"
 #include "videoroll/agent_verification.h"
 #include "videoroll/publish_meta.h"
 #include "videoroll/publish_all_guard.h"
 #include "videoroll/bilibili_direct.h"
+#include "videoroll/bilibili_direct_enqueue.h"
 #include "videoroll/storage.h"
 #include "videoroll/json.h"
 #include <yyjson.h>
@@ -81,15 +83,17 @@ static bool bounded_object(yyjson_val *v,size_t max,bool nonempty){
  * target job and batch ID. Reuse the already-qualified durable receipt,
  * never fabricate new intent or invoke media/account/review/provider. */
 static int single_mixed_replay(vr_db_pool *db,const vr_config *cfg,const char *task,
-    yyjson_val *const v[FIELDS],const char *platform,const char *account,
+    const char *platform,const char *account,
     const char *original,size_t original_n,const atomic_bool *cancel,
     char **response,vr_error *err){
     if(!response)return fail(err,501,"native social publication admission is not migrated");
-    if(!vr_publish_mixed_value_qualified(original,original_n))
-        return fail(err,501,"mixed receipt numeric fingerprint is not qualified");
+    /* Reproject from original tokens. Reprinting an already-parsed double
+     * can lose -0 or change the significand seen by the mixed guard. */
+    yyjson_doc *tokens=yyjson_read(original,original_n,YYJSON_READ_NUMBER_AS_RAW);
+    yyjson_val *v[FIELDS]={0};
     yyjson_mut_doc *d=yyjson_mut_doc_new(NULL),*out=NULL;yyjson_doc *batch_doc=NULL;
     char *body=NULL,*batch=NULL;int status=500;bool plain=false;
-    if(!d)goto done;
+    if(!d||!tokens||!fields(yyjson_doc_get_root(tokens),v))goto done;
     yyjson_mut_val *root=yyjson_mut_obj(d),*ps=yyjson_mut_arr(d),*a=yyjson_mut_obj(d),
         *m=yyjson_mut_obj(d),*o=yyjson_mut_obj(d);
     if(!root||!ps||!a||!m||!o||!yyjson_mut_arr_add_str(d,ps,platform)||
@@ -105,7 +109,7 @@ static int single_mixed_replay(vr_db_pool *db,const vr_config *cfg,const char *t
     status=vr_publish_all_guard(db,cfg,task,body,n,cancel,&batch,&plain,err);
     if(status!=200)goto done;
     status=500;if(!batch||(cancel&&atomic_load(cancel)))goto done;
-    batch_doc=yyjson_read(batch,strlen(batch),0);if(!batch_doc)goto done;
+    batch_doc=yyjson_read(batch,strlen(batch),YYJSON_READ_NUMBER_AS_RAW);if(!batch_doc)goto done;
     yyjson_val *batch_root=yyjson_doc_get_root(batch_doc),*results=yyjson_obj_get(batch_root,"results"),
         *job=yyjson_obj_get(results,platform),*id=yyjson_obj_get(batch_root,"batch_id");
     /* Only actual single-target durable row. The shared receipt validates
@@ -129,6 +133,7 @@ static int single_mixed_replay(vr_db_pool *db,const vr_config *cfg,const char *t
 done:
     if(status!=200){free(*response);*response=NULL;}
     free(body);free(batch);yyjson_doc_free(batch_doc);yyjson_mut_doc_free(d);yyjson_mut_doc_free(out);
+    yyjson_doc_free(tokens);
     return status;
 }
 static int social(vr_db_pool *db,const vr_config *cfg,const char *task,yyjson_val *const v[FIELDS],bool bad_source,
@@ -146,7 +151,7 @@ static int social(vr_db_pool *db,const vr_config *cfg,const char *task,yyjson_va
     if(!bounded_object(v[META],META_LIMIT,true))return fail(err,400,"SAU metadata must be a nonempty JSON object <=64 KiB");
     if(present(v[OPTIONS])&&!bounded_object(v[OPTIONS],16U*1024U,false))return fail(err,400,"SAU platform options must be JSON object <=16 KiB");
     if(env_true("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY")&&env_true("VIDEOROLL_V2_ENABLE_NATIVE_MIXED_PUBLISH")&&env_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH")){
-        *prefixed=true;return single_mixed_replay(db,cfg,task,v,platform,id,original,original_n,cancel,response,err);
+        *prefixed=true;return single_mixed_replay(db,cfg,task,platform,id,original,original_n,cancel,response,err);
     }
     if(bad_source)return fail(err,409,"SAU publication requires authorized and active source");
     if(!cfg->social_publish_allowed||!cfg->social_publisher_url||!cfg->legacy_internal_secret||
@@ -155,8 +160,13 @@ static int social(vr_db_pool *db,const vr_config *cfg,const char *task,yyjson_va
     vr_db_result *r=NULL;
     if(!query(db,"SELECT COALESCE((SELECT value_json->$1::text='true'::jsonb FROM app_settings WHERE key='publish.platforms'),false)",1,&platform,&r,err))return 500;
     bool enabled=col_eq(r,0,"t");vr_db_result_free(r);
-    return enabled?fail(err,501,"native social publication admission is not migrated"):
-        fail(err,409,"SAU platform disabled or not configured in native V2");
+    if(!enabled)return fail(err,409,"SAU platform disabled or not configured in native V2");
+    if(!response)return fail(err,501,"native social publication admission requires a response");
+    if(!vr_publish_mixed_value_qualified(original,original_n))
+        return fail(err,501,"SAU request cannot be fingerprinted safely");
+    int status=vr_social_publish_v1(db,cfg,task,platform,id,v[VIDEO],v[COVER],v[META],v[OPTIONS],cancel,response,err);
+    *prefixed=true;
+    return status;
 }
 /* Original on-disk metadata first, earlier JSONB snapshot only if absent.
  * Fixed task UUID path and bounded no-follow regular file read. */
@@ -190,12 +200,13 @@ static yyjson_mut_val *ref(yyjson_mut_doc *d,const char *s,size_t n){
        !yyjson_mut_obj_add_val(d,r,"key",yyjson_mut_strncpy(d,s,n)))return NULL;
     return r;
 }
-static int media_plan(yyjson_val *const v[FIELDS],const char *key,size_t key_len,
-                      const char *mode,size_t mode_len,vr_error *err){
-    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);char *raw=NULL,*plan=NULL,*canonical=NULL;size_t n=0,canonical_n=0;
+static bool bili_request(yyjson_val *const v[FIELDS],const char *task,const char *account,
+    const char *key,size_t key_len,const char *mode,size_t mode_len,yyjson_val *meta,
+    char **body,size_t *length,vr_error *err){
+    yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);char *raw=NULL;size_t n=0;
     vr_json_document *doc=NULL;
-    int status=500;
-    if(!d)return status;
+    bool ok=false;
+    if(!d)return false;
     yyjson_mut_val *r=yyjson_mut_obj(d),*video=ref(d,key,key_len);
     if(!r||!video||!yyjson_mut_obj_add_val(d,r,"video",video)||
        !yyjson_mut_obj_add_val(d,r,"typeid_mode",yyjson_mut_strncpy(d,mode,mode_len)))goto done;
@@ -204,20 +215,24 @@ static int media_plan(yyjson_val *const v[FIELDS],const char *key,size_t key_len
         yyjson_mut_val *cover=ref(d,yyjson_get_str(v[COVER]),yyjson_get_len(v[COVER]));
         if(!cover||!yyjson_mut_obj_add_val(d,r,"cover",cover))goto done;
     }
+    if(task&&(!yyjson_mut_obj_add_str(d,r,"task_id",task)||
+       (account&&!yyjson_mut_obj_add_str(d,r,"account_id",account))||
+       !yyjson_mut_obj_add_val(d,r,"meta",yyjson_val_mut_copy(d,meta))))goto done;
     yyjson_mut_doc_set_root(d,r);raw=yyjson_mut_write(d,0,&n);if(!raw)goto done;
-    if(!vr_json_parse(raw,n,BODY_LIMIT,&doc,err)||
-       !vr_json_write_canonical(doc,BODY_LIMIT,&canonical,&canonical_n,err))goto done;
-    status=vr_bilibili_direct_media_plan(canonical,canonical_n,&plan,err);
-    if(status==422)status=fail(err,400,"invalid Bilibili task publish fields");
+    /* Rust constructs the task action from Value, so duplicate keys inside
+     * provided media or metadata use the final value before DTO decoding. */
+    ok=vr_json_parse(raw,n,BODY_LIMIT,&doc,err)&&
+        vr_json_write_canonical(doc,BODY_LIMIT,body,length,err);
 done:
-    free(raw);free(plan);free(canonical);vr_json_document_free(doc);yyjson_mut_doc_free(d);return status;
+    free(raw);vr_json_document_free(doc);yyjson_mut_doc_free(d);return ok;
 }
 int vr_manual_publish_action(vr_db_pool *db,const vr_config *cfg,const char *id,
     const char *body,size_t length,const atomic_bool *cancel,char **response,bool *plain_error,vr_error *err){
     if(response)*response=NULL;
     *plain_error=false;vr_error_clear(err);
     yyjson_doc *request=NULL,*saved_doc=NULL,*normalized_doc=NULL;
-    char *raw_meta=NULL,*normalized=NULL,*asset=NULL;size_t asset_len=0;
+    char *raw_meta=NULL,*normalized=NULL,*asset=NULL,*direct_body=NULL;
+    size_t asset_len=0,direct_length=0;
     vr_db_result *r=NULL;
     int status=500;
     if(!body||!length||length>BODY_LIMIT||!depth_ok(body,length)||!(request=yyjson_read(body,length,0))){
@@ -238,7 +253,8 @@ int vr_manual_publish_action(vr_db_pool *db,const vr_config *cfg,const char *id,
     vr_db_result_free(r);r=NULL;
     if(v[PLATFORM]&&!yyjson_equals_str(v[PLATFORM],"bilibili")){
         bool prefixed=false;status=social(db,cfg,id,v,bad_source,body,length,cancel,response,&prefixed,err);
-        if(prefixed)goto done;goto prefix;
+        if(prefixed)goto done;
+        goto prefix;
     }
     if(yyjson_get_bool(v[SKIP])||yyjson_get_bool(v[FORCE])){
         status=fail(err,400,"review bypass and forced Bilibili retry are not supported; reconcile first");goto prefix;
@@ -295,12 +311,24 @@ int vr_manual_publish_action(vr_db_pool *db,const vr_config *cfg,const char *id,
     }
     char account[37];
     if(present(v[ACCOUNT])&&!uuid(v[ACCOUNT],account)){status=fail(err,400,"invalid Bilibili task publish fields");goto prefix;}
-    /* A saved-only draft has not been normalized against the direct
-     * ArchiveMeta contract by this guard; do not move later checks ahead. */
-    if(!normalized_doc){status=fail(err,501,"native publication admission is not migrated");goto done;}
+    if(!response&&!normalized_doc){status=fail(err,501,"native publication admission is not migrated");goto done;}
     const char *key=asset?asset:yyjson_get_str(v[VIDEO]);size_t key_len=asset?asset_len:yyjson_get_len(v[VIDEO]);
     const char *mode=mode_value?yyjson_get_str(mode_value):"meta";size_t mode_len=mode_value?yyjson_get_len(mode_value):4U;
-    status=media_plan(v,key,key_len,mode,mode_len,err);if(status!=200)goto prefix;
+    yyjson_val *meta=yyjson_doc_get_root(saved_doc?saved_doc:normalized_doc);
+    if(!bili_request(v,response?id:NULL,present(v[ACCOUNT])?account:NULL,key,key_len,mode,mode_len,meta,
+                     &direct_body,&direct_length,err)){status=500;goto done;}
+    if(response){
+        status=vr_bili_task_enqueue_v1(db,cfg,direct_body,direct_length,cancel,response,err);
+        goto done;
+    }
+
+    /* publish_all uses this read-only guard to project preflight errors.
+     * Keep credential and admission work exclusive to the task action. */
+    char *plan=NULL;
+    status=vr_bilibili_direct_media_plan(direct_body,direct_length,&plan,err);
+    free(plan);
+    if(status==422)status=fail(err,400,"invalid Bilibili task publish fields");
+    if(status!=200)goto prefix;
     if(present(v[ACCOUNT])){
         const char *params[]={account};
         if(!query(db,"SELECT platform::text,is_active,octet_length(secrets_encrypted) BETWEEN 1 AND 16384 FROM accounts WHERE id=$1::uuid",1,params,&r,err)){status=500;goto done;}
@@ -320,12 +348,11 @@ prefix:
 done:
     if(status==500)vr_error_set(err,VR_ERROR_INTERNAL,"internal server error");
     vr_db_result_free(r);yyjson_doc_free(request);yyjson_doc_free(saved_doc);yyjson_doc_free(normalized_doc);
-    free(raw_meta);free(normalized);free(asset);
+    free(raw_meta);free(normalized);free(asset);free(direct_body);
     return status;
 }
 
-/* Existing errors-only batch path remains incapable of returning a
- * fabricated success. The public single action owns its response buffer. */
+/* Preflight-only entry point. The public single action owns its response buffer. */
 int vr_manual_publish_guard(vr_db_pool *db,const vr_config *cfg,const char *id,
     const char *body,size_t length,const atomic_bool *cancel,bool *plain_error,vr_error *err){
     return vr_manual_publish_action(db,cfg,id,body,length,cancel,NULL,plain_error,err);

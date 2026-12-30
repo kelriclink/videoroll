@@ -1,4 +1,5 @@
 #include "videoroll/subtitle_readability.h"
+#include "videoroll/translation_glossary.h"
 #include "readability_unicode_table.h"
 #include "yyjson.h"
 #include <stdbool.h>
@@ -6,6 +7,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unicode/ucasemap.h>
 #include <unicode/utf8.h>
 #define INPUT_MAX (8U*1024U*1024U)
 #define OUTPUT_MAX (32U*1024U*1024U)
@@ -62,8 +64,12 @@ static bool qualify(yyjson_val *v,unsigned int depth,size_t *nodes){
     else{yyjson_arr_foreach(v,i,n,item){if(!qualify(item,depth+1U,nodes))return false;}}
     return true;
 }
-static bool u64(yyjson_val *v,uint64_t *out){number x;if(!read_number(v,&x)||x.negative||x.decimal)return false;*out=x.magnitude;return true;}
+static bool u64(yyjson_val *v,uint64_t *out){
+    if(yyjson_is_uint(v)){*out=yyjson_get_uint(v);return true;}
+    number x;if(!read_number(v,&x)||x.negative||x.decimal)return false;*out=x.magnitude;return true;
+}
 static bool real(yyjson_val *v,double *out){
+    if(yyjson_is_num(v)){*out=yyjson_get_num(v);return isfinite(*out);}
     number x;if(!read_number(v,&x))return false;
     double d=(double)x.magnitude/(double)x.denominator;*out=x.negative?-d:d;return true;
 }
@@ -393,10 +399,220 @@ static int optimize(cue *cues,size_t n,bool bilingual,profile p,yyjson_mut_doc *
 done:
     for(size_t i=0;i<count;++i){free(source[i].owned);free(source[i].aux_owned);}
     free(source);
-    if(status==503)return fail(e,503,"synthetic readability outside qualified bounds");
+    if(status==503)return fail(e,503,"subtitle readability exceeds safe bounds");
     if(status==500)return fail(e,500,"unable to allocate readability projection");
     return status;
 }
+static double percentile(double *v,size_t n,double p){
+    if(!n)return 0.0;
+    double x=p*(double)(n-1U);size_t lo=(size_t)floor(x),hi=lo+1U<n?lo+1U:lo;
+    double f=x-(double)lo;
+    return v[lo]*(1.0-f)+v[hi]*f;
+}
+static double round3(double x){return round(x*1000.0)/1000.0;}
+
+typedef struct {yyjson_mut_val *rows;size_t warnings,errors;} report_issues;
+static bool issue(yyjson_mut_doc *doc,report_issues *issues,size_t idx,const char *name,
+                  bool error,double value,bool integer){
+    if(error)++issues->errors;else ++issues->warnings;
+    if(yyjson_mut_arr_size(issues->rows)>=200U)return true;
+    yyjson_mut_val *row=yyjson_mut_obj(doc);
+    return row&&yyjson_mut_arr_append(issues->rows,row)&&yyjson_mut_obj_add_uint(doc,row,"idx",idx)&&
+        yyjson_mut_obj_add_strcpy(doc,row,"type",name)&&
+        yyjson_mut_obj_add_strcpy(doc,row,"severity",error?"error":"warning")&&
+        (integer?yyjson_mut_obj_add_uint(doc,row,"value",(uint64_t)value):
+                 yyjson_mut_obj_add_real(doc,row,"value",value));
+}
+
+static bool lower_clean(span text,UCaseMap *casemap,buffer *out,work *w){
+    buffer clean_text={0};
+    if(!clean(text,&clean_text,w)){free(clean_text.s);return false;}
+    if(!clean_text.n){free(clean_text.s);return true;}
+    UErrorCode err=U_ZERO_ERROR;
+    int32_t need=ucasemap_utf8ToLower(casemap,NULL,0,clean_text.s,(int32_t)clean_text.n,&err);
+    if(need<=0||need>INT32_MAX-1||(err!=U_BUFFER_OVERFLOW_ERROR&&U_FAILURE(err))||!charge(w,(size_t)need)){
+        free(clean_text.s);return false;
+    }
+    out->s=malloc((size_t)need+1);
+    err=U_ZERO_ERROR;
+    if(out->s)out->n=(size_t)ucasemap_utf8ToLower(casemap,out->s,need+1,clean_text.s,(int32_t)clean_text.n,&err);
+    free(clean_text.s);return out->s&&U_SUCCESS(err);
+}
+
+static bool comparable(span a,span b,UCaseMap *casemap,work *w,bool *identical){
+    if(same(a,b)){*identical=reading(a)>0;return true;}
+    buffer left={0},right={0};
+    bool ok=lower_clean(a,casemap,&left,w)&&lower_clean(b,casemap,&right,w);
+    *identical=ok&&left.n&&left.n==right.n&&!memcmp(left.s,right.s,left.n);
+    free(left.s);free(right.s);return ok;
+}
+
+static bool term_issue(yyjson_mut_doc *d,report_issues *issues,size_t idx,span source,span target){
+    ++issues->warnings;
+    if(yyjson_mut_arr_size(issues->rows)>=200U)return true;
+    if(source.n>INT32_MAX||target.n>INT32_MAX)return false;
+    int32_t sn=0,tn=0;
+    U8_FWD_N((const uint8_t *)source.s,sn,(int32_t)source.n,160);
+    U8_FWD_N((const uint8_t *)target.s,tn,(int32_t)target.n,160);
+    yyjson_mut_val *row=yyjson_mut_obj(d);
+    return row&&yyjson_mut_arr_append(issues->rows,row)&&yyjson_mut_obj_add_uint(d,row,"idx",idx)&&
+        yyjson_mut_obj_add_str(d,row,"type","terminology_inconsistent")&&yyjson_mut_obj_add_str(d,row,"severity","warning")&&
+        yyjson_mut_obj_add_strncpy(d,row,"source",source.s,(size_t)sn)&&
+        yyjson_mut_obj_add_strncpy(d,row,"expected",target.s,(size_t)tn);
+}
+
+static yyjson_mut_val *quality_report(yyjson_mut_doc *doc,const cue *source,size_t n,
+    const cue *translated,size_t tn,yyjson_val *memory,yyjson_mut_val *display,profile p,work *w,vr_error *error){
+    size_t count=yyjson_mut_arr_size(display),capacity=count>n?count:n;
+    double *rates=malloc((capacity?capacity:1U)*sizeof(*rates));
+    double *durations=malloc((count?count:1U)*sizeof(*durations));
+    yyjson_mut_val *report=NULL;
+    report_issues issues={.rows=yyjson_mut_arr(doc)};
+    UErrorCode status=U_ZERO_ERROR;
+    UCaseMap *casemap=source==translated?NULL:ucasemap_open("",0,&status);
+    if(!rates||!durations||!issues.rows||U_FAILURE(status))goto done;
+    size_t high=0,short_count=0,tight=0,overlap=0,identical=0,missing=0,i,max;
+    double max_rate=0;
+    yyjson_mut_val *row;
+    yyjson_mut_arr_foreach(display,i,max,row){
+        yyjson_mut_val *v=yyjson_mut_obj_get(row,"text");
+        span text={yyjson_mut_get_str(v),yyjson_mut_get_len(v)};
+        uint64_t start=yyjson_mut_get_uint(yyjson_mut_obj_get(row,"start_ms"));
+        uint64_t end=yyjson_mut_get_uint(yyjson_mut_obj_get(row,"end_ms"));
+        double rate=cps(text,start,end),duration=(double)(end-start)/1000.0;
+        rates[i]=rate;durations[i]=duration;max_rate=fmax(max_rate,rate);
+        if(rate>p.target_cps*1.15){++high;if(!issue(doc,&issues,i+1U,"high_cps",false,round2(rate),false))goto done;}
+        if(duration<0.65){++short_count;if(!issue(doc,&issues,i+1U,"short_display",false,round3(duration),false))goto done;}
+        size_t lines=0,at=0;double widest=0;
+        while(at<text.n){
+            const char *next=memchr(text.s+at,'\n',text.n-at);
+            size_t end_line=next?(size_t)(next-text.s):text.n;
+            widest=fmax(widest,text_width((span){text.s+at,end_line-at}));
+            ++lines;at=end_line+1U;
+        }
+        if(lines>2U&&!issue(doc,&issues,i+1U,"too_many_lines",false,(double)lines,true))goto done;
+        if(widest>p.max_width*1.15&&!issue(doc,&issues,i+1U,"line_too_wide",false,round2(widest),false))goto done;
+    }
+    uint64_t prior_end=0;
+    yyjson_mut_arr_foreach(display,i,max,row){
+        uint64_t start=yyjson_mut_get_uint(yyjson_mut_obj_get(row,"start_ms"));
+        double gap=((double)start-(double)prior_end)/1000.0;
+        if(i&&gap< -0.01){++overlap;if(!issue(doc,&issues,i+1U,"timeline_overlap",true,round3(gap),false))goto done;}
+        else if(i&&gap>=0.0&&gap<0.05)++tight;
+        prior_end=yyjson_mut_get_uint(yyjson_mut_obj_get(row,"end_ms"));
+    }
+    qsort(rates,count,sizeof(*rates),doubles_cmp);
+    qsort(durations,count,sizeof(*durations),doubles_cmp);
+    yyjson_mut_val *metrics=yyjson_mut_obj(doc),*adaptive=yyjson_mut_obj(doc),*scene=yyjson_mut_obj(doc),
+        *context=yyjson_mut_obj(doc),*readability=project_profile(doc,p);
+    if(!metrics||!adaptive||!scene||!context||!readability||
+       !yyjson_mut_obj_add_real(doc,metrics,"cps_p50",round2(percentile(rates,count,0.5)))||
+       !yyjson_mut_obj_add_real(doc,metrics,"cps_p95",round2(percentile(rates,count,0.95)))||
+       !yyjson_mut_obj_add_real(doc,metrics,"cps_max",round2(max_rate))||
+       !yyjson_mut_obj_add_real(doc,metrics,"duration_p50",round3(percentile(durations,count,0.5)))||
+       !yyjson_mut_obj_add_uint(doc,metrics,"short_display_count",short_count)||
+       !yyjson_mut_obj_add_uint(doc,metrics,"high_cps_count",high)||
+       !yyjson_mut_obj_add_uint(doc,metrics,"overlap_count",overlap)||
+       !yyjson_mut_obj_add_uint(doc,metrics,"tight_gap_count",tight))goto done;
+    size_t gaps=0;
+    yyjson_val *terms=yyjson_obj_get(memory,"terminology");
+    for(i=0;i<n;++i){
+        if(n==tn){
+            bool same_text=false;
+            if(!comparable(source[i].text,translated[i].text,casemap,w,&same_text))goto done;
+            if(same_text)++identical;
+            size_t j,total;yyjson_val *term;
+            yyjson_arr_foreach(terms,j,total,term){
+                if(j>=64)break;
+                span from=string(yyjson_obj_get(term,"source")),to=string(yyjson_obj_get(term,"target"));
+                if(!from.n||!to.n)continue;
+                if(!charge(w,source[i].text.n+translated[i].text.n+from.n+to.n))goto done;
+                bool in_source=false,in_target=false;
+                if(!vr_translation_mentions(source[i].text.s,source[i].text.n,from.s,from.n,&in_source,error))goto done;
+                if(in_source){
+                    if(!vr_translation_mentions(translated[i].text.s,translated[i].text.n,to.s,to.n,&in_target,error))goto done;
+                    if(!in_target){++missing;if(!term_issue(doc,&issues,i+1,from,to))goto done;}
+                }
+            }
+        }
+        if(i){double gap=(double)sub64(source[i].start,source[i-1U].end)/1000.0;
+            if(gap>=0.08&&gap<=8.0)rates[gaps++]=gap;}
+    }
+    double soft=1.2,hard=2.5;
+    if(gaps>=4U){
+        qsort(rates,gaps,sizeof(*rates),doubles_cmp);
+        soft=fmin(fmax(percentile(rates,gaps,0.75),0.7),1.6);
+        hard=fmax(soft+0.75,fmin(fmax(percentile(rates,gaps,0.9)*1.35,2.0),4.0));
+    }
+    yyjson_mut_val *value=yyjson_mut_obj(doc);
+    size_t penalty=issues.errors*12U+issues.warnings*2U;
+    if(value&&yyjson_mut_obj_add_uint(doc,value,"version",1)&&
+       yyjson_mut_obj_add_uint(doc,value,"score",penalty<100U?100U-penalty:0U)&&
+       yyjson_mut_obj_add_uint(doc,value,"segment_count",count)&&
+       yyjson_mut_obj_add_uint(doc,value,"source_segment_count",n)&&
+       yyjson_mut_obj_add_uint(doc,value,"translation_segment_count",tn)&&
+       yyjson_mut_obj_add_uint(doc,metrics,"identical_source_target_count",identical)&&
+       yyjson_mut_obj_add_uint(doc,metrics,"terminology_inconsistent_count",missing)&&
+       yyjson_mut_obj_add_val(doc,value,"metrics",metrics)&&
+       yyjson_mut_obj_add_real(doc,scene,"soft_gap_seconds",round3(soft))&&
+       yyjson_mut_obj_add_real(doc,scene,"hard_gap_seconds",round3(hard))&&
+       yyjson_mut_obj_add_val(doc,adaptive,"readability",readability)&&
+       yyjson_mut_obj_add_val(doc,adaptive,"scene",scene)&&
+       yyjson_mut_obj_add_val(doc,value,"adaptive_profile",adaptive)&&
+       yyjson_mut_obj_add_uint(doc,context,"characters",yyjson_arr_size(yyjson_obj_get(memory,"characters")))&&
+       yyjson_mut_obj_add_uint(doc,context,"terminology",yyjson_arr_size(terms))&&
+       yyjson_mut_obj_add_uint(doc,context,"ambiguities",yyjson_arr_size(yyjson_obj_get(memory,"ambiguities")))&&
+       yyjson_mut_obj_add_val(doc,value,"context",context)&&yyjson_mut_obj_add_val(doc,value,"issues",issues.rows))report=value;
+done:
+    ucasemap_close(casemap);free(rates);free(durations);return report;
+}
+
+bool vr_subtitle_readability_display(yyjson_val *original,yyjson_val *rows,yyjson_val *memory,const char *lang,bool bilingual,
+                                    yyjson_doc **out,vr_error *error){
+    *out=NULL;
+    bool cjk=false;
+    if(!yyjson_is_arr(rows)||yyjson_arr_size(rows)>MAX_INPUT_CUES||!yyjson_is_arr(original)||
+       yyjson_arr_size(original)>MAX_INPUT_CUES||!lang||
+       !language((span){lang,strlen(lang)},&cjk)){
+        fail(error,503,"subtitle readability input exceeds safe bounds");return false;
+    }
+    size_t count=yyjson_arr_size(rows),source_count=yyjson_arr_size(original),i,max,length=0;
+    cue *translated=calloc(count?count:1U,sizeof(*translated));
+    cue *source=original==rows?translated:calloc(source_count?source_count:1U,sizeof(*source));
+    yyjson_mut_doc *doc=yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root=NULL;
+    char *bytes=NULL;
+    yyjson_val *row;
+    work w={WORK_MAX,200};profile p;
+    if(!source||!translated||!doc)goto allocation;
+    yyjson_arr_foreach(rows,i,max,row){
+        if(!typed_cue(row,&translated[i])){fail(error,400,"invalid subtitle readability cue");goto done;}
+        translated[i].ordinal=i;
+    }
+    if(source!=translated){
+        yyjson_arr_foreach(original,i,max,row){
+            if(!typed_cue(row,&source[i])){fail(error,400,"invalid original subtitle cue");goto done;}
+        }
+    }
+    if(!derive_profile(translated,count,cjk,&p,&w)){fail(error,w.status,"could not derive subtitle readability profile");goto done;}
+    if(optimize(translated,count,bilingual,p,doc,&root,&w,error)!=200)goto done;
+    yyjson_mut_val *quality=quality_report(doc,source,source_count,translated,count,memory,
+        yyjson_mut_obj_get(root,"display"),p,&w,error);
+    if(!quality||!yyjson_mut_obj_add_val(doc,root,"quality",quality)){
+        if(error->code==VR_ERROR_NONE)fail(error,w.status==503?503:500,"could not produce subtitle quality report");
+        goto done;
+    }
+    yyjson_mut_doc_set_root(doc,root);
+    bytes=yyjson_mut_write(doc,0,&length);
+    *out=bytes?yyjson_read(bytes,length,0):NULL;
+    if(*out)goto done;
+allocation:
+    fail(error,500,"could not allocate subtitle readability report");
+done:
+    free(bytes);if(source!=translated)free(source);free(translated);yyjson_mut_doc_free(doc);
+    return *out!=NULL;
+}
+
 static int core(yyjson_val *root,span op,yyjson_mut_doc *d,yyjson_mut_val **body,vr_error *e){
     yyjson_val *rows=last(root,"cues");bool cjk=false;
     if(!yyjson_is_arr(rows)||yyjson_arr_size(rows)>MAX_INPUT_CUES||!language(string(last(root,"lang")),&cjk))

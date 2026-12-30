@@ -5,10 +5,8 @@
 #include "videoroll/db.h"
 #include "videoroll/desktop_grants_policy.h"
 
-/* No live ingress is qualified. Only the isolated fixture can explicitly
- * enable this service; production integration requires a new reviewed gate.
- * These facts must be established by the caller's trusted boundary, NEVER
- * parsed from request headers/body or configuration/environment toggles. */
+/* Gate for isolated fixture callers only. No ordinary HTTP adapter can
+ * enable this gate from request input. */
 typedef enum {
     VR_DESKTOP_GRANTS_DISABLED = 0,
     VR_DESKTOP_GRANTS_ISOLATED_FIXTURE
@@ -32,9 +30,7 @@ typedef struct {
     unsigned reconnect_limit;
 } vr_desktop_grants_reply;
 
-/* Optional header-phase preflight for a future trusted transport. It must
- * precede any body intake; issue re-authenticates before parsing the body.
- * No production HTTP registration or authority provider exists yet. */
+/* Header-phase preflight for the isolated transport. */
 unsigned vr_desktop_grants_preflight(vr_db_pool *db, const char *legacy_secret,
     const vr_desktop_grants_gate *gate, const vr_desktop_span *cookies,
     size_t cookie_count);
@@ -60,6 +56,23 @@ unsigned vr_desktop_grants_authorize_guarded(vr_db_pool *,const char *,
 /* Call after consuming the response, even on failure. Token is returned only
  * by successful issuance; never log or persist the plaintext token. */
 void vr_desktop_grants_reply_clear(vr_desktop_grants_reply *reply);
+
+/* V1 service entry points for authenticated HTTP adapters. Pass complete
+ * Cookie fields in receive order, without joining repeats. Preflight can
+ * run before body intake; issue authenticates again and accepts at most
+ * VR_DESKTOP_GRANT_BODY_MAX bytes. Never retry after an uncertain insert. */
+unsigned vr_desktop_grants_v1_preflight(vr_db_pool *db, const char *legacy_secret,
+    const vr_desktop_span *cookies, size_t cookie_count);
+unsigned vr_desktop_grants_v1_issue(vr_db_pool *db, const char *legacy_secret,
+    const vr_desktop_span *cookies, size_t cookie_count, vr_desktop_span body,
+    vr_desktop_grants_reply *reply);
+/* Invoke only from a trusted noVNC proxy channel which overwrites all scope
+ * fields. This is a service entry point, so caller authentication for the
+ * proxy channel must be done before invocation. Cookie ownership is still
+ * independently checked here. A lost response must never replay a check. */
+unsigned vr_desktop_grants_v1_authorize(vr_db_pool *db, const char *legacy_secret,
+    const vr_desktop_span *cookies, size_t cookie_count,
+    const vr_desktop_grants_proxy_headers *headers, vr_desktop_grants_reply *reply);
 
 
 /* B172 dormant private listener lifecycle. Request authority is opaque and

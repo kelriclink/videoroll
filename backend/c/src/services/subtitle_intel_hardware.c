@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "subtitle_asr_paths.h"
 #include "videoroll/subtitle_intel_hardware.h"
 #include "videoroll/management.h"
 #include "videoroll/json.h"
@@ -142,7 +143,7 @@ int vr_subtitle_intel_hardware_read(const atomic_bool *cancel,char **response,vr
         if(driver && !valid_utf8(driver,strlen(driver)))driver=NULL;
         detail=intel?"检测到 Intel DRM 渲染设备":"渲染设备不是 Intel PCI 设备";
         runtime_error="local inference runtime not configured";
-        if(getenv("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE")) {
+        if(vr_asr_openvino_installed()||getenv("VIDEOROLL_C_INFERENCE")) {
             native_success=vr_local_inference_devices(cancel,&native,&devices,e);
             runtime_error=native_success?NULL:"OpenVINO runtime device query failed";
             if(native_success&&vr_json_value_is_array(native,devices))
@@ -155,7 +156,7 @@ int vr_subtitle_intel_hardware_read(const atomic_bool *cancel,char **response,vr
             missing=malloc(n+sizeof(prefix));
             if(missing){memcpy(missing,prefix,sizeof(prefix)-1U);memcpy(missing+sizeof(prefix)-1U,render,n+1U);}
         }
-        detail=missing; runtime_error="native Rust does not load the Python OpenVINO runtime";
+        detail=missing; runtime_error="OpenVINO device query skipped because the render device is missing";
     }
     vr_json_document *doc=NULL;
     static const char initial[]="{\"openvino_devices\":[]}";

@@ -5,8 +5,10 @@
 #include "render_receipt.h"
 
 #include "videoroll/download_runtime.h"
+#include "download_queue.h"
 #include "videoroll/worker_policy.h"
 #include "videoroll/native_subtitle_lease.h"
+#include "dubbing_worker.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
@@ -365,10 +367,9 @@ done:
     return okay;
 }
 
-/* Rust Scheduler::fail for a claimed native subtitle operation. No media,
- * trace, IO, worker dispatch, infrastructure classification or suspension. */
-bool vr_native_subtitle_fail(vr_db_pool *database,const vr_native_subtitle_lease *lease,
-                             const char *message,vr_error *error) {
+/* Native media stages share the retry budget and the global error circuit. */
+static bool native_stage_fail(vr_db_pool *database,const vr_native_stage_lease *lease,
+                             const char *stage,const char *message,vr_error *error) {
     vr_db_transaction *tx=NULL;
     vr_db_result *row=NULL;
     bool okay=false,triggered=false;
@@ -379,11 +380,11 @@ bool vr_native_subtitle_fail(vr_db_pool *database,const vr_native_subtitle_lease
         !memchr(lease->task_id,'\0',sizeof(lease->task_id))||
         !memchr(lease->lease_token,'\0',sizeof(lease->lease_token))||
         !memchr(lease->operation_key,'\0',sizeof(lease->operation_key))) {
-        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid native subtitle failure");return false;
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid native stage failure");return false;
     }
     (void)snprintf(gen,sizeof(gen),"%d",lease->generation);
     const char *p[]={lease->task_id,lease->workflow_id,lease->job_id,lease->lease_token,gen,
-                      lease->operation_key};
+                      lease->operation_key,stage};
     if (!vr_db_transaction_begin(database,&tx,error)||
         !vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",0,NULL,&row,error))
         goto done;
@@ -395,15 +396,18 @@ bool vr_native_subtitle_fail(vr_db_pool *database,const vr_native_subtitle_lease
     if (!canonical||strlen(canonical)!=36U)goto stale;
     memcpy(task_id,canonical,37U);
     vr_db_result_free(row);row=NULL;
-    if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_workflows WHERE id=$2::uuid"
-        " AND task_id=$1::uuid AND state='running' AND generation=$3::integer AND current_stage='subtitle' FOR UPDATE",
-        3,(const char *const[]){task_id,lease->workflow_id,gen},&row,error))goto done;
+    if (!vr_db_transaction_query(tx,"SELECT current_stage<>$4 FROM vr2_workflows WHERE id=$2::uuid"
+        " AND task_id=$1::uuid AND state='running' AND generation=$3::integer AND (current_stage=$4"
+        " OR ($4='dubbing' AND current_stage IN ('render','publish') AND configuration->'parallel_youdub'='true'::jsonb))"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=$1::uuid AND newer.generation>$3::integer) FOR UPDATE",
+        4,(const char *const[]){task_id,lease->workflow_id,gen,stage},&row,error))goto done;
     if (vr_db_result_rows(row)!=1U)goto stale;
+    const bool independent=!strcmp(vr_db_result_value(row,0,0,NULL),"t");
     vr_db_result_free(row);row=NULL;
     if (!vr_db_transaction_query(tx,"SELECT attempts::text,max_attempts::text FROM vr2_jobs WHERE"
         " task_id=$1::uuid AND workflow_id=$2::uuid AND id=$3::uuid AND lease_token=$4::uuid"
-        " AND generation=$5::integer AND stage='subtitle' AND operation_key=$6 AND state='running'"
-        " AND lease_until>clock_timestamp() FOR UPDATE",6,p,&row,error))goto done;
+        " AND generation=$5::integer AND stage=$7 AND operation_key=$6 AND state='running'"
+        " AND lease_until>clock_timestamp() FOR UPDATE",7,p,&row,error))goto done;
     if (vr_db_result_rows(row)!=1U)goto stale;
     const char *a=vr_db_result_value(row,0,0,NULL),*m=vr_db_result_value(row,0,1,NULL);
     if (!a||!m)goto stale;
@@ -417,12 +421,12 @@ bool vr_native_subtitle_fail(vr_db_pool *database,const vr_native_subtitle_lease
      * selected job lock is owned, before any circuit or state mutation. */
     if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_jobs WHERE"
         " task_id=$1::uuid AND workflow_id=$2::uuid AND id=$3::uuid AND lease_token=$4::uuid"
-        " AND generation=$5::integer AND stage='subtitle' AND operation_key=$6 AND state='running'"
-        " AND lease_until>clock_timestamp()",6,p,&row,error))goto done;
+        " AND generation=$5::integer AND stage=$7 AND operation_key=$6 AND state='running'"
+        " AND lease_until>clock_timestamp()",7,p,&row,error))goto done;
     if (vr_db_result_rows(row)!=1U)goto stale;
     vr_db_result_free(row);row=NULL;
-    if (!failure_record_queue_error(tx,task_id,"subtitle",message,strlen(message),&triggered)) {
-        vr_error_set(error,VR_ERROR_INTERNAL,"unable to record subtitle queue failure");goto done;
+    if (!failure_record_queue_error(tx,task_id,stage,message,strlen(message),&triggered)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"unable to record stage queue failure");goto done;
     }
     const bool terminal=attempts>=max&&!triggered;
     const char *target=terminal?"failed":"pending";
@@ -436,11 +440,11 @@ bool vr_native_subtitle_fail(vr_db_pool *database,const vr_native_subtitle_lease
         6,(const char *const[]){target,message,delay,terminal?"true":"false",lease->job_id,triggered?"true":"false"},true,error))goto done;
     /* Rust matches operation key, not the possibly stale mirror lease owner
      * or previous status. Also require the mirror's task to match safely. */
-    if (!download_settlement_command(tx,
+    if (!strcmp(stage,"subtitle")&&!download_settlement_command(tx,
         "UPDATE subtitle_jobs SET status=$1,error_message=left($2::text,2000),lease_owner=NULL,"
         " lease_until=NULL,updated_at=now() WHERE id=$3::uuid AND operation_key=$4 AND task_id=$5::uuid",
         5,(const char *const[]){terminal?"failed":"queued",message,lease->job_id,lease->operation_key,task_id},false,error))goto done;
-    if (terminal&&
+    if (terminal&&!independent&&
         (!download_settlement_command(tx,"UPDATE vr2_workflows SET state='failed',last_error=left($1::text,2000),"
           " updated_at=now() WHERE id=$2::uuid AND state='running'",2,
           (const char *const[]){message,lease->workflow_id},true,error)||
@@ -450,9 +454,9 @@ bool vr_native_subtitle_fail(vr_db_pool *database,const vr_native_subtitle_lease
           (const char *const[]){message,task_id},false,error)))goto done;
     if (!download_settlement_command(tx,
         "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES(gen_random_uuid(),"
-        " $1::uuid,$2::uuid,'job.failed_attempt',jsonb_build_object('stage','subtitle','attempts',$3::integer,"
+        " $1::uuid,$2::uuid,'job.failed_attempt',jsonb_build_object('stage',$7::text,'attempts',$3::integer,"
         " 'state',$4::text,'auto_paused',$5::boolean,'error',left($6::text,800)))",
-        6,(const char *const[]){lease->workflow_id,lease->job_id,attempt,target,triggered?"true":"false",message},true,error))goto done;
+        7,(const char *const[]){lease->workflow_id,lease->job_id,attempt,target,triggered?"true":"false",message,stage},true,error))goto done;
     okay=vr_db_transaction_commit(tx,error);tx=NULL;goto done;
 stale:
     vr_error_set(error,VR_ERROR_CONFLICT,"stale stage failure ignored");
@@ -460,6 +464,21 @@ done:
     vr_db_result_free(row);
     if(tx)vr_db_transaction_rollback(tx);
     return okay;
+}
+
+bool vr_native_subtitle_fail(vr_db_pool *db,const vr_native_subtitle_lease *lease,
+                             const char *message,vr_error *error) {
+    return native_stage_fail(db,lease,"subtitle",message,error);
+}
+
+bool vr_native_render_fail(vr_db_pool *db,const vr_native_stage_lease *lease,
+                           const char *message,vr_error *error) {
+    return native_stage_fail(db,lease,"render",message,error);
+}
+
+bool vr_native_dubbing_fail(vr_db_pool *db,const vr_native_stage_lease *lease,
+                            const char *message,vr_error *error) {
+    return native_stage_fail(db,lease,"dubbing",message,error);
 }
 
 /* Rust Scheduler::defer_claim for local subtitle: no arbitrary error may
@@ -584,12 +603,24 @@ bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_
     return download_worker_settle(database,lease,false,true,reason,error);
 }
 
+/* Match the resident YouDub lane both before LIMIT and under the task and
+ * workflow locks. Missing inputs or a busy render slot cannot rescue an
+ * exhausted attempt, so this deliberately has no file or capacity checks. */
+#define YOUDUB_EXHAUSTED_SCOPE \
+    "(j.stage='dubbing' AND w.task_id=j.task_id AND w.current_stage IN ('render','publish','dubbing')" \
+    " AND w.configuration->'parallel_youdub'='true'::jsonb AND w.configuration->'auto_publish'='false'::jsonb" \
+    " AND NOT w.configuration ? 'post_publish_p2' AND NOT COALESCE(w.configuration->'parallel_echo'='true',false)" \
+    " AND COALESCE(w.configuration#>>'{dubbing,provider}',w.configuration#>>'{dubbing,tts_provider}','voxcpm2')='voxcpm2'" \
+    " AND t.stopped_status IS NULL AND t.status NOT IN ('failed','published','publishing') AND j.external_ticket IS NULL" \
+    " AND NOT EXISTS(SELECT 1 FROM vr2_dubbing_runs WHERE job_id=j.id)" \
+    " AND NOT EXISTS(SELECT 1 FROM vr2_workflows n WHERE n.task_id=t.id AND n.generation>w.generation))"
+
 /* The global Rust loop reconciles crashed final attempts independently of
  * queue pause. This one bounded maintenance primitive does not claim or
  * execute jobs, quarantine publication, or start a worker. Each candidate
  * uses Task -> Workflow -> Job locks, with a fresh eligibility recheck. */
 static bool worker_reconcile_exhausted_one(vr_db_pool *database,const char *id,
-    const char *task,const char *flow,bool *changed,vr_error *error) {
+    const char *task,const char *flow,const char *scope,bool *changed,vr_error *error) {
     static const char message[]="stage attempt budget exhausted after worker lease expiry";
     vr_db_transaction *tx=NULL;
     vr_db_result *row=NULL,*updated=NULL;
@@ -611,10 +642,16 @@ static bool worker_reconcile_exhausted_one(vr_db_pool *database,const char *id,
         " AND j.stage<>'publish' AND j.attempts>=j.max_attempts"
         " AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))"
         " AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.state='running'"
+        " AND ($5='all' OR ($5='download' AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=j.task_id AND " VR_DOWNLOAD_RESIDENT_SCOPE "))"
+        " OR ($5='youdub' AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=j.task_id AND " YOUDUB_EXHAUSTED_SCOPE "))"
+        " OR ($5='render' AND j.stage='render' AND w.task_id=j.task_id"
+        " AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=j.task_id AND t.stopped_status IS NULL)"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer"
+        " WHERE newer.task_id=j.task_id AND newer.generation>w.generation)))"
         " AND (w.current_stage=j.stage OR (j.stage='dubbing' AND (w.configuration->'parallel_echo'='true'::jsonb"
         " OR w.configuration->'parallel_youdub'='true'::jsonb))) AND w.generation=j.generation)"
         " RETURNING j.stage,j.attempts::text",
-        4,(const char *const[]){id,task,flow,message},&updated,error)) goto done;
+        5,(const char *const[]){id,task,flow,message,scope},&updated,error)) goto done;
     if (vr_db_result_rows(updated)==0U) {okay=true;goto done;}
     const char *stage=vr_db_result_value(updated,0,0,NULL),*attempts=vr_db_result_value(updated,0,1,NULL);
     if (vr_db_result_rows(updated)!=1U || !stage || !attempts) {
@@ -1253,7 +1290,8 @@ done:
     return okay;
 }
 
-bool vr_worker_reconcile_exhausted(vr_db_pool *database,unsigned long *changed,vr_error *error) {
+static bool reconcile_exhausted(vr_db_pool *database, const char *scope,
+                                unsigned long *changed,vr_error *error) {
     vr_db_result *candidates=NULL;
     bool okay=false;
     if (!database || !changed || !error) {
@@ -1268,8 +1306,13 @@ bool vr_worker_reconcile_exhausted(vr_db_pool *database,unsigned long *changed,v
         " AND w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing'"
         " AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb)))"
         " AND w.generation=j.generation AND j.stage<>'publish' AND j.attempts>=j.max_attempts"
+        " AND ($1='all' OR ($1='download' AND " VR_DOWNLOAD_RESIDENT_SCOPE ")"
+        " OR ($1='youdub' AND " YOUDUB_EXHAUSTED_SCOPE ")"
+        " OR ($1='render' AND j.stage='render' AND w.task_id=j.task_id AND t.stopped_status IS NULL"
+        " AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer"
+        " WHERE newer.task_id=j.task_id AND newer.generation>w.generation)))"
         " AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))"
-        " ORDER BY j.updated_at,j.id LIMIT 100",0,NULL,&candidates,error)) goto done;
+        " ORDER BY j.updated_at,j.id LIMIT 100",1,(const char *const[]){scope},&candidates,error)) goto done;
     if (vr_db_result_columns(candidates)!=3U || vr_db_result_rows(candidates)>100U) {
         vr_error_set(error,VR_ERROR_INTERNAL,"invalid exhausted job candidates");goto done;
     }
@@ -1293,13 +1336,32 @@ bool vr_worker_reconcile_exhausted(vr_db_pool *database,unsigned long *changed,v
     for (size_t i=0U;i<count;++i) {
         bool updated=false;
         if (!worker_reconcile_exhausted_one(database,identities[i][0],identities[i][1],
-                                           identities[i][2],&updated,error)) goto done;
+                                           identities[i][2],scope,&updated,error)) goto done;
         if (updated) ++*changed;
     }
     vr_error_clear(error);okay=true;
 done:
     vr_db_result_free(candidates);
     return okay;
+}
+
+bool vr_worker_reconcile_exhausted(vr_db_pool *database, unsigned long *changed, vr_error *error) {
+    return reconcile_exhausted(database, "all", changed, error);
+}
+
+bool vr_worker_reconcile_exhausted_downloads(vr_db_pool *database, unsigned long *changed,
+                                             vr_error *error) {
+    return reconcile_exhausted(database, "download", changed, error);
+}
+
+bool vr_worker_reconcile_exhausted_renders(vr_db_pool *database, unsigned long *changed,
+                                          vr_error *error) {
+    return reconcile_exhausted(database, "render", changed, error);
+}
+
+bool vr_worker_reconcile_exhausted_youdub(vr_db_pool *database, unsigned long *changed,
+                                          vr_error *error) {
+    return reconcile_exhausted(database, "youdub", changed, error);
 }
 
 bool vr_render_settle_failed(vr_db_pool *database, const char *job_id,

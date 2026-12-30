@@ -90,6 +90,7 @@ def verify(f, exe):
     deferred = {old[0]: "historical workflow still active", seed(f, owner="python")[0]: "task is not Rust-owned",
                 seed(f, state="unknown")[0]: RECONCILE, seed(f, recorded="unknown")[0]: ENVELOPE}
     changes = {
+        """args_json=args_json||'{"kwargs":{"unexpected":true}}'""": ENVELOPE,
         """args_json=args_json||'{"kwargs":null}'""": ENVELOPE,
         "args_json=jsonb_set(args_json,'{args}',args_json->'args'||'1')": ENVELOPE,
         "args_json=jsonb_set(args_json,'{args,2}',to_jsonb(gen_random_uuid()))": ENVELOPE,

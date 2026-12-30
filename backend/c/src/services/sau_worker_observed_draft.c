@@ -95,7 +95,8 @@ void vr_sau_worker_claim_proof_free(vr_sau_worker_claim_proof *p){
 }
 bool vr_sau_worker_claim_capture_draft(vr_db_transaction *tx,const char *m,const vr_sau_draft_work *w,
     vr_sau_worker_claim_proof **out,vr_error *e){
-    if(!out)return false;*out=NULL;
+    if(!out)return false;
+    *out=NULL;
     if(!enabled()||!tx||!isolated(m)||!work_ok(w))return hold(e,"SAU observed claim proof not qualified");
     vr_db_result *r=NULL;vr_sau_worker_claim_proof *p=NULL;bool ok=false;
     if(!marker_tx(tx,m,&r,e))goto done;
@@ -138,42 +139,65 @@ done:
 /* Only a successful earlier marker preflight may invoke independently
  * qualified local descriptor/credential or terminal observer callback.
  * No lock held across the callback; no callback implementation here. */
-/* Independently acquired DB connection sees the exact already-committed
- * claim before the descriptor verifier may be invoked. This does not
- * replace the locked marker fence after that verifier. */
+/* Read a committed snapshot before preflight and again just before simulated
+ * dispatch. The latter must see the exact started marker and enough lease
+ * for the bounded execution. Do not hold DB locks across either callback. */
 static bool claim_visible(vr_db_pool *db,const char *m,const vr_sau_worker_claim_proof *p,
-    const atomic_bool *cancel,vr_error *e){
+    const char *started,unsigned min_remaining,const atomic_bool *cancel,bool *rejected,vr_error *e){
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
     const vr_sau_draft_work *w=&p->work;
     if(!begin(db,m,cancel,&tx,&r,e))goto done;
+    char remaining[16];(void)snprintf(remaining,sizeof(remaining),"%u",min_remaining);
     const char *a[]={w->task,w->account,w->job,w->event,w->platform,w->key,w->owner,w->generation,
-        p->metadata,p->name,p->credential,p->has_rotation?p->rotation:NULL,*w->batch?w->batch:NULL};
+        p->metadata,p->name,p->credential,p->has_rotation?p->rotation:NULL,*w->batch?w->batch:NULL,started,remaining};
     if(!query(tx,"SELECT EXISTS(SELECT 1 FROM publish_jobs j JOIN tasks t ON t.id=j.task_id"
        " JOIN accounts a ON a.id=j.account_id JOIN operation_inbox i ON i.operation_key=j.operation_key"
        " JOIN outbox_events o ON o.operation_key=j.operation_key AND o.id=$4::uuid"
        " WHERE t.id=$1::uuid AND a.id=$2::uuid AND j.id=$3::uuid AND j.platform::text=$5::text AND j.operation_key=$6::text"
-       " AND j.batch_id IS NOT DISTINCT FROM $13::uuid AND j.state::text='submitting' AND j.lease_owner=$7::text AND j.started_at IS NULL AND j.finished_at IS NULL"
+       " AND j.batch_id IS NOT DISTINCT FROM $13::uuid AND j.state::text='submitting' AND j.lease_owner=$7::text"
+       " AND j.started_at IS NOT DISTINCT FROM $14::timestamptz AND j.finished_at IS NULL"
        " AND ($13::uuid IS NULL OR EXISTS(SELECT 1 FROM publish_batches b WHERE b.id=$13::uuid AND b.task_id=j.task_id))"
-       " AND isfinite(j.lease_until) AND j.lease_until>clock_timestamp() AND t.runtime_owner='rust' AND t.source_license::text<>'unknown'"
+       " AND isfinite(j.lease_until) AND j.lease_until>clock_timestamp()+($15::bigint*interval '1 second')"
+       " AND t.runtime_owner='rust' AND t.source_license::text<>'unknown'"
        " AND t.status::text<>'canceled' AND t.stopped_status IS NULL AND t.restart_generation=$8::integer"
        " AND a.is_active AND a.check_state='valid' AND a.platform::text=$5::text"
        " AND encode(sha256(convert_to(j.meta_json::text,'UTF8')),'hex')=$9::text"
        " AND encode(sha256(convert_to(a.name,'UTF8')),'hex')=$10::text"
        " AND encode(sha256(convert_to(a.secrets_encrypted,'UTF8')),'hex')=$11::text AND a.rotated_at IS NOT DISTINCT FROM $12::timestamptz"
+       " AND ($14::timestamptz IS NULL OR NOT EXISTS(SELECT 1 FROM operation_inbox login"
+       " WHERE login.runtime_engine='rust-sau-login' AND login.status IN ('pending','processing')"
+       " AND login.request_json->>'platform'=a.platform::text AND login.request_json->>'account_name'=a.name))"
+       " AND NOT j.upload_active AND j.upload_progress=0 AND j.response_json IS NULL"
+       " AND COALESCE(j.external_id,'')='' AND COALESCE(j.external_url,'')='' AND COALESCE(j.bvid,'')='' AND COALESCE(j.aid,'')=''"
        " AND i.runtime_engine='" ENGINE "' AND i.status='processing' AND i.lease_owner=$7::text AND i.lease_token IS NULL AND i.completed_at IS NULL"
-       " AND i.request_json->>'job_id'=j.id::text AND isfinite(i.lease_until) AND i.lease_until>clock_timestamp()"
+       " AND i.started_at IS NULL AND i.finished_at IS NULL AND i.result_json IS NULL AND i.attempt_count=1"
+       " AND i.request_json->>'job_id'=j.id::text AND isfinite(i.lease_until) AND i.lease_until>clock_timestamp()+($15::bigint*interval '1 second')"
        " AND o.status='native_running' AND o.lease_owner=$7::text AND o.delivered_at IS NULL AND o.aggregate_type='publish_job'"
        " AND o.aggregate_id=j.id::text AND o.event_type='publish.dispatch' AND o.task_name='social_publisher.process_job'"
-       " AND o.args_json->'args'=jsonb_build_array(j.id::text) AND isfinite(o.lease_until) AND o.lease_until>clock_timestamp())",13,a,&r,e)||!yes(r))goto done;
+       " AND o.args_json->'args'=jsonb_build_array(j.id::text) AND COALESCE(o.args_json->'kwargs','{}'::jsonb)='{}'::jsonb AND o.attempt_count=1"
+       " AND isfinite(o.lease_until) AND o.lease_until>clock_timestamp()+($15::bigint*interval '1 second')"
+       " AND NOT EXISTS(SELECT 1 FROM outbox_events dup WHERE dup.operation_key=o.operation_key AND dup.id<>o.id))",15,a,&r,e))goto done;
+    if(!yes(r)){
+        const char *visible=row(r)?vr_db_result_value(r,0,0,NULL):NULL;
+        *rejected=visible&&!strcmp(visible,"f");
+        goto done;
+    }
     ok=true;
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 }
-bool vr_sau_worker_mark_started_draft(vr_db_pool *db,const char *m,
+/* Only a successful SELECT with no match proves a fence rejection. A
+ * statement error, failed verifier or ambiguous commit must stay HELD. */
+static bool matched(vr_db_result *r,bool *rejected){
+    *rejected=vr_db_result_rows(r)==0;
+    return row(r);
+}
+static bool mark_started(vr_db_pool *db,const char *m,
     vr_sau_worker_claim_proof *p,unsigned timeout,vr_sau_worker_preflight preflight,void *context,
-    const atomic_bool *cancel,vr_error *e){
+    const atomic_bool *cancel,bool *rejected,vr_error *e){
+    *rejected=false;
     if(!enabled()||!p||!m||strcmp(m,p->marker)||p->marked||p->attempted||!preflight||
-       !timeout||timeout>14400U||!claim_visible(db,m,p,cancel,e))return hold(e,"SAU start proof not qualified");
+       !timeout||timeout>14400U||!claim_visible(db,m,p,NULL,0,cancel,rejected,e))return hold(e,"SAU start proof not qualified");
     vr_sau_worker_claim_view snapshot=view(p);
     if(!preflight(context,&snapshot,cancel,e)||!active(cancel))return hold(e,"SAU media/credential descriptor proof not qualified");
     p->attempted=true; /* never blindly retry uncertain start commit */
@@ -182,32 +206,35 @@ bool vr_sau_worker_mark_started_draft(vr_db_pool *db,const char *m,
     if(!begin(db,m,cancel,&tx,&r,e))goto done;
     if(!query(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' AND source_license::text<>'unknown'"
        " AND status::text<>'canceled' AND stopped_status IS NULL AND restart_generation=$2::integer FOR UPDATE",
-       2,(const char *const[]){w->task,w->generation},&r,e)||!row(r))goto done;
+       2,(const char *const[]){w->task,w->generation},&r,e)||!matched(r,rejected))goto done;
     /* Equivalent current name/secret/rotation comparison to Rust Work
      * snapshot, using DB-only digests. No raw credential returns. */
     const char *a[]={w->account,w->platform,p->name,p->credential,p->has_rotation?p->rotation:NULL};
     if(!query(tx,"SELECT id FROM accounts WHERE id=$1::uuid AND is_active AND check_state='valid' AND platform::text=$2::text"
        " AND encode(sha256(convert_to(name,'UTF8')),'hex')=$3::text"
-       " AND encode(sha256(convert_to(secrets_encrypted,'UTF8')),'hex')=$4::text AND rotated_at IS NOT DISTINCT FROM $5::timestamptz FOR UPDATE",5,a,&r,e)||!row(r))goto done;
-    if(!query(tx,"SELECT NOT EXISTS(SELECT 1 FROM accounts a JOIN operation_inbox i ON i.runtime_engine='rust-sau-login'"
+       " AND encode(sha256(convert_to(secrets_encrypted,'UTF8')),'hex')=$4::text AND rotated_at IS NOT DISTINCT FROM $5::timestamptz FOR UPDATE",5,a,&r,e)||!matched(r,rejected))goto done;
+    if(!query(tx,"SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM accounts a JOIN operation_inbox i ON i.runtime_engine='rust-sau-login'"
        " AND i.status IN ('pending','processing') AND i.request_json->>'platform'=a.platform::text AND i.request_json->>'account_name'=a.name"
-       " WHERE a.id=$1::uuid)",1,(const char *const[]){w->account},&r,e)||!yes(r))goto done;
+       " WHERE a.id=$1::uuid)",1,(const char *const[]){w->account},&r,e)||!matched(r,rejected))goto done;
     char remaining[16];(void)snprintf(remaining,sizeof(remaining),"%u",timeout+30U);
     const char *j[]={w->job,w->task,w->account,w->platform,w->key,p->metadata,w->owner,remaining,*w->batch?w->batch:NULL};
     if(!query(tx,"SELECT id FROM publish_jobs WHERE id=$1::uuid AND task_id=$2::uuid AND account_id IS NOT DISTINCT FROM $3::uuid AND batch_id IS NOT DISTINCT FROM $9::uuid"
        " AND platform::text=$4::text AND operation_key=$5::text AND encode(sha256(convert_to(meta_json::text,'UTF8')),'hex')=$6::text"
        " AND lease_owner=$7::text AND isfinite(lease_until) AND lease_until>clock_timestamp()+($8::bigint*interval '1 second')"
        " AND state::text='submitting' AND started_at IS NULL AND finished_at IS NULL AND COALESCE(external_id,'')=''"
-       " AND COALESCE(external_url,'')='' AND COALESCE(bvid,'')='' AND COALESCE(aid,'')='' FOR UPDATE",9,j,&r,e)||!row(r))goto done;
+       " AND NOT upload_active AND upload_progress=0 AND response_json IS NULL"
+       " AND COALESCE(external_url,'')='' AND COALESCE(bvid,'')='' AND COALESCE(aid,'')='' FOR UPDATE",9,j,&r,e)||!matched(r,rejected))goto done;
     const char *o[]={w->event,w->key,w->job,w->owner,remaining};
     if(!query(tx,"SELECT id FROM outbox_events WHERE id=$1::uuid AND operation_key=$2::text AND aggregate_type='publish_job' AND aggregate_id=$3::text"
        " AND event_type='publish.dispatch' AND task_name='social_publisher.process_job' AND args_json->'args'=jsonb_build_array($3::text)"
+       " AND COALESCE(args_json->'kwargs','{}'::jsonb)='{}'::jsonb AND attempt_count=1"
        " AND status='native_running' AND lease_owner=$4::text AND delivered_at IS NULL AND isfinite(lease_until)"
-       " AND lease_until>clock_timestamp()+($5::bigint*interval '1 second') FOR UPDATE",5,o,&r,e)||!row(r))goto done;
+       " AND lease_until>clock_timestamp()+($5::bigint*interval '1 second') FOR UPDATE",5,o,&r,e)||!matched(r,rejected))goto done;
     const char *i[]={w->key,w->job,w->owner,remaining};
     if(!query(tx,"SELECT id FROM operation_inbox WHERE operation_key=$1::text AND runtime_engine='" ENGINE "' AND status='processing' AND request_json->>'job_id'=$2::text"
+       " AND started_at IS NULL AND finished_at IS NULL AND result_json IS NULL AND attempt_count=1"
        " AND lease_owner=$3::text AND lease_token IS NULL AND completed_at IS NULL AND isfinite(lease_until)"
-       " AND lease_until>clock_timestamp()+($4::bigint*interval '1 second') FOR UPDATE",4,i,&r,e)||!row(r))goto done;
+       " AND lease_until>clock_timestamp()+($4::bigint*interval '1 second') FOR UPDATE",4,i,&r,e)||!matched(r,rejected))goto done;
     if(*w->batch&&(!query(tx,"SELECT id FROM publish_batches WHERE id=$1::uuid AND task_id=$2::uuid",
         2,(const char *const[]){w->batch,w->task},&r,e)||!row(r)))goto done;
     if(!active(cancel)||!marker_tx(tx,m,&r,e)||
@@ -218,6 +245,57 @@ done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
     return ok?true:hold(e,"SAU durable start marker could not be confirmed");
 }
+
+bool vr_sau_worker_mark_started_draft(vr_db_pool *db,const char *m,
+    vr_sau_worker_claim_proof *p,unsigned timeout,vr_sau_worker_preflight preflight,void *context,
+    const atomic_bool *cancel,vr_error *e){
+    bool rejected;
+    return mark_started(db,m,p,timeout,preflight,context,cancel,&rejected,e);
+}
+
+#if defined(VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER) && VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER == 1
+vr_sau_step_result vr_sau_publish_step_draft(vr_db_pool *db, const char *marker, unsigned timeout,
+    const vr_sau_step_ops *ops, const atomic_bool *cancel, vr_error *error){
+    vr_sau_step_result result = VR_SAU_STEP_HELD;
+    vr_sau_draft_claim_result claim;
+    vr_sau_draft_work work;
+    vr_sau_worker_claim_proof *proof = NULL;
+    vr_sau_draft_outcome reason = VR_SAU_DRAFT_BEFORE_ACCOUNT;
+    bool owned = false, rejected = false;
+    vr_error internal = {0};
+    if (!ops || !ops->preflight || !ops->simulate || !ops->observe || !active(cancel) ||
+        !vr_sau_publish_next_observed_draft(db, marker, timeout, cancel, &claim, &work, &proof, &internal))
+        goto done;
+    if (claim == VR_SAU_DRAFT_EMPTY) { result = VR_SAU_STEP_IDLE; goto done; }
+    if (claim == VR_SAU_DRAFT_ACKNOWLEDGED) { result = VR_SAU_STEP_ACK; goto done; }
+    if (claim != VR_SAU_DRAFT_CLAIMED || *work.batch) goto done;
+    if (!work.account_valid) goto reject;
+    if (!vr_sau_publish_media_snapshot_draft(db, marker, &work, cancel, &owned, &internal)) goto done;
+    if (!owned) { reason = VR_SAU_DRAFT_BEFORE_MEDIA; goto reject; }
+    if (!mark_started(db, marker, proof, timeout, ops->preflight, ops->context, cancel, &rejected, &internal)) {
+        /* RETURNING succeeded but COMMIT may have lost its acknowledgement. */
+        if (proof && proof->started_at[0]) { result = VR_SAU_STEP_VERIFY; goto done; }
+        if (!rejected) goto done;
+        reason = VR_SAU_DRAFT_BEFORE_FENCE;
+        goto reject;
+    }
+    /* Never fall through to before-start settlement once the marker is durable. */
+    result = VR_SAU_STEP_VERIFY;
+    if (claim_visible(db, marker, proof, proof->started_at, timeout, cancel, &rejected, &internal) &&
+        active(cancel) && ops->simulate(ops->context, &proof->work, proof->started_at, &internal) && active(cancel) &&
+        vr_sau_worker_finish_observed_draft(db, marker, proof, ops->observe, ops->context, cancel, &internal))
+        result = VR_SAU_STEP_SETTLED;
+    goto done;
+reject:
+    if (active(cancel) && vr_sau_publish_finish_draft(db, marker, &work, reason, cancel, &internal))
+        result = VR_SAU_STEP_REJECTED;
+done:
+    vr_sau_worker_claim_proof_free(proof);
+    if (result == VR_SAU_STEP_HELD) hold(error, "SAU isolated publish step held");
+    if (result == VR_SAU_STEP_VERIFY) hold(error, "SAU start or result uncertain; verify before retry");
+    return result;
+}
+#endif
 
 typedef struct {
     const char *state,*message,*code;

@@ -214,53 +214,35 @@ static bool format_ass(char *s,size_t n,uint64_t ms){
     int len=snprintf(s,n,"%" PRIu64 ":%02" PRIu64 ":%02" PRIu64 ".%02" PRIu64,sec/3600U,(sec/60U)%60U,sec%60U,centis%100U);
     return len>=0&&(size_t)len<n;
 }
+static uint32_t outline_size(uint32_t size){return max32(1U,round_even((double)size*0.035));}
 static bool style(buffer *b,const char *name,uint32_t size,uint32_t mx,uint32_t mv){
-    char text[384];uint32_t outline=max32(1U,round_even((double)size*0.035));
+    char text[384];uint32_t outline=outline_size(size);
     int n=snprintf(text,sizeof(text),"Style: %s,Noto Sans CJK SC,%" PRIu32 ",&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,%" PRIu32 ",0,2,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",1\n",name,size,outline,mx,mx,mv);
     return n>=0&&(size_t)n<sizeof(text)&&append(b,text,(size_t)n);
 }
-static int video_layout(yyjson_val *root,yyjson_mut_doc *doc,yyjson_mut_val **body,vr_error *error){
-    yyjson_val *rows=last(root,"cues"),*bi=last(root,"bilingual");
-    uint32_t width_px,height,primary_percent,secondary_percent;
-    if(!yyjson_is_arr(rows)||!yyjson_is_bool(bi)||!u32(last(root,"width"),&width_px)||!u32(last(root,"height"),&height)||
-       !u32(last(root,"primary_percent"),&primary_percent)||!u32(last(root,"secondary_percent"),&secondary_percent))
-        return fail(error,503,"synthetic ASS inputs outside qualified bounds");
-    size_t n=yyjson_arr_size(rows);
-    if(n>MAX_CUES)return fail(error,400,"too many subtitle cues");
-    cue *cues=calloc(n?n:1U,sizeof(*cues));buffer result={0};int status=500;
-    if(!cues)return fail(error,500,"unable to allocate ASS cue projection");
-    yyjson_val *row;size_t i,count;
-    yyjson_arr_foreach(rows,i,count,row){
-        if(!typed_cue(row,&cues[i])){status=fail(error,503,"synthetic ASS typed cue outside qualified bounds");goto done;}
-    }
+static int compose(const cue *cues,size_t n,bool bilingual,uint32_t width_px,uint32_t height,
+                   uint32_t primary_percent,uint32_t secondary_percent,bool overlay_band,buffer *out,vr_error *error){
+    buffer result={0};
+    size_t i;
     for(i=0;i<n;++i){
-        if(cues[i].start>=cues[i].end){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid timing for cue %zu",i);status=400;goto done;}
-        if(cues[i].text.n>20000U){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"cue %zu too long",i);status=400;goto done;}
+        if(cues[i].start>=cues[i].end){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid timing for cue %zu",i);return 400;}
+        if(cues[i].text.n>20000U){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"cue %zu too long",i);return 400;}
     }
-    if(primary_percent<25U||primary_percent>300U||secondary_percent<25U||secondary_percent>300U){
-        status=fail(error,400,"invalid subtitle font scale");goto done;
-    }
-    if(width_px>16384U||height>16384U){status=fail(error,400,"invalid ASS canvas dimensions");goto done;}
-    bool bilingual=yyjson_get_bool(bi);
-    if(!icu_version()){status=fail(error,503,"ASS Unicode data outside qualified version");goto done;}
-    size_t budget=2048U;
-    for(i=0;i<n;++i){
-        if(!qualify_text(cues[i].text)||(bilingual&&!qualify_text(cues[i].secondary))){
-            status=fail(error,503,"ASS text outside qualified Unicode domain");goto done;
-        }
-        if(budget>OUTPUT_MAX-160U||cues[i].text.n>(OUTPUT_MAX-budget-160U)/24U)goto too_large;
-        budget+=160U+cues[i].text.n*24U;
-        if(bilingual){
-            if(cues[i].secondary.n>(OUTPUT_MAX-budget)/24U)goto too_large;
-            budget+=cues[i].secondary.n*24U;
-        }
-    }
+    if(primary_percent<25U||primary_percent>300U||secondary_percent<25U||secondary_percent>300U)
+        return fail(error,400,"invalid subtitle font scale");
+    if(width_px>16384U||height>16384U)return fail(error,400,"invalid ASS canvas dimensions");
     uint32_t w=max32(width_px,320U),h=max32(height,320U);bool portrait=h>w;
     uint32_t mx=max32(36U,round_even((double)w*(portrait?0.055:0.052)));
     uint32_t mv=max32(48U,round_even((double)h*(portrait?0.06:0.055)));
     uint32_t base=max32(32U,round_even((double)(w<h?w:h)*(portrait?0.052:0.054)));
     uint32_t primary=max32(12U,round_even((double)base*((double)primary_percent/100.0)));
     uint32_t secondary=max32(10U,round_even((double)max32(22U,round_even((double)base*0.68))*((double)secondary_percent/100.0)));
+    /* Only our own bottom-aligned, escaped styles are eligible. Compute the
+     * same per-line extents as Rust while wrapping, without reparsing ASS. */
+    const double main_line=primary*1.22+2.0*outline_size(primary);
+    const double aux_line=secondary*1.22+2.0*outline_size(secondary);
+    double required=0.0;
+    overlay_band=overlay_band && w==width_px && h==height;
     char header[1024];
     int len=snprintf(header,sizeof(header),"[Script Info]\nScriptType: v4.00+\nPlayResX: %" PRIu32 "\nPlayResY: %" PRIu32 "\nWrapStyle: 2\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",w,h);
     if(len<0||(size_t)len>=sizeof(header)||!append(&result,header,(size_t)len)||
@@ -272,6 +254,14 @@ static int video_layout(yyjson_val *root,yyjson_mut_doc *doc,yyjson_mut_val **bo
         main.tag=aux.count?"{\\rDefault}":NULL;
         if(okay)okay=wrap(cues[i].text,limit(w,mx,primary),&main);
         if(okay&&(main.count||aux.count)){
+            /* libass can stack overlapping events above the computed band. */
+            if(i && cues[i].start<cues[i-1U].end)overlay_band=false;
+            if(overlay_band){
+                double lines_height=0.0;
+                for(size_t j=0;j<main.count;++j)lines_height+=main_line;
+                for(size_t j=0;j<aux.count;++j)lines_height+=aux_line;
+                required=fmax(required,lines_height+mv+32.0);
+            }
             char a[64],b[64],line[160];
             okay=format_ass(a,sizeof(a),cues[i].start)&&format_ass(b,sizeof(b),cues[i].end);
             if(okay){
@@ -282,12 +272,105 @@ static int video_layout(yyjson_val *root,yyjson_mut_doc *doc,yyjson_mut_val **bo
         }
         free(aux.text.s);free(main.text.s);if(!okay)goto alloc_error;
     }
-    *body=yyjson_mut_strncpy(doc,result.s,result.n);if(!*body)goto alloc_error;
-    status=200;goto done;
-too_large:
-    status=fail(error,503,"ASS layout projection exceeds qualified bounds");goto done;
+    if(overlay_band && required+1.0<h){
+        uint32_t lower=(uint32_t)fmin(192.0,fmax(96.0,round(h*0.12)));
+        uint32_t band=max32(lower,(uint32_t)(required+1.0));
+        band+=band%2U;
+        if(band<h*0.85){
+            /* Only PlayResY changes. Margins and styles use the original canvas. */
+            const char *start=strstr(header,"PlayResY: ")+strlen("PlayResY: ");
+            size_t offset=(size_t)(start-header),old=strcspn(start,"\n");
+            char digits[16];int written=snprintf(digits,sizeof(digits),"%" PRIu32,band);
+            if(written<1 || (size_t)written>old)goto alloc_error;
+            size_t len_new=(size_t)written;
+            memcpy(result.s+offset,digits,len_new);
+            memmove(result.s+offset+len_new,result.s+offset+old,result.n-offset-old);
+            result.n-=old-len_new;
+        }
+    }
+    *out=result;
+    return 200;
 alloc_error:
-    status=fail(error,500,"unable to allocate ASS layout projection");
+    free(result.s);
+    return fail(error,500,"unable to allocate bounded ASS layout");
+}
+
+static bool cues_ass(yyjson_val *rows,bool bilingual,const uint32_t dimensions[2],
+    uint32_t primary,uint32_t secondary,bool overlay_band,char **script,size_t *bytes,vr_error *error){
+    size_t n=yyjson_arr_size(rows),i,count;
+    yyjson_val *row;
+    cue *cues=NULL;
+    buffer result={0};
+    bool okay=false;
+    if(!yyjson_is_arr(rows)||n>MAX_CUES)goto invalid;
+    cues=calloc(n?n:1U,sizeof(*cues));
+    if(!cues){vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"cannot allocate display cues");goto done;}
+    /* Borrow yyjson's validated UTF-8 slices. Ignore unrelated metadata and
+     * confidence values when computing widths. No JSON round trip per cue. */
+    yyjson_arr_foreach(rows,i,count,row){
+        yyjson_val *a=last(row,"start_ms"),*b=last(row,"end_ms"),*aux=last(row,"secondary_text");
+        span text=string(last(row,"text")),second=string(aux);
+        yyjson_val *confidence=last(row,"confidence");
+        if(!yyjson_is_uint(a)||!yyjson_is_uint(b)||!text.s||(!optional(aux)&&!second.s)||
+           (!optional(confidence)&&!yyjson_is_num(confidence))||
+           memchr(text.s,0,text.n)||(second.s&&memchr(second.s,0,second.n)))goto invalid;
+        cues[i]=(cue){yyjson_get_uint(a),yyjson_get_uint(b),text,second};
+    }
+    if(compose(cues,n,bilingual,dimensions[0],dimensions[1],primary,secondary,overlay_band,&result,error)!=200)goto done;
+    *script=result.s;*bytes=result.n;okay=true;goto done;
+invalid:
+    vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"render display snapshot invalid");
+done:
+    free(cues);return okay;
+}
+
+bool vr_subtitle_snapshot_ass(const char *data,size_t length,const char *raw_sha,const uint32_t dimensions[2],
+    uint32_t primary,uint32_t secondary,bool overlay_band,char **script,size_t *bytes,vr_error *error){
+    *script=NULL;*bytes=0;
+    yyjson_doc *doc=length<=OUTPUT_MAX?yyjson_read(data,length,0):NULL;
+    yyjson_val *root=doc?yyjson_doc_get_root(doc):NULL;
+    yyjson_val *source=last(root,"source_video_sha256");
+    bool okay=false;
+    if(source&&!eq(string(source),raw_sha))
+        vr_error_set(error,VR_ERROR_CONFLICT,"render snapshot source has changed");
+    else okay=cues_ass(last(root,"render_display"),yyjson_is_true(last(root,"render_bilingual")),
+        dimensions,primary,secondary,overlay_band,script,bytes,error);
+    yyjson_doc_free(doc);return okay;
+}
+
+bool vr_subtitle_cues_ass(const char *data,size_t length,const uint32_t dimensions[2],
+    uint32_t primary,uint32_t secondary,bool overlay_band,char **script,size_t *bytes,vr_error *error){
+    *script=NULL;*bytes=0;
+    yyjson_doc *doc=length<=OUTPUT_MAX?yyjson_read(data,length,0):NULL;
+    bool okay=cues_ass(doc?yyjson_doc_get_root(doc):NULL,false,dimensions,primary,secondary,
+        overlay_band,script,bytes,error);
+    yyjson_doc_free(doc);return okay;
+}
+
+static int video_layout(yyjson_val *root,yyjson_mut_doc *doc,yyjson_mut_val **body,vr_error *error){
+    yyjson_val *rows=last(root,"cues"),*bi=last(root,"bilingual");
+    uint32_t w,h,primary,secondary;
+    if(!yyjson_is_arr(rows)||!yyjson_is_bool(bi)||!u32(last(root,"width"),&w)||!u32(last(root,"height"),&h)||
+       !u32(last(root,"primary_percent"),&primary)||!u32(last(root,"secondary_percent"),&secondary))
+        return fail(error,503,"synthetic ASS inputs outside qualified bounds");
+    size_t n=yyjson_arr_size(rows),i,count,budget=2048U;
+    if(n>MAX_CUES)return fail(error,400,"too many subtitle cues");
+    cue *cues=calloc(n?n:1U,sizeof(*cues));buffer result={0};int status=500;
+    if(!cues)return fail(error,500,"unable to allocate ASS cue projection");
+    yyjson_val *row;bool bilingual=yyjson_get_bool(bi);
+    yyjson_arr_foreach(rows,i,count,row){
+        if(!typed_cue(row,&cues[i])){status=fail(error,503,"synthetic ASS typed cue outside qualified bounds");goto done;}
+        if(!icu_version()||!qualify_text(cues[i].text)||(bilingual&&!qualify_text(cues[i].secondary))){
+            status=fail(error,503,"ASS text outside qualified Unicode domain");goto done;
+        }
+        size_t text=cues[i].text.n+(bilingual?cues[i].secondary.n:0U);
+        if(budget>OUTPUT_MAX-160U||text>(OUTPUT_MAX-budget-160U)/24U){
+            status=fail(error,503,"ASS layout projection exceeds qualified bounds");goto done;
+        }
+        budget+=160U+text*24U;
+    }
+    status=compose(cues,n,bilingual,w,h,primary,secondary,false,&result,error);
+    if(status==200&&!(*body=yyjson_mut_strncpy(doc,result.s,result.n)))status=fail(error,500,"cannot copy ASS layout");
 done:
     free(cues);free(result.s);return status;
 }

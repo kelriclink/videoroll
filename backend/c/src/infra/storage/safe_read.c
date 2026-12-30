@@ -103,7 +103,7 @@ bool vr_storage_key_valid(const char *key, size_t key_length) {
 }
 
 static int open_storage_key(const char *storage_root, const char *key,
-                            size_t key_length, vr_error *error) {
+                            size_t key_length, int flags, vr_error *error) {
     char path[VR_STORAGE_KEY_LIMIT + 1U];
     size_t cursor = 0U;
     int directory;
@@ -126,7 +126,7 @@ static int open_storage_key(const char *storage_root, const char *key,
         while (end < key_length && path[end] != '/') ++end;
         if (end == key_length) {
             next = openat(directory, path + cursor,
-                          O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+                          flags | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
             if (next < 0) {
                 const int cause = errno;
                 set_storage_open_error(error, directory, path + cursor, cause,
@@ -203,7 +203,7 @@ int vr_storage_open_file(const char *storage_root, const char *storage_key,
     }
     *file_size = 0U;
     descriptor = open_storage_key(storage_root, storage_key,
-                                  storage_key == NULL ? 0U : strlen(storage_key), error);
+                                  storage_key == NULL ? 0U : strlen(storage_key), O_RDONLY, error);
     if (descriptor < 0) return -1;
     if (fstat(descriptor,&status)!=0) {
         const int cause=errno;
@@ -219,6 +219,37 @@ int vr_storage_open_file(const char *storage_root, const char *storage_key,
     *file_size = (uint64_t)status.st_size;
     vr_error_clear(error);
     return descriptor;
+}
+
+bool vr_storage_append_log(const char *root,const char *key,const char *record,
+    size_t length,vr_error *error){
+    if(!record||length==0U||length>512U){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid storage log record");return false;
+    }
+    int pin=open_storage_key(root,key,key?strlen(key):0U,O_PATH,error);
+    if(pin<0)return false;
+    int fd=-1,cause=0;
+    bool ok=false;
+    struct stat st,before;
+    if(fstat(pin,&before)!=0){cause=errno;goto done;}
+    if(!S_ISREG(before.st_mode)||before.st_nlink!=1)goto done;
+    /* Reopen the verified inode without opening device, FIFO, or link data. */
+    char path[64];
+    snprintf(path,sizeof(path),"/proc/self/fd/%d",pin);
+    fd=open(path,O_WRONLY|O_APPEND|O_CLOEXEC|O_NONBLOCK);
+    if(fd<0||fstat(fd,&st)!=0){cause=errno;goto done;}
+    if(!S_ISREG(st.st_mode)||st.st_dev!=before.st_dev||st.st_ino!=before.st_ino||st.st_nlink!=1)goto done;
+    ssize_t n;
+    do {n=write(fd,record,length);}while(n<0&&errno==EINTR);
+    if(n<0||(size_t)n!=length){cause=n<0?errno:EIO;goto done;}
+    ok=true;
+done:
+    if(fd>=0&&close(fd)!=0&&ok){cause=errno;ok=false;}
+    (void)close(pin);
+    if(ok)vr_error_clear(error);
+    else if(cause)vr_error_set_io(error,VR_ERROR_INTERNAL,cause,"storage log append failed");
+    else vr_error_set(error,VR_ERROR_CONFLICT,"invalid storage log inode");
+    return ok;
 }
 
 bool vr_storage_create_directories(const char *storage_root, const char *storage_key,
@@ -441,7 +472,7 @@ bool vr_storage_read_file(const char *storage_root, const char *storage_key,
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid storage key");
         return false;
     }
-    descriptor = open_storage_key(storage_root, storage_key, strlen(storage_key), error);
+    descriptor = open_storage_key(storage_root, storage_key, strlen(storage_key), O_RDONLY, error);
     if (descriptor < 0) return false;
     if (fstat(descriptor,&status)!=0) {
         const int cause=errno;
@@ -687,6 +718,24 @@ bool vr_storage_new_stream_abort(vr_storage_new_stream **writer,vr_error *error)
     if(!writer||!*writer)return true;
     vr_storage_new_stream *s=*writer;*writer=NULL;return stream_dispose(s,false,error);
 }
+int vr_storage_new_stream_fd(const vr_storage_new_stream *s){
+    return s&&!s->failed?s->fd:-1;
+}
+bool vr_storage_new_stream_name(vr_storage_new_stream *s,const char *name,vr_error *error){
+    size_t n=name?strlen(name):0U;
+    if(!s||s->failed||!n||n>=sizeof(s->file->name)||strchr(name,'/')||
+       !vr_storage_key_valid(name,n)||!strcmp(name,s->temp)) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid storage stream destination name");
+        return false;
+    }
+    memcpy(s->file->name,name,n+1U);
+    return true;
+}
+bool vr_storage_new_stream_sync(vr_storage_new_stream *s,vr_error *error){
+    if(s&&!s->failed&&s->fd>=0&&fsync(s->fd)==0)return true;
+    if(s)s->failed=true;
+    vr_error_set(error,VR_ERROR_INTERNAL,"cannot sync private storage file");return false;
+}
 bool vr_storage_new_stream_publish(vr_storage_new_stream **writer,vr_storage_new_file **installed,
                                    int *archive_fd,vr_error *error){
     if(installed)*installed=NULL;
@@ -741,9 +790,6 @@ bool vr_storage_install_new(const char *storage_root,const char *storage_key,
 }
 
 
-#if defined(VR_WITH_V2_RAW_ASSET_UPLOAD_DRAFT) && VR_WITH_V2_RAW_ASSET_UPLOAD_DRAFT == 1
-#include "native_raw_upload_storage.inc"
-#endif
 
 bool vr_storage_write_atomic(const char *storage_root, const char *storage_key,
                              const char *contents, size_t contents_length,

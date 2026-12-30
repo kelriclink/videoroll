@@ -40,7 +40,7 @@ static const char *find(const char *s,size_t n,const char *needle){
     for(size_t i=0;i<=n-len;i++)if(!memcmp(s+i,needle,len))return s+i;
     return NULL;
 }
-static yyjson_doc *translation_json(const char *content,size_t n,vr_error *e){
+yyjson_doc *vr_translation_response_object(const char *content,size_t n,vr_error *e){
     vr_json_document *source=NULL;
     char *canonical=NULL;size_t cn=0;
     yyjson_doc *out=NULL;
@@ -107,7 +107,7 @@ static bool valid_rows(const vr_translation_rows *rows){
 bool vr_translation_parse(const char *content,size_t n,size_t count,vr_translation_rows *rows,yyjson_doc **parsed,vr_error *e){
     memset(rows,0,sizeof(*rows));if(parsed)*parsed=NULL;vr_error_clear(e);
     if(count>MAX_ROWS)return fail(e,VR_ERROR_INVALID_ARGUMENT,"translation row count exceeds budget");
-    yyjson_doc *doc=translation_json(content,n,e);
+    yyjson_doc *doc=vr_translation_response_object(content,n,e);
     if(!doc)return false;
     bool ok=false;
     yyjson_val *items=yyjson_obj_get(yyjson_doc_get_root(doc),"items");
@@ -158,7 +158,7 @@ bool vr_translation_repair(const char *content,size_t n,const vr_translation_row
     }
     if(!total){ok=true;goto done;}
     if(!content){fail(e,VR_ERROR_UNAVAILABLE,"translation repair content missing");goto done;}
-    doc=translation_json(content,n,e);
+    doc=vr_translation_response_object(content,n,e);
     if(!doc)goto done;
     yyjson_val *items=yyjson_obj_get(yyjson_doc_get_root(doc),"items"),*item;
     if(!yyjson_is_arr(items)){fail(e,VR_ERROR_UNAVAILABLE,"translation repair mapping absent");goto done;}

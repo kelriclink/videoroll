@@ -113,6 +113,12 @@ bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_
 /* Bound global reversible-stage maintenance to 100 candidates. DB-only;
  * does not claim jobs, quarantine publish, or start a Worker loop. */
 bool vr_worker_reconcile_exhausted(vr_db_pool *database,unsigned long *changed,vr_error *error);
+/* Only resident downloads. Synchronous downloads remain HTTP-owned. */
+bool vr_worker_reconcile_exhausted_downloads(vr_db_pool *database, unsigned long *changed,
+                                             vr_error *error);
+/* Only local/remote render stages, excluding remote Worker receipts. */
+bool vr_worker_reconcile_exhausted_renders(vr_db_pool *database, unsigned long *changed,
+                                          vr_error *error);
 bool vr_worker_reboot_topology_local(bool remote_renderer_enabled,const char *worker_gateway);
 bool vr_worker_recover_failed_subtitle(vr_db_pool *database,const char *storage_root,const char *job_id,vr_error *error);
 bool vr_worker_recover_failed_dubbing(vr_db_pool *database,const char *storage_root,const char *job_id,vr_error *error);

@@ -556,6 +556,54 @@ vr_task_read_status vr_task_get_json(vr_db_pool *database, const char *storage_r
     return VR_TASK_READ_OK;
 }
 
+vr_task_read_status vr_task_pipeline_json(vr_db_pool *database, const char *task_id,
+                                         long long limit, vr_json_payload *payload,
+                                         vr_error *error) {
+    static const char sql[] =
+        "SELECT jsonb_build_object('task_id',t.id,'task_status',upper(t.status::text),"
+        " 'workflow',CASE WHEN w.id IS NULL THEN NULL ELSE jsonb_build_object("
+        " 'id',w.id,'generation',w.generation,'state',w.state,"
+        " 'current_stage',w.current_stage,'updated_at'," VR_UTC_TIMESTAMP("w.updated_at") ") END,"
+        " 'jobs',jobs.items,'has_more',jobs.has_more)::text"
+        " FROM tasks t LEFT JOIN LATERAL ("
+        " SELECT id,generation,state,current_stage,updated_at FROM pipeline_runs"
+        " WHERE task_id=t.id AND engine='rust-v2'"
+        " ORDER BY generation DESC NULLS LAST,id DESC LIMIT 1"
+        " ) w ON true CROSS JOIN LATERAL ("
+        " SELECT COALESCE(jsonb_agg(item ORDER BY n) FILTER (WHERE n<=$2::int),"
+        " '[]'::jsonb) AS items,count(*)>$2::int AS has_more FROM ("
+        " SELECT row_number() OVER (ORDER BY j.updated_at DESC,j.id DESC) AS n,"
+        " jsonb_build_object('id',j.id,'stage',j.stage,'state',j.status,"
+        " 'attempts',j.attempt_count,'max_attempts',j.max_attempts,"
+        " 'needs_review',j.status='unknown',"
+        " 'render',CASE WHEN r.id IS NULL THEN NULL ELSE jsonb_build_object("
+        " 'id',r.id,'state',r.state,'progress',r.progress,'mode',r.mode) END,"
+        " 'last_error',left(j.last_error,1024),"
+        " 'available_at'," VR_UTC_TIMESTAMP("j.available_at") ","
+        " 'lease_until'," VR_UTC_TIMESTAMP("j.lease_until") ","
+        " 'updated_at'," VR_UTC_TIMESTAMP("j.updated_at") ") AS item"
+        " FROM operation_inbox j LEFT JOIN render_executions r ON r.job_id=j.id"
+        " AND r.task_id=t.id AND r.workflow_id=w.id AND r.runtime_engine='rust-v2'"
+        " WHERE j.workflow_id=w.id AND j.task_id=t.id"
+        " AND j.runtime_engine='rust-v2' AND j.generation=w.generation"
+        " ORDER BY j.updated_at DESC,j.id DESC LIMIT ($2::int+1)"
+        " ) recent) jobs WHERE t.id=$1::uuid";
+    char limit_text[16];
+    bool not_found = false;
+    if (database == NULL || task_id == NULL || payload == NULL || limit < 1 || limit > 100) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid task pipeline lookup");
+        return VR_TASK_READ_ERROR;
+    }
+    memset(payload, 0, sizeof(*payload));
+    (void)snprintf(limit_text, sizeof(limit_text), "%lld", limit);
+    const char *parameters[] = {task_id, limit_text};
+    if (!query_one_json(database, sql, 2, parameters, true, payload, &not_found, error)) {
+        return VR_TASK_READ_ERROR;
+    }
+    vr_error_clear(error);
+    return not_found ? VR_TASK_READ_NOT_FOUND : VR_TASK_READ_OK;
+}
+
 vr_task_read_status vr_task_get_visible_json(vr_db_pool *database,
                                              const char *task_id,
                                              vr_json_payload *payload,
@@ -1071,22 +1119,24 @@ vr_task_read_status vr_task_publish_jobs_json(vr_db_pool *database,
  * with an explicit UTF-8 character set also preserves internal spaces. */
 #define VR_BATCH_TRIM(expr) "btrim(" expr ",U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000')"
 
-vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
-                                                 const char *task_id,
-                                                 long long limit,
-                                                 vr_json_payload *payload,
-                                                 vr_error *error) {
+static vr_task_read_status read_publish_batches(vr_db_pool *database,
+                                                const char *task_id,
+                                                const char *batch_id,
+                                                long long limit,
+                                                vr_json_payload *payload,
+                                                vr_error *error) {
     static const char query_part_one[] =
         "WITH visible AS (SELECT id FROM tasks WHERE id=$1::uuid),"
         " batches AS (SELECT b.id,b.task_id,b.state,b.expected_targets,b.outcomes_json,"
         " b.cleanup_enqueued_at,b.finished_at,b.created_at,b.updated_at"
         " FROM publish_batches b WHERE b.task_id=$1::uuid"
-        " ORDER BY b.created_at DESC LIMIT $2::bigint),"
+        " AND ($3::uuid IS NULL OR b.id=$3::uuid)"
+        " ORDER BY b.created_at DESC,b.id DESC LIMIT $2::bigint),"
         " raw_jobs AS (SELECT DISTINCT ON (p.batch_id,p.platform,p.account_id)"
         " p.batch_id,p.platform || ':' || COALESCE(p.account_id::text,'default') AS outcome_key,"
         " p.id,p.state::text AS state,p.response_json"
-        " FROM publish_jobs p JOIN batches b ON b.id=p.batch_id"
-        " ORDER BY p.batch_id,p.platform,p.account_id,p.updated_at DESC,p.created_at DESC),"
+        " FROM publish_jobs p JOIN batches b ON b.id=p.batch_id AND b.task_id=p.task_id"
+        " ORDER BY p.batch_id,p.platform,p.account_id,p.updated_at DESC,p.created_at DESC,p.id DESC),"
         " messages AS (SELECT j.batch_id,j.outcome_key,j.id,j.state,"
         " CASE WHEN jsonb_typeof(j.response_json)='object' THEN COALESCE("
         " CASE WHEN jsonb_typeof(j.response_json->'error')='string'"
@@ -1121,19 +1171,22 @@ vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
         " ELSE message || ' (' || array_to_string(extras,', ') || ')' END END,'job_id',id)) AS outcomes"
         " FROM messages GROUP BY batch_id)";
     static const char query_part_two[] =
-        " SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM visible) THEN NULL::text"
-        " ELSE COALESCE(jsonb_agg(jsonb_build_object('id',b.id,'task_id',b.task_id,"
+        " , receipts AS (SELECT b.created_at,b.id,jsonb_build_object('id',b.id,'task_id',b.task_id,"
         " 'state',b.state,'expected_targets',b.expected_targets,'outcomes',"
         " (CASE WHEN jsonb_typeof(b.outcomes_json)='object' THEN b.outcomes_json"
         " ELSE '{}'::jsonb END) || COALESCE(j.outcomes,'{}'::jsonb),"
         " 'cleanup_enqueued_at'," VR_UTC_TIMESTAMP("b.cleanup_enqueued_at") ",'finished_at',"
         VR_UTC_TIMESTAMP("b.finished_at") ",'created_at'," VR_UTC_TIMESTAMP("b.created_at")
-        ",'updated_at'," VR_UTC_TIMESTAMP("b.updated_at") ") ORDER BY b.created_at DESC)::text,'[]') END"
-        " FROM batches b LEFT JOIN job_outcomes j ON j.batch_id=b.id";
+        ",'updated_at'," VR_UTC_TIMESTAMP("b.updated_at") ") AS data"
+        " FROM batches b LEFT JOIN job_outcomes j ON j.batch_id=b.id)"
+        " SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM visible) THEN NULL::text"
+        " WHEN $3::uuid IS NOT NULL THEN (SELECT data::text FROM receipts)"
+        " ELSE COALESCE((SELECT jsonb_agg(data ORDER BY created_at DESC,id DESC)::text FROM receipts),'[]') END,"
+        " EXISTS(SELECT 1 FROM visible)";
     char query[sizeof(query_part_one) + sizeof(query_part_extras) + sizeof(query_part_two) - 2U];
     char limit_text[32];
-    const char *parameters[2];
-    bool not_found = false;
+    const char *parameters[] = {task_id, limit_text, batch_id};
+    vr_db_result *result = NULL;
     int length;
 
     if (database == NULL || task_id == NULL || payload == NULL || limit < 1 || limit > 100) {
@@ -1150,18 +1203,43 @@ vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
         vr_error_set(error, VR_ERROR_INTERNAL, "publish batch limit serialization failed");
         return VR_TASK_READ_ERROR;
     }
-    parameters[0] = task_id;
-    parameters[1] = limit_text;
-    if (!query_one_json(database, query, 2, parameters, true,
-                        payload, &not_found, error)) {
+    if (!vr_db_query_params(database, query, 3, parameters, &result, error)) {
         return VR_TASK_READ_ERROR;
     }
-    if (not_found) {
+    vr_task_read_status status = VR_TASK_READ_ERROR;
+    if (vr_db_result_rows(result) != 1U) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unexpected publish batch result");
+    } else if (vr_db_result_is_null(result, 0U, 0U)) {
+        const char *task_exists = vr_db_result_value(result, 0U, 1U, NULL);
+        status = task_exists != NULL && strcmp(task_exists, "t") == 0
+            ? VR_TASK_READ_ITEM_NOT_FOUND : VR_TASK_READ_NOT_FOUND;
         vr_error_clear(error);
-        return VR_TASK_READ_NOT_FOUND;
+    } else if (copy_result_json(result, 0U, 0U, payload, error)) {
+        status = VR_TASK_READ_OK;
+        vr_error_clear(error);
     }
-    vr_error_clear(error);
-    return VR_TASK_READ_OK;
+    vr_db_result_free(result);
+    return status;
+}
+
+vr_task_read_status vr_task_publish_batches_json(vr_db_pool *database,
+                                                 const char *task_id,
+                                                 long long limit,
+                                                 vr_json_payload *payload,
+                                                 vr_error *error) {
+    return read_publish_batches(database, task_id, NULL, limit, payload, error);
+}
+
+vr_task_read_status vr_task_publish_batch_json(vr_db_pool *database,
+                                               const char *task_id,
+                                               const char *batch_id,
+                                               vr_json_payload *payload,
+                                               vr_error *error) {
+    if (batch_id == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "publish batch ID is required");
+        return VR_TASK_READ_ERROR;
+    }
+    return read_publish_batches(database, task_id, batch_id, 1, payload, error);
 }
 
 #undef VR_BATCH_TRIM

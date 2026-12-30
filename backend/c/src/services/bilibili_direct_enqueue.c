@@ -1,9 +1,8 @@
 #include "videoroll/bilibili_direct_enqueue.h"
-#include "videoroll/bilibili_direct_prepare.h"
+#include "bilibili_direct_private.h"
 #include "videoroll/publish_prepared_admission.h"
 #include <stdlib.h>
 #include <string.h>
-#include <yyjson.h>
 
 #define PLAN_MAX (2U*1024U*1024U)
 static int fail(vr_error *e,int status,const char *s){
@@ -25,7 +24,7 @@ static bool digest(const char *s){
 /* Candidate is locally constructed through B108; nonetheless recheck its
  * projection at the B89 typed boundary. No media bytes or request-supplied
  * proof is accepted here. B89 owns all task/asset/physical/lease checks. */
-static bool prepare_projection(const vr_bili_direct_candidate *c,const vr_config *cfg,
+bool vr_bili_direct_project(const vr_bili_direct_candidate *c,const vr_config *cfg,
     yyjson_doc *doc,vr_bili_prepared_publish *out,char **parts_json){
     *parts_json=NULL;memset(out,0,sizeof(*out));
     if(c->has_account!=c->has_fingerprint||(c->has_fingerprint&&!digest(c->cookie_fingerprint))||
@@ -135,13 +134,16 @@ int vr_bili_direct_locked_context_valid_draft(vr_bili_direct_locked_check check,
     return vr_publish_media_direct_scope_bind_tx_draft(c->scope,c->db,c->cfg,x->task_id,tx,cancel,e);
 #endif
 }
-static int direct_enqueue_core(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
+typedef enum { DIRECT_DRAFT, DIRECT_V1, TASK_ACTION_V1 } direct_mode;
+
+static int direct_enqueue_core(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,direct_mode mode,
     const char *body,size_t length,const atomic_bool *cancel,
     vr_review_transport transport,void *transport_context,bool trusted,const vr_review_trusted_authority *authority,char **response,bool *plain_error,bool *commit_uncertain,vr_error *e){
     if(!response||!plain_error)return fail(e,500,"internal server error");
     *response=NULL;*plain_error=false;
+    bool v1=mode!=DIRECT_DRAFT;
 #if !defined(VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE) || VR_ENABLE_QUALIFIED_BILIBILI_ADMISSION_BRIDGE != 1 || !defined(VR_ENABLE_QUALIFIED_BILIBILI_PREPARE) || VR_ENABLE_QUALIFIED_BILIBILI_PREPARE != 1
-    return fail(e,501,"Bilibili direct admission bridge is not enabled");
+    if(!v1)return fail(e,501,"Bilibili direct admission bridge is not enabled");
 #endif
 #if !defined(VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT) || VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT != 1
     if(transport)return fail(e,501,"AI publication review transport is not enabled");
@@ -158,23 +160,34 @@ static int direct_enqueue_core(vr_db_pool *db,const vr_config *cfg,vr_publish_me
     vr_bili_direct_candidate c={0};vr_bili_prepared_publish prepared={0};
     yyjson_doc *plan=NULL;char *parts_json=NULL;
     vr_db_transaction *tx=NULL;vr_db_result *set=NULL;
-    int status=scope?vr_bili_direct_prepare_bound_draft(db,cfg,scope,body,length,cancel,&c,plain_error,e):
-        vr_bili_direct_prepare_candidate(db,cfg,body,length,cancel,&c,plain_error,e);
+    int status;
+    if(v1)status=vr_bili_direct_prepare_v1(db,cfg,body,length,cancel,&c,plain_error,e);
+    else if(scope)status=vr_bili_direct_prepare_bound_draft(db,cfg,scope,body,length,cancel,&c,plain_error,e);
+    else status=vr_bili_direct_prepare_candidate(db,cfg,body,length,cancel,&c,plain_error,e);
     if(status!=200)goto done;
+    if(mode==TASK_ACTION_V1&&c.has_batch){
+        *plain_error=true;status=400;goto done;
+    }
     if(!c.media_plan_json||strlen(c.media_plan_json)>PLAN_MAX||
        !(plan=yyjson_read(c.media_plan_json,strlen(c.media_plan_json),0))||
-       !prepare_projection(&c,cfg,plan,&prepared,&parts_json)){
-        status=fail(e,501,"Bilibili prepared candidate projection is not qualified");goto done;
+       !vr_bili_direct_project(&c,cfg,plan,&prepared,&parts_json)){
+        status=fail(e,v1?500:501,"Bilibili prepared candidate projection is not qualified");goto done;
     }
     /* Same exact typed ArchiveMeta snapshot used for review and B89 intent.
      * Force=false; no skip flag, no fake stored approval or externally
      * supplied review result. No transaction spans model/credential work. */
-    status=trusted?vr_publish_review_ensure_approved_trusted(db,cfg->storage_root,c.task_id,
-         c.archive_meta_json,authority,cancel,e):
-         vr_publish_review_ensure_approved(db,cfg->storage_root,c.task_id,
+    if(v1)status=vr_publish_review_ensure_approved_v1(db,cfg->storage_root,c.task_id,c.archive_meta_json,cancel,e);
+    else if(trusted)status=vr_publish_review_ensure_approved_trusted(db,cfg->storage_root,c.task_id,
+         c.archive_meta_json,authority,cancel,e);
+    else status=vr_publish_review_ensure_approved(db,cfg->storage_root,c.task_id,
          c.archive_meta_json,cancel,NULL,NULL,e);
     if(status!=200)goto done;
     if(!active(cancel)){status=fail(e,503,"Bilibili preparation canceled");goto done;}
+    if(mode==TASK_ACTION_V1){
+        /* Shared task wrapper builds the platform-bearing receipt before
+         * committing the batch, job, workflow and worker fences together. */
+        status=vr_bili_publish_prepared(db,&prepared,cancel,response,e);goto done;
+    }
     status=500;
     if(!vr_db_transaction_begin(db,&tx,e)||
        !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='5000ms'",0,NULL,&set,e))goto done;
@@ -204,16 +217,52 @@ static int direct_enqueue_core(vr_db_pool *db,const vr_config *cfg,vr_publish_me
     {if(!vr_db_transaction_commit(tx,e)){tx=NULL;status=500;goto done;}tx=NULL;}
     status=200;
 done:
-    vr_db_result_free(set);if(tx)vr_db_transaction_rollback(tx);
+    vr_db_result_free(set);
+    if(tx&&!vr_db_transaction_rollback_checked(tx))status=500;
     if(status!=200){free(*response);*response=NULL;}
     free(parts_json);yyjson_doc_free(plan);vr_bili_direct_candidate_clear(&c);
     if(status==500)fail(e,500,"internal server error");
     return status;
 }
 
+static int v1_error(int status,bool plain_error,vr_error *e){
+    if(status==502)return fail(e,502,"upstream temporarily unavailable");
+    if(plain_error||!e)return status;
+    const char *prefix=NULL;
+    vr_error_code code=VR_ERROR_NONE;
+    switch(status){
+    case 400: prefix="invalid input: ";code=VR_ERROR_INVALID_ARGUMENT;break;
+    case 404: prefix="resource not found: ";code=VR_ERROR_NOT_FOUND;break;
+    case 409: prefix="conflict: ";code=VR_ERROR_CONFLICT;break;
+    default: return status;
+    }
+    if(strncmp(e->message,prefix,strlen(prefix))){
+        vr_error original=*e;
+        vr_error_set(e,code,"%s%s",prefix,original.message);
+    }
+    return status;
+}
+
+int vr_bili_direct_enqueue_v1(vr_db_pool *db,const vr_config *cfg,const char *body,size_t length,
+    const atomic_bool *cancel,char **response,bool *plain_error,vr_error *e){
+    int status=direct_enqueue_core(db,cfg,NULL,DIRECT_V1,body,length,cancel,NULL,NULL,false,NULL,response,plain_error,NULL,e);
+    return v1_error(status,plain_error&&*plain_error,e);
+}
+
+int vr_bili_task_enqueue_v1(vr_db_pool *db,const vr_config *cfg,const char *body,size_t length,
+    const atomic_bool *cancel,char **response,vr_error *e){
+    bool invalid_fields=false;
+    int status=direct_enqueue_core(db,cfg,NULL,TASK_ACTION_V1,body,length,cancel,NULL,NULL,false,NULL,response,&invalid_fields,NULL,e);
+    if(invalid_fields){
+        vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid input: invalid Bilibili task publish fields");
+        return 400;
+    }
+    return v1_error(status,false,e);
+}
+
 int vr_bili_direct_enqueue(vr_db_pool *db,const vr_config *cfg,const char *body,size_t length,const atomic_bool *cancel,
     vr_review_transport transport,void *transport_context,char **response,bool *plain_error,vr_error *e){
-    return direct_enqueue_core(db,cfg,NULL,body,length,cancel,transport,transport_context,false,NULL,response,plain_error,NULL,e);
+    return direct_enqueue_core(db,cfg,NULL,DIRECT_DRAFT,body,length,cancel,transport,transport_context,false,NULL,response,plain_error,NULL,e);
 }
 int vr_bili_direct_enqueue_locked_draft(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
     const char *body,size_t length,const atomic_bool *cancel,vr_review_transport transport,void *transport_context,
@@ -225,7 +274,7 @@ int vr_bili_direct_enqueue_locked_draft(vr_db_pool *db,const vr_config *cfg,vr_p
     char task[37]={0},account[37]={0};bool selected=false;
     int status=vr_bili_direct_scope_identity_draft(body,length,task,account,&selected,plain_error,e);if(status!=200)return status;
     status=vr_publish_media_direct_scope_verify_draft(scope,db,cfg,task,cancel,e);if(status!=200)return status;
-    return direct_enqueue_core(db,cfg,scope,body,length,cancel,transport,transport_context,false,NULL,response,plain_error,commit_uncertain,e);
+    return direct_enqueue_core(db,cfg,scope,DIRECT_DRAFT,body,length,cancel,transport,transport_context,false,NULL,response,plain_error,commit_uncertain,e);
 #endif
  }
 int vr_bili_direct_enqueue_trusted(vr_db_pool *db,const vr_config *cfg,
@@ -249,6 +298,6 @@ int vr_bili_direct_enqueue_trusted_locked_draft(vr_db_pool *db,const vr_config *
     char task[37]={0},account[37]={0};bool selected=false;
     int status=vr_bili_direct_scope_identity_draft(body,length,task,account,&selected,plain_error,e);if(status!=200)return status;
     status=vr_publish_media_direct_scope_verify_draft(scope,db,cfg,task,cancel,e);if(status!=200)return status;
-    return direct_enqueue_core(db,cfg,scope,body,length,cancel,NULL,NULL,true,authority,response,plain_error,commit_uncertain,e);
+    return direct_enqueue_core(db,cfg,scope,DIRECT_DRAFT,body,length,cancel,NULL,NULL,true,authority,response,plain_error,commit_uncertain,e);
 #endif
 }

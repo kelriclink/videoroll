@@ -26,4 +26,8 @@ bool vr_egress_response_header_plan(unsigned status,const vr_egress_response_fie
 bool vr_egress_response_project(unsigned status,const char *url,size_t url_len,
     const vr_egress_response_field *,size_t count,unsigned hop,unsigned max_redirects,
     const vr_egress_response_body *,char **json,vr_egress_fetch_error *);
+/* Standalone HTTP returns the original DTO without the fixture wrapper. */
+bool vr_egress_response_http(unsigned status,const char *url,size_t url_len,
+    const vr_egress_response_field *,size_t count,unsigned hop,unsigned max_redirects,
+    const vr_egress_response_body *,char **json,vr_egress_fetch_error *);
 #endif

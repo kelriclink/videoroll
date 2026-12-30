@@ -85,7 +85,8 @@ void vr_translate_test_plan_clear(vr_translate_test_plan *p){
     if(!p)return;
     vr_model_provider_clear(&p->provider);yyjson_mut_doc_free(p->body);memset(p,0,sizeof(*p));
 }
-static char *index_url(const char *raw,vr_error *e){
+char *vr_index_translate_url(const char *raw,vr_error *e){
+    if(!raw)raw=index_default_url;
     CURLU *url=curl_url();char *scheme=NULL,*host=NULL,*user=NULL,*password=NULL,*normalized=NULL,*out=NULL;
     if(!url){fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to parse Index URL");return NULL;}
     if(curl_url_set(url,CURLUPART_URL,raw,CURLU_NON_SUPPORT_SCHEME)!=CURLUE_OK||
@@ -125,7 +126,7 @@ bool vr_translate_test_prepare(const vr_translate_test_input *in,yyjson_val *set
         if(!vr_model_provider_resolve(profile,catalog,"","",p,e))goto done;
         out->operation="subtitle_translate_test";
     }else if(out->index_translate){
-        p->endpoint=index_url(endpoint?endpoint:index_default_url,e);if(!p->endpoint)goto done;
+        p->endpoint=vr_index_translate_url(endpoint?endpoint:index_default_url,e);if(!p->endpoint)goto done;
         p->model=copy_text(lit(index_model));p->api_type=copy_text(lit("index_translate"));
         if(!p->model||!p->api_type){fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate Index test plan");goto done;}
         p->max_output_tokens=bounded(yyjson_obj_get(settings,"index_max_tokens"),4096,128,8192);

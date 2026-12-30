@@ -11,6 +11,7 @@
 #include <yyjson.h>
 #define LIMIT (16U*1024U)
 #define JSON_LIMIT (2U*1024U*1024U)
+#define NAMED_COOKIE_PREFIX "dbplain:v1:"
 typedef struct {const char *s;size_t n;} span;
 static const char *keys[]={"cookie_enc","sessdata_enc","bili_jct_enc"};
 static const char *fields[]={"cookie","sessdata","bili_jct"};
@@ -199,24 +200,13 @@ static bool update(vr_json_document *record,vr_json_document *input,vr_error *e)
     }
     return true;
 }
-/* Source port of save_named_account. Deliberately unregistered at HTTP:
- * the existing raw-target protection is not qualified for a new write.
- * No provider, account check, default cookie fallback or credential return. */
-#if defined(VR_WITH_BILI_NAMED_SAVE) && VR_WITH_BILI_NAMED_SAVE == 1
+/* Preserve the named account row and rotate the credential atomically. */
 static bool named_alnum(unsigned char c) {
     return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9');
 }
-#endif
+
 int vr_bilibili_named_account_save(vr_db_pool *db,const char *body,size_t length,
                                   char **response,vr_error *e) {
-#if !defined(VR_WITH_BILI_NAMED_SAVE) || VR_WITH_BILI_NAMED_SAVE != 1
-    /* No CMake target defines this opt-in. Fail closed before reading body,
-       parsing credentials, or accessing the database in the normal library. */
-    (void)db;(void)body;(void)length;
-    if(response)*response=NULL;
-    vr_error_set(e,VR_ERROR_UNAVAILABLE,"named Bilibili account save is not qualified");
-    return 501;
-#else
     static const char upsert[]=
         "WITH saved AS (INSERT INTO accounts(id,platform,name,secrets_encrypted,"
         " rotated_at,is_active,check_state,last_checked_at,last_check_message)"
@@ -225,14 +215,14 @@ int vr_bilibili_named_account_save(vr_db_pool *db,const char *body,size_t length
         " rotated_at=now(),is_active=true,check_state='unchecked',last_checked_at=NULL,last_check_message=NULL"
         " RETURNING id,name) SELECT jsonb_build_object('id',id,'name',name,'is_active',true,"
         " 'check_state','unchecked','cookie_set',true)::text FROM saved";
-    vr_json_document *input=NULL;vr_db_result *row=NULL;
+    vr_json_document *input=NULL;vr_db_result *row=NULL;vr_db_transaction *tx=NULL;
     char *cookie=NULL,*encoded=NULL;size_t cookie_n=0U,encoded_n=0U;
     const char *name=NULL,*raw=NULL;size_t name_n=0U,raw_n=0U;
     int status=500;
     if (!response || !e || !db) return 500;
     *response=NULL;vr_error_clear(e);
     if (length>JSON_LIMIT) return 413;
-    if (!vr_json_parse(body,length,JSON_LIMIT,&input,e)) {
+    if (!vr_json_parse(body?body:"",length,JSON_LIMIT,&input,e)) {
         status=e->code==VR_ERROR_OUT_OF_MEMORY?500:400;
         vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid JSON body");goto done;
     }
@@ -260,7 +250,7 @@ int vr_bilibili_named_account_save(vr_db_pool *db,const char *body,size_t length
     cookie[raw_n]='\0';
     span v={cookie,raw_n};bool okay=trim(&v);
     if(okay&&v.n>=7U&&!strncasecmp(v.s,"cookie:",7U)){v.s+=7U;v.n-=7U;okay=trim(&v);}
-    if(!okay||!valid(v)){
+    if(!okay||!valid(v)||v.n>LIMIT-(sizeof(NAMED_COOKIE_PREFIX)-1U)){
         status=400;vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid Bilibili Cookie header");goto done;
     }
     span sess=cookie_part(v,"SESSDATA"),csrf=cookie_part(v,"bili_jct");
@@ -271,33 +261,49 @@ int vr_bilibili_named_account_save(vr_db_pool *db,const char *body,size_t length
     /* Original credential_values interprets special encoded prefixes. A
        submitted header is not a credential decoder request; retain these
        rare shapes as unqualified, never read a key or invoke decrypt here. */
-    if((v.n>=5U&&!memcmp(v.s,"gAAAA",5U))||(v.n>=11U&&!memcmp(v.s,"dbplain:v1:",11U))){
+    if((v.n>=5U&&!memcmp(v.s,"gAAAA",5U))||
+       (v.n>=sizeof(NAMED_COOKIE_PREFIX)-1U&&
+        !memcmp(v.s,NAMED_COOKIE_PREFIX,sizeof(NAMED_COOKIE_PREFIX)-1U))){
         status=400;vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"invalid Bilibili Cookie header");goto done;
     }
     okay=csrf.n>=12U&&csrf.n<=80U;
     for(size_t i=0U;okay&&i<csrf.n;++i) okay=named_alnum((unsigned char)csrf.s[i]);
     if(!okay){status=400;vr_error_set(e,VR_ERROR_INVALID_ARGUMENT,"Bilibili CSRF token invalid");goto done;}
-    /* Existing legacy representation is dbplain:v1 (not encryption despite
-       the historical column name). Parameterized and not returned.
-       Bound-parameter server log policy is not qualified by this source. */
+    /* The legacy storage format is plaintext with a prefix. Keep the
+       encoded value inside the parameterized write and out of its receipt. */
     if(!vr_secret_compat_encode(v.s,v.n,&encoded,&encoded_n,e))goto done;
-    if(!encoded||encoded_n!=v.n+11U||memcmp(encoded,"dbplain:v1:",11U)) {
+    if(!encoded||encoded_n!=v.n+sizeof(NAMED_COOKIE_PREFIX)-1U||
+       memcmp(encoded,NAMED_COOKIE_PREFIX,sizeof(NAMED_COOKIE_PREFIX)-1U)) {
         vr_error_set(e,VR_ERROR_INTERNAL,"invalid encoded account credential");goto done;
     }
-    if(!vr_db_query_params(db,upsert,2,(const char *const[]){name,encoded},&row,e))goto done;
+    if(!vr_db_transaction_begin(db,&tx,e))goto done;
+    const char *const local_settings[]={
+        "SET LOCAL statement_timeout='5s'",
+        "SET LOCAL log_parameter_max_length=0",
+        "SET LOCAL log_parameter_max_length_on_error=0"
+    };
+    for(size_t i=0U;i<sizeof(local_settings)/sizeof(local_settings[0]);++i){
+        if(!vr_db_transaction_query(tx,local_settings[i],0,NULL,&row,e))goto done;
+        vr_db_result_free(row);row=NULL;
+    }
+    if(!vr_db_transaction_query(tx,upsert,2,(const char *const[]){name,encoded},&row,e))goto done;
     if(vr_db_result_rows(row)!=1U||vr_db_result_columns(row)!=1U){
         vr_error_set(e,VR_ERROR_INTERNAL,"invalid named account receipt");goto done;
     }
     size_t n=0U;const char *receipt=vr_db_result_value(row,0,0,&n);
     if(!receipt||n>1024U){vr_error_set(e,VR_ERROR_INTERNAL,"invalid named account receipt");goto done;}
     *response=malloc(n+1U);if(!*response){vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"allocation failed");goto done;}
-    memcpy(*response,receipt,n);(*response)[n]='\0';status=200;
+    memcpy(*response,receipt,n);(*response)[n]='\0';
+    const bool committed=vr_db_transaction_commit(tx,e);
+    tx=NULL;
+    if(committed)status=200;
 done:
-    vr_db_result_free(row);vr_json_document_free(input);
+    vr_db_result_free(row);
+    if(tx)vr_db_transaction_rollback(tx);
+    vr_json_document_free(input);
     vr_secret_compat_free(cookie,cookie_n);vr_secret_compat_free(encoded,encoded_n);
     if(status!=200){free(*response);*response=NULL;}
     return status;
-#endif
 }
 int vr_bilibili_auth_settings(vr_db_pool *db,const char *body,size_t length,char **response,vr_error *e){
     vr_db_result *row=NULL;vr_db_transaction *tx=NULL;

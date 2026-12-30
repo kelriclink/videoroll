@@ -1,15 +1,21 @@
-/* B218 typed source-only response. Included by admission owner TU;
- * no independent parser entry accepting arbitrary provider Values. */
+/* ASR response normalization shared by the subtitle worker and the
+ * original gated admission diagnostics. Authority stays in each caller. */
 #include "videoroll/subtitle_asr_semantic.h"
 #include "videoroll/subtitle_asr_timing.h"
 #include "videoroll/subtitle_asr_overlap.h"
 #include <unicode/utf8.h>
+#include <unicode/uchar.h>
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
 
+#ifdef VR_NATIVE_EXTERNAL_NORMALIZE
+#define NORM_SEGMENTS VR_ASR_OVERLAP_MAX_CUES
+#define NORM_WORDS VR_SEMANTIC_MAX_TIMELINE_WORDS
+#else
 #define NORM_SEGMENTS 2048U
 #define NORM_WORDS VR_SEMANTIC_MAX_WORDS
+#endif
 #define NORM_TEXT_BYTES (1024U*1024U)
 typedef struct { bool present; double value; } norm_optional;
 typedef struct {
@@ -19,6 +25,7 @@ typedef struct {
     double start,end;
     char *text;
     norm_quality quality;
+    size_t ordinal;
 } norm_segment;
 typedef struct {
     vr_semantic_word word;
@@ -38,8 +45,13 @@ typedef enum {CACHE_NONE,CACHE_ABSENT,CACHE_EXISTING_MISS,CACHE_HELD,CACHE_UNCER
 typedef enum {GLOBAL_NONE,GLOBAL_HELD,GLOBAL_ACCEPTED,GLOBAL_FINAL} norm_global_state;
 struct vr_remote_asr_normalized {
     norm_state state;
+#ifdef VR_NATIVE_EXTERNAL_NORMALIZE
+    norm_segment *segments; size_t segment_count,segment_capacity;
+    norm_word *words; size_t word_count,word_capacity;
+#else
     norm_segment segments[NORM_SEGMENTS];size_t segment_count;
     norm_word words[NORM_WORDS];size_t word_count;
+#endif
     bool has_words;
     char *text,*language;
     yyjson_val *timing_vad; /* borrowed exclusively from retained B198 document */
@@ -63,11 +75,16 @@ static void norm_free(vr_remote_asr_normalized *n){
     if(!n)return;
     for(size_t i=0;i<n->segment_count;++i)free(n->segments[i].text);
     for(size_t i=0;i<n->cue_count;++i){free(n->cues[i].text);free(n->cues[i].secondary_text);}
+#ifdef VR_NATIVE_EXTERNAL_NORMALIZE
+    free(n->segments);free(n->words);
+#endif
     free(n->vad_spans);free(n->cues);free(n->text);free(n->language);yyjson_doc_free(n->cache_doc);free(n);
 }
-#if defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
-    defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1
+#if defined(VR_NATIVE_EXTERNAL_NORMALIZE) || (defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE) && VR_WITH_UNQUALIFIED_REMOTE_ASR_WIRE == 1 && \
+    defined(VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION) && VR_WITH_UNQUALIFIED_REMOTE_ASR_ADMISSION == 1)
+#ifndef VR_NATIVE_EXTERNAL_NORMALIZE
 static bool norm_authority(void){return false;}
+#endif
 static bool norm_white(UChar32 c){
     return (c>=9&&c<=13)||c==32||c==0x85||c==0xa0||c==0x1680||
         (c>=0x2000&&c<=0x200a)||c==0x2028||c==0x2029||c==0x202f||c==0x205f||c==0x3000;
@@ -76,10 +93,12 @@ static bool norm_bounds(const char *s,size_t n,size_t *lo,size_t *hi,size_t *sca
     if(!s||n>NORM_TEXT_BYTES||memchr(s,0,n))return false;
     *lo=n;*hi=0;*scalars=0;*nonwhite=0;*ascii=true;
     for(int32_t i=0;(size_t)i<n;){int32_t pos=i;UChar32 c;U8_NEXT((const uint8_t *)s,i,(int32_t)n,c);
-        if(c<0)return false;++*scalars;if(c>=128)*ascii=false;
+        if(c<0)return false;
+        ++*scalars;if(c>=128)*ascii=false;
         if(!norm_white(c)){if(*lo==n)*lo=(size_t)pos;*hi=(size_t)i;++*nonwhite;}
     }
-    if(!*hi)*lo=0;return true;
+    if(!*hi)*lo=0;
+    return true;
 }
 static char *norm_copy(const char *s,size_t n){
     size_t lo,hi,count,nonwhite;bool ascii;
@@ -106,7 +125,8 @@ static yyjson_val *norm_get(yyjson_val *v,const char *key){
     return yyjson_is_obj(v)?yyjson_obj_get(v,key):NULL;
 }
 static bool norm_number(yyjson_val *v,double *out){
-    if(!yyjson_is_num(v))return false;*out=yyjson_get_num(v);return isfinite(*out);
+    if(!yyjson_is_num(v))return false;
+    *out=yyjson_get_num(v);return isfinite(*out);
 }
 static norm_optional norm_opt(yyjson_val *v,bool *valid){
     norm_optional o={0};if(!v||yyjson_is_null(v))return o;
@@ -126,11 +146,22 @@ static norm_state norm_serde_segment(yyjson_val *v,norm_segment *s){
 }
 static bool norm_push(vr_remote_asr_normalized *n,norm_segment *s){
     if(!s->text||n->segment_count>=NORM_SEGMENTS){free(s->text);s->text=NULL;return false;}
-    n->segments[n->segment_count++]=*s;s->text=NULL;return true;
+#ifdef VR_NATIVE_EXTERNAL_NORMALIZE
+    if(n->segment_count==n->segment_capacity){
+        size_t cap=n->segment_capacity?n->segment_capacity*2U:32U;
+        if(cap>NORM_SEGMENTS)cap=NORM_SEGMENTS;
+        norm_segment *p=realloc(n->segments,cap*sizeof(*p));
+        if(!p){free(s->text);s->text=NULL;return false;}
+        n->segments=p;n->segment_capacity=cap;
+    }
+#endif
+    s->ordinal=n->segment_count;n->segments[n->segment_count++]=*s;s->text=NULL;return true;
 }
 static bool norm_language(vr_remote_asr_normalized *n,yyjson_val *v){
-    if(!yyjson_is_str(v))return true;n->language=norm_string(v,0);return n->language!=NULL;
+    if(!yyjson_is_str(v))return true;
+    n->language=norm_string(v,0);return n->language!=NULL;
 }
+static double norm_clamp(double x,double lo,double hi){return fmin(fmax(x,lo),hi);}
 static norm_state norm_groq(yyjson_val *root,vr_remote_asr_normalized *n){
     if(!yyjson_is_obj(root))return yyjson_is_arr(root)?NORM_HELD:NORM_SCHEMA;
     yyjson_val *rows=norm_get(root,"segments"),*text=norm_get(root,"text"),*lang=norm_get(root,"language");
@@ -142,7 +173,8 @@ static norm_state norm_groq(yyjson_val *root,vr_remote_asr_normalized *n){
     size_t i,max;yyjson_val *v;
     yyjson_arr_foreach(rows,i,max,v){
         norm_segment s={0};norm_state st=norm_serde_segment(v,&s);
-        if(st!=NORM_READY)return st;if(!norm_push(n,&s))return NORM_HELD;
+        if(st!=NORM_READY)return st;
+        if(!norm_push(n,&s))return NORM_HELD;
     }return NORM_READY;
 }
 /* Rust Cloudflare accepts finite numeric strings; never coerce malformed
@@ -159,14 +191,15 @@ static bool norm_cf_number(yyjson_val *v,double def,double *out){
     if(i<n&&s[i]=='.'){++i;while(i<n&&s[i]>='0'&&s[i]<='9'){++i;++digits;}}
     if(i<n&&(s[i]=='e'||s[i]=='E')){
         ++i;if(i<n&&(s[i]=='+'||s[i]=='-'))++i;size_t begin=i;
-        while(i<n&&s[i]>='0'&&s[i]<='9')++i;if(i==begin)return true;
+        while(i<n&&s[i]>='0'&&s[i]<='9')++i;
+        if(i==begin)return true;
     }
     if(!digits||i!=n)return true;
     locale_t loc=newlocale(LC_NUMERIC_MASK,"C",(locale_t)0);if(!loc)return false;
     char *end=NULL;x=strtod_l(s,&end,loc);freelocale(loc);
-    if(end==s+n&&isfinite(x))*out=x;return true;
+    if(end==s+n&&isfinite(x))*out=x;
+    return true;
 }
-static double norm_clamp(double x,double lo,double hi){return fmin(fmax(x,lo),hi);}
 static norm_state norm_cf(yyjson_val *root,double duration,vr_remote_asr_normalized *n){
     if(!yyjson_is_obj(root)||yyjson_is_false(norm_get(root,"success")))return NORM_REJECTED;
     yyjson_val *result=norm_get(root,"result");if(!yyjson_is_obj(result))result=root;
@@ -199,10 +232,11 @@ static norm_state norm_cf(yyjson_val *root,double duration,vr_remote_asr_normali
     }
     if(!n->segment_count){
         norm_segment s={.start=0,.end=duration,.text=norm_string(norm_get(result,"text"),2)};
-        if(!s.text)return NORM_HELD;if(*s.text&&duration>0){if(!norm_push(n,&s))return NORM_HELD;}else free(s.text);
+        if(!s.text)return NORM_HELD;
+        if(*s.text&&duration>0){if(!norm_push(n,&s))return NORM_HELD;}else free(s.text);
     }return NORM_READY;
 }
-static bool norm_words(yyjson_val *rows,double duration,norm_word *words,size_t *count){
+static bool norm_words(yyjson_val *rows,double duration,norm_word *words,size_t capacity,size_t *count){
     *count=0;size_t i,max;yyjson_val *v;
     yyjson_arr_foreach(rows,i,max,v){
         yyjson_val *t=norm_get(v,"word");if(!yyjson_is_str(t))continue;
@@ -212,7 +246,7 @@ static bool norm_words(yyjson_val *rows,double duration,norm_word *words,size_t 
         double start,end,prob;if(!norm_number(norm_get(v,"start"),&start)||!norm_number(norm_get(v,"end"),&end))continue;
         start=norm_clamp(start,0,duration);end=norm_clamp(end,0,duration);
         if(end<=start)continue;
-        if(*count>=NORM_WORDS||bytes>VR_SEMANTIC_MAX_WORD_BYTES)return false;
+        if(*count>=capacity||bytes>VR_SEMANTIC_MAX_WORD_BYTES)return false;
         bool has=norm_number(norm_get(v,"probability"),&prob);
         words[*count]=(norm_word){.word={.start=start,.end=end,.text=p,.bytes=bytes,.has_probability=has,
             .probability=has?norm_clamp(prob,0,1):0},.ordinal=i};
@@ -225,49 +259,67 @@ static int norm_word_cmp(const void *a,const void *b){
     if(x->word.end!=y->word.end)return x->word.end<y->word.end?-1:1;
     return (x->ordinal>y->ordinal)-(x->ordinal<y->ordinal);
 }
-static bool norm_after(norm_segment *x,norm_segment *y){
-    return x->start>y->start||(x->start==y->start&&x->end>y->end);
-}
 static unsigned norm_class(norm_quality q){
     return (q.no_speech.present&&q.no_speech.value>0.85?1U:0U)|
         (q.logprob.present&&q.logprob.value< -1?2U:0U)|
         (q.compression.present&&q.compression.value>3.5?4U:0U);
 }
 static bool norm_regroup(norm_word *words,size_t count,norm_quality q,double seconds,size_t chars,vr_remote_asr_normalized *n){
-    if(!count)return true;qsort(words,count,sizeof(*words),norm_word_cmp);
-    vr_semantic_word plain[NORM_WORDS];for(size_t i=0;i<count;++i)plain[i]=words[i].word;
-    vr_semantic_span groups[NORM_WORDS];size_t groups_n=0;
-    if(!vr_semantic_groups(plain,count,seconds,chars,groups,&groups_n))return false;
+    if(!count)return true;
+    qsort(words,count,sizeof(*words),norm_word_cmp);
+    vr_semantic_word *plain=malloc(count*sizeof(*plain));
+    vr_semantic_span *groups=malloc(count*sizeof(*groups));size_t groups_n=0;
+    bool okay=false;
+    if(!plain||!groups)goto done;
+    for(size_t i=0;i<count;++i)plain[i]=words[i].word;
+    if(!vr_semantic_groups(plain,count,seconds,chars,groups,&groups_n))goto done;
     size_t cursor=0;
     for(size_t i=0;i<groups_n;++i){
-        if(groups[i].lo!=cursor||groups[i].hi<=cursor||groups[i].hi>count)return false;
-        vr_semantic_description d={0};if(!vr_semantic_describe(plain+cursor,groups[i].hi-cursor,&d))return false;
+        if(groups[i].lo!=cursor||groups[i].hi<=cursor||groups[i].hi>count)goto done;
+        vr_semantic_description d;if(!vr_semantic_describe(plain+cursor,groups[i].hi-cursor,&d))goto done;
         if(d.bytes){norm_segment s={.start=d.start,.end=d.end,.text=norm_copy(d.text,d.bytes),.quality=q};
             if(d.has_confidence)s.quality.confidence=(norm_optional){true,d.confidence};
-            if(!norm_push(n,&s))return false;}
+            if(!norm_push(n,&s))goto done;}
         cursor=groups[i].hi;
-    }return cursor==count;
+    }
+    okay=cursor==count;
+done:
+    free(plain);free(groups);return okay;
 }
-/* Compare the complete normalized sequence, never promote partial words.
- * For non-ASCII, exact joined equality proves normalization equality;
- * other multilingual comparisons remain held instead of guessed. */
+/* Rust's word join only changes spacing. Compare the alphanumeric
+ * streams directly, including the lowercase expansion of U+0130. */
+typedef struct {const char *text;int32_t at,len;bool dot;} norm_letters;
+static UChar32 norm_next_letter(norm_letters *it){
+    if(it->dot){it->dot=false;return 0x307;}
+    while(it->at<it->len){
+        UChar32 c;U8_NEXT((const uint8_t *)it->text,it->at,it->len,c);
+        int8_t type=u_charType(c);
+        if(!u_hasBinaryProperty(c,UCHAR_ALPHABETIC)&&type!=U_DECIMAL_DIGIT_NUMBER&&
+           type!=U_LETTER_NUMBER&&type!=U_OTHER_NUMBER)continue;
+        if(c==0x130){it->dot=true;return 'i';}
+        return u_tolower(c);
+    }
+    return -1;
+}
 static bool norm_complete(norm_word *words,size_t count,yyjson_val *raw,const char *text,bool *complete){
     *complete=false;if(!yyjson_is_arr(raw)||!count||count!=yyjson_arr_size(raw))return true;
-    vr_semantic_word plain[NORM_WORDS];for(size_t i=0;i<count;++i)plain[i]=words[i].word;
-    vr_semantic_description d={0};if(!vr_semantic_describe(plain,count,&d))return false;
-    if(!strcmp(text,d.text)){*complete=true;return true;}
-    const unsigned char *a=(const unsigned char *)text,*b=(const unsigned char *)d.text;
-    for(size_t i=0;a[i];++i)if(a[i]>=128)return false;for(size_t i=0;b[i];++i)if(b[i]>=128)return false;
-    for(;;){
-        while(*a&&!((*a>='0'&&*a<='9')||(*a>='a'&&*a<='z')||(*a>='A'&&*a<='Z')))++a;
-        while(*b&&!((*b>='0'&&*b<='9')||(*b>='a'&&*b<='z')||(*b>='A'&&*b<='Z')))++b;
-        unsigned x=*a,y=*b;if(x>='A'&&x<='Z')x+=32;if(y>='A'&&y<='Z')y+=32;
-        if(x!=y)return true;if(!x){*complete=true;return true;}++a;++b;
+    norm_letters a={.text=text,.len=(int32_t)strlen(text)};
+    for(size_t i=0;i<count;++i){
+        norm_letters b={.text=words[i].word.text,.len=(int32_t)words[i].word.bytes};
+        UChar32 c;
+        while((c=norm_next_letter(&b))>=0)if(norm_next_letter(&a)!=c)return true;
     }
+    *complete=norm_next_letter(&a)<0;return true;
 }
 static bool norm_append_words(norm_word *dst,size_t *count,const norm_word *src,size_t size){
     if(size>NORM_WORDS-*count)return false;
     for(size_t i=0;i<size;++i){dst[*count]=src[i];dst[*count].ordinal=*count;++*count;}return true;
+}
+static int norm_segment_cmp(const void *a,const void *b){
+    const norm_segment *x=a,*y=b;
+    if(x->start!=y->start)return x->start<y->start?-1:1;
+    if(x->end!=y->end)return x->end<y->end?-1:1;
+    return (x->ordinal>y->ordinal)-(x->ordinal<y->ordinal);
 }
 typedef struct {char *s[NORM_SEGMENTS];size_t len[NORM_SEGMENTS],count;} norm_chunks;
 /* Emit into the final merged list exactly as external_text_chunks:
@@ -287,14 +339,16 @@ static bool norm_chunk_add(norm_chunks *c,const char *p,size_t bytes,size_t char
 static bool norm_text_unit(norm_chunks *c,const char *p,size_t n,size_t max){
     size_t lo,hi,chars,nonwhite;bool ascii;
     if(!norm_bounds(p,n,&lo,&hi,&chars,&nonwhite,&ascii))return false;
-    if(!hi)return true;p+=lo;n=hi-lo;
+    if(!hi)return true;
+    p+=lo;n=hi-lo;
     if(!norm_bounds(p,n,&lo,&hi,&chars,&nonwhite,&ascii))return false;
     if(chars<=max)return norm_chunk_add(c,p,n,chars,max);
     if(chars==nonwhite){
         int32_t start=0;size_t k=0;
         for(int32_t i=0;(size_t)i<n;){UChar32 cp;U8_NEXT((const uint8_t *)p,i,(int32_t)n,cp);
             if(++k==max||(size_t)i==n){
-                if(!norm_chunk_add(c,p+start,(size_t)(i-start),k,max))return false;start=i;k=0;
+                if(!norm_chunk_add(c,p+start,(size_t)(i-start),k,max))return false;
+                start=i;k=0;
             }
         }return true;
     }
@@ -308,7 +362,8 @@ static bool norm_text_unit(norm_chunks *c,const char *p,size_t n,size_t max){
         size_t token_chars=0;
         while((size_t)i<n){
             after=i;U8_NEXT((const uint8_t *)p,after,(int32_t)n,cp);
-            if(norm_white(cp))break;i=after;++token_chars;
+            if(norm_white(cp))break;
+            i=after;++token_chars;
         }
         size_t token_bytes=(size_t)(i-start);
         if(part_bytes&&part_chars+1+token_chars>max){
@@ -345,19 +400,21 @@ static bool norm_fallback_split(vr_remote_asr_normalized *n,const norm_segment *
             c->s[i]=NULL;if(!norm_push(n,&x)){ok=false;break;}cursor=end;
         }
     }
-    for(size_t i=0;i<c->count;++i)free(c->s[i]);free(c);return ok;
+    for(size_t i=0;i<c->count;++i)free(c->s[i]);
+    free(c);return ok;
 }
-static norm_state norm_external(yyjson_val *root,double duration,double seconds,size_t chars,vr_remote_asr_normalized *n){
+static norm_state norm_external_project(yyjson_val *root,double duration,double seconds,size_t chars,
+    vr_remote_asr_normalized *n,norm_word *pending,norm_word *row,size_t row_cap){
     char *top=norm_string(norm_get(root,"text"),1);if(!top)return NORM_HELD;n->text=top;
     if(!norm_language(n,norm_get(root,"language")))return NORM_HELD;
-    yyjson_val *rows=norm_get(root,"segments");norm_word pending[NORM_WORDS],row[NORM_WORDS];size_t count=0,row_n=0;
+    yyjson_val *rows=norm_get(root,"segments");size_t count=0,row_n=0;
     norm_quality quality={0};n->has_words=true;
     size_t i,max;yyjson_val *v;
     yyjson_arr_foreach(rows,i,max,v){
         yyjson_val *raw=norm_get(v,"words");
-        if(!norm_words(raw,duration,row,&row_n))return NORM_HELD;
+        if(!norm_words(raw,duration,row,row_cap,&row_n))return NORM_HELD;
         norm_segment seg={0};norm_state typed=norm_serde_segment(v,&seg);
-        if(typed==NORM_HELD)return NORM_HELD;
+        if(typed==NORM_HELD&&!yyjson_is_arr(v))return NORM_HELD;
         norm_quality next=typed==NORM_READY?seg.quality:(norm_quality){0};
         char *text=norm_string(norm_get(v,"text"),1);
         if(!text){free(seg.text);return NORM_HELD;}
@@ -392,7 +449,7 @@ static norm_state norm_external(yyjson_val *root,double duration,double seconds,
         }free(text);free(seg.text);
     }
     if(count&&!norm_regroup(pending,count,quality,seconds,chars,n))return NORM_HELD;
-    if(!norm_words(norm_get(root,"words"),duration,row,&row_n))return NORM_HELD;
+    if(!norm_words(norm_get(root,"words"),duration,row,row_cap,&row_n))return NORM_HELD;
     if(!yyjson_arr_size(rows)){
         if(*top){bool complete;
             if(!norm_complete(row,row_n,norm_get(root,"words"),top,&complete))return NORM_HELD;
@@ -401,10 +458,9 @@ static norm_state norm_external(yyjson_val *root,double duration,double seconds,
         if(n->has_words&&!norm_append_words(n->words,&n->word_count,row,row_n))return NORM_HELD;
     }
     if(!n->has_words)n->word_count=0;
-    else qsort(n->words,n->word_count,sizeof(*n->words),norm_word_cmp);
+    else if(n->word_count>1U)qsort(n->words,n->word_count,sizeof(*n->words),norm_word_cmp);
     if(!n->segment_count&&!norm_regroup(row,row_n,(norm_quality){0},seconds,chars,n))return NORM_HELD;
-    for(size_t j=1;j<n->segment_count;++j){norm_segment s=n->segments[j];size_t k=j;
-        while(k&&norm_after(&n->segments[k-1],&s)){n->segments[k]=n->segments[k-1];--k;}n->segments[k]=s;}
+    if(n->segment_count>1U)qsort(n->segments,n->segment_count,sizeof(*n->segments),norm_segment_cmp);
     if(!n->segment_count&&*top){
         if(duration>seconds)return NORM_UNTIMED;
         norm_segment s={.start=0,.end=duration,.text=norm_copy(top,strlen(top))};
@@ -418,11 +474,33 @@ static norm_state norm_external(yyjson_val *root,double duration,double seconds,
         p[cursor]=0;free(n->text);n->text=p;
     }return NORM_READY;
 }
+static norm_state norm_external(yyjson_val *root,double duration,double seconds,size_t chars,vr_remote_asr_normalized *n){
+#ifdef VR_NATIVE_EXTERNAL_NORMALIZE
+    size_t top=yyjson_arr_size(norm_get(root,"words")),total=0,largest=top,i,max;
+    yyjson_val *item;
+    yyjson_arr_foreach(norm_get(root,"segments"),i,max,item){
+        size_t len=yyjson_arr_size(norm_get(item,"words"));
+        if(len>NORM_WORDS-total)return NORM_HELD;
+        total+=len;if(len>largest)largest=len;
+    }
+    if(top>NORM_WORDS)return NORM_HELD;
+    size_t cap=total>top?total:top;
+    n->words=calloc(cap?cap:1U,sizeof(*n->words));
+    n->word_capacity=cap;
+    norm_word *pending=calloc(total?total:1U,sizeof(*pending));
+    norm_word *row=calloc(largest?largest:1U,sizeof(*row));
+    norm_state st=!n->words||!pending||!row?NORM_HELD:
+        norm_external_project(root,duration,seconds,chars,n,pending,row,largest);
+    free(pending);free(row);return st;
+#else
+    norm_word pending[NORM_WORDS],row[NORM_WORDS];
+    return norm_external_project(root,duration,seconds,chars,n,pending,row,NORM_WORDS);
+#endif
+}
 /* B226: Rust normalize_asr, applied only after an accepted B218 receipt.
  * Preserve complete overlap: original caller supplies keep_after_ms=0.
  * The separate authority stays hard false; a future owner must bind these
  * geometry inputs to the same media generation and original window. */
-static bool norm_window_authority(void){return false;}
 static uint64_t norm_u64(double v){
     if(!(v>0.0))return 0;
     /* Rust f64 -> u64 saturating cast; 2^64 is exactly representable. */
@@ -436,17 +514,15 @@ static void norm_drop_cues(norm_cue *cues,size_t count){
     for(size_t i=0;i<count;++i)free(cues[i].text);
     free(cues);
 }
-static norm_window_state norm_window_project(vr_remote_asr_normalized *n,
-        const vr_remote_asr_wire_owner *o,uint64_t keep_after_ms){
-    if(!norm_window_authority()||!n||n->state!=NORM_READY||!o||!o->normalized_window_owned||
-       !isfinite(o->source_duration)||!isfinite(o->window_start)||o->source_duration<=0||
-       o->window_start<0||o->window_start>=o->source_duration||
-       o->audio_duration>o->source_duration-o->window_start||
+static norm_window_state norm_window_cues(vr_remote_asr_normalized *n,double duration,
+        double start_at,uint64_t keep_after_ms){
+    if(!n||n->state!=NORM_READY||!isfinite(duration)||!isfinite(start_at)||
+       duration<=0||start_at<0||start_at>=duration||
        n->cues||n->cue_count||n->window_state!=WINDOW_NONE)return WINDOW_HELD;
     /* Original caller: offset is rounded, whole source duration truncated.
      * Bound total duration to avoid Rust midpoint addition overflow. */
-    uint64_t duration_ms=norm_u64(o->source_duration*1000.0);
-    uint64_t offset_ms=norm_u64(round(o->window_start*1000.0));
+    uint64_t duration_ms=norm_u64(duration*1000.0);
+    uint64_t offset_ms=norm_u64(round(start_at*1000.0));
     if(duration_ms>UINT64_MAX/2||keep_after_ms>duration_ms)return WINDOW_HELD;
     size_t lo,hi,chars,nonwhite;bool ascii;
     if(!n->segment_count){
@@ -458,7 +534,8 @@ static norm_window_state norm_window_project(vr_remote_asr_normalized *n,
         return WINDOW_READY;
     }
     norm_cue *cues=calloc(n->segment_count,sizeof(*cues));if(!cues)return WINDOW_HELD;
-    bool reject[NORM_SEGMENTS]={0};size_t count=0,accepted=0;
+    bool *reject=calloc(n->segment_count,sizeof(*reject));size_t count=0,accepted=0;
+    if(!reject){free(cues);return WINDOW_HELD;}
     for(size_t i=0;i<n->segment_count;++i){
         const norm_segment *s=&n->segments[i];
         if(!isfinite(s->start)||!isfinite(s->end)||s->start<0.0||s->end<=s->start)continue;
@@ -467,17 +544,17 @@ static norm_window_state norm_window_project(vr_remote_asr_normalized *n,
         if(end>duration_ms)end=duration_ms;
         if(start>=end||(start+end)/2<keep_after_ms)continue;
         if(!s->text||!norm_bounds(s->text,strlen(s->text),&lo,&hi,&chars,&nonwhite,&ascii)){
-            norm_drop_cues(cues,count);return WINDOW_HELD;
+            free(reject);norm_drop_cues(cues,count);return WINDOW_HELD;
         }
         if(hi<=lo)continue;
         /* Rust checks raw scalar count before trim, only for usable timings. */
         if(chars>5000U){
-            norm_drop_cues(cues,count);
+            free(reject);norm_drop_cues(cues,count);
             n->window_error="ASR segment exceeds safe length";
             return WINDOW_UNAVAILABLE;
         }
         char *text=norm_copy(s->text+lo,hi-lo);
-        if(!text){norm_drop_cues(cues,count);return WINDOW_HELD;}
+        if(!text){free(reject);norm_drop_cues(cues,count);return WINDOW_HELD;}
         norm_optional confidence=s->quality.confidence;
         if(!confidence.present&&s->quality.no_speech.present)
             confidence=(norm_optional){true,1.0-s->quality.no_speech.value};
@@ -501,8 +578,16 @@ static norm_window_state norm_window_project(vr_remote_asr_normalized *n,
     }
     /* If all valid rows were rejected, retain complete original valid
      * timeline, without resurrecting invalid times or missing text. */
-    n->cues=cues;n->cue_count=count;
+    free(reject);n->cues=cues;n->cue_count=count;
     return WINDOW_READY;
+}
+#ifndef VR_NATIVE_EXTERNAL_NORMALIZE
+static bool norm_window_authority(void){return false;}
+static norm_window_state norm_window_project(vr_remote_asr_normalized *n,
+        const vr_remote_asr_wire_owner *o,uint64_t keep_after_ms){
+    if(!norm_window_authority()||!o||!o->normalized_window_owned||
+       o->audio_duration>o->source_duration-o->window_start)return WINDOW_HELD;
+    return norm_window_cues(n,o->source_duration,o->window_start,keep_after_ms);
 }
 /* B232 retained provider VAD only. Missing local invocation result is
  * a held dependency, not a fabricated empty/failed VAD observation. */
@@ -585,4 +670,5 @@ static vr_remote_asr_normalized *norm_consume(norm_receipt *r){
         n->checkpoint_state=checkpoint_write(n,a,o,r->cancel);
     return n;
 }
+#endif
 #endif

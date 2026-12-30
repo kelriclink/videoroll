@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Actual native Rust/C SAU read-only standalone health/account fixture.
 No real accounts, credentials, check/login/publish/outbox/browser; no external.
-Disposable full-schema PG18, random local ports. Only disabled recheck and header-only import refusals are implemented; other unsupported mutations 501.
+Disposable full-schema PG18, random local ports. Mutations use disabled
+execution settings so this suite can exercise admission refusals.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -404,7 +405,7 @@ def main():
                     assert call(bases[1],"/accounts/douyin","POST",dict(AUTH,**{"Content-Type":media})).status==501
                 assert snapshot()==before
                 print("PASS disabled native SAU import header-only canonical/malformed MIME and auth",flush=True)
-                # Other routes remain unavailable in C. DO NOT call Rust mutators.
+                # The C fixture leaves these writes disabled. Do not call Rust mutators.
                 for method,path in (
                                     ("DELETE",f"/accounts/{ids[0]}"),("POST","/login-sessions/douyin"),
                                     ("POST","/sau/douyin/publish"),("DELETE",f"/login-sessions/{session_ids[0]}")):
@@ -413,6 +414,11 @@ def main():
                 for base in bases:
                     assert call(base,"/api/v1/tasks",headers=AUTH).status==404
                     assert call(base,"/ready",headers=AUTH).status==404
+                    for method,path in (("GET",f"/accounts/{ids[0]}"),
+                                        ("GET",f"/accounts/{ids[0]}/check"),
+                                        ("PUT",f"/login-sessions/{session_ids[0]}"),
+                                        ("GET","/sau/douyin/publish")):
+                        assert call(base,path,method,AUTH).status==405
                 assert snapshot()==before
                 print("PASS Rust/C standalone SAU health, HMAC, exact account DTO/timestamps/filter/order, no fake secret leak or mutation",flush=True)
                 # Hold only the disposable table lock; C DB scan must not block

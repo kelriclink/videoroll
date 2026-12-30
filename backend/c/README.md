@@ -1,8 +1,33 @@
 # VideoRoll C backend
 
-This is the new C implementation area for VideoRoll-owned backend code. It is intentionally separate from `rust/` while behavior is being ported. The React frontend and existing production deployment remain untouched.
+This is the new C implementation area for VideoRoll-owned backend code. It is intentionally separate from `rust/` while behavior is being ported. The experimental React preview and its `/api/v2` routes were removed from the source tree. The production deployment and queue ownership have not changed.
 
-The C17 executable now has an HTTP listener, compatibility path normalization, `/health`, `/ready`, admin status/login/setup/logout, a bounded PostgreSQL connection pool, trusted proxy source-IP handling, and separate API/Bilibili/Subtitle/YouTube service roles. Internal service roles use the same derived HMAC credential and route boundary as Rust. The route ledger records 95 implemented handlers and 7 partial handlers out of 217; remaining unported API routes return `501` after their required auth check, and service-role business handlers are still being migrated. Render execution cancellation preserves the Rust transaction and lease rules; requeue is ported for native executions, historical P2 recovery, and the legacy Python path. Native worker claim handles both pinned P2 and ordinary render jobs. The retired public GET `/remote/auto/youtube` keeps its `410` response. The POST route now handles Bearer/PBKDF2 authentication, the original remote request ledger, idempotent replay, cross-runtime YouTube deduplication, and compatible Task/workflow/operation/event creation. It remains partial because media execution is still queued to the existing `rust-v2` worker. The registry is an inventory entry until a route's request, response, authorization, database writes, files, and external side effects have been implemented and accepted.
+The C17 backend exposes the main API, browser gateway, RenderWorker protocol and the standalone Bilibili, Subtitle, YouTube, SAU and Egress roles. The [Rust API audit](docs/RUST_C_API_AUDIT_20261228.md) maps 304 formal Rust HTTP entries to C and lists their execution and configuration requirements. The [migration plan](MIGRATION_PLAN.md) preserves the development history.
+
+Render execution cancellation preserves the Rust transaction and lease rules; requeue is ported for native executions, historical P2 recovery, and the legacy Python path. Native worker claim handles both pinned P2 and ordinary render jobs. The retired public GET `/remote/auto/youtube` keeps its `410` response. The POST route now handles Bearer/PBKDF2 authentication, the original remote request ledger, idempotent replay, cross-runtime YouTube deduplication, and compatible Task/workflow/operation/event creation. Media execution remains assigned to the existing `rust-v2` worker. The registry is an inventory entry until a route's request, response, authorization, database writes, files, and external side effects have been implemented and accepted.
+
+## Resident download worker
+
+Build with `sh backend/c/tools/build-backend.sh`. For an isolated database with the bootstrap and migrations applied, run `backend/c/.deps/cmake-backend/videoroll-c api` and `backend/c/.deps/cmake-backend/videoroll-c download-worker` as separate foreground processes. Use the same `DATABASE_URL`, `VIDEOROLL_V2_STORAGE_ROOT` and `VIDEOROLL_V2_INTERNAL_TOKEN` for both. The downloader and probe use `VIDEOROLL_V2_YT_DLP` and `VIDEOROLL_V2_FFPROBE`. Keep Rust consumers off this queue. Starting the worker allows real downloads when eligible tasks and an external downloader are present.
+
+Each process executes one local ordinary download at a time. The existing database admission logic enforces the shared download limit. The worker checks expired ordinary downloads that have exhausted their attempts, including during global pause. Pause prevents new claims. An empty queue sleeps for three seconds. A failed iteration discards its connection and retries after five seconds. SIGINT and SIGTERM request shutdown after the current iteration. Allow time for active transfers to finish.
+
+Successful ordinary downloads enqueue subtitles. The download process also handles eligible native manual downloads and explicit source recovery. Subtitle execution runs in a separate process. The download process refuses remote rendering, a configured Worker gateway and Index-Echo. It starts explicitly and leaves production deployment and queue ownership unchanged.
+
+The [isolated lifecycle test](tests/download_worker.py) uses the local Docker image `pgvector/pgvector:pg18`, FFmpeg, ffprobe, a fake downloader and a local cover fixture. From the repository root after the default build, run the following command. It needs no Rust executable.
+
+```sh
+VIDEOROLL_C_TEST_BINARY="$PWD/backend/c/.deps/cmake-backend/videoroll-c" \
+  python3 backend/c/tests/download_worker.py
+```
+
+## Resident subtitle and render workers
+
+Run `videoroll-c subtitle-worker` and `videoroll-c render-worker` as separate foreground processes alongside the API and download worker. Use the same isolated database and storage root. Only one runtime should consume each queue. The [subtitle worker](docs/ASR_WORKER.md) can restore verified snapshots, prefer YouTube captions or recognize audio with a configured local or remote engine. The worker directly runs the bundled C OpenVINO and Silero executable and the CUDA Python bridge. Local ASR needs no Rust process. `subtitle-tick TASK_ID WORKFLOW_ID` runs the same stage for a single workflow.
+
+The subtitle worker uses the existing PostgreSQL lease and the historical `subtitle_jobs` record. It can reuse compatible WAV, ASR and translation checkpoints after a failed settlement. YouTube caption preference and fallback, serial and parallel OpenAI, and serial Index have isolated Rust/C comparisons using local fixtures. See the [subtitle worker configuration](docs/ASR_WORKER.md) for engine selection, model paths and translation parallelism. The render worker handles local CPU renders and persistent remote dispatch according to the existing render configuration. Local GPU execution, live ASR and translation providers, dubbing and publication remain open for cutover.
+
+The [C-only pipeline test](tests/native_media_pipeline.py) runs all three workers with FFmpeg, a local downloader fixture, a local Whisper response and disposable PostgreSQL. The [subtitle differential](tests/subtitle_external_tick.py) also accepts `VIDEOROLL_RUST_TEST_BINARY` to compare C and Rust receipts and artifacts.
 
 ## Native C design rules
 
@@ -27,7 +52,16 @@ VIDEOROLL_V2_INTERNAL_TOKEN=replace-with-at-least-32-bytes \
 build/videoroll-c config-check
 ```
 
-CMake support is included for the full project. The HTTP and PostgreSQL adapters are enabled with `-DVR_WITH_BACKEND_LIBRARIES=ON`; this currently requires PostgreSQL/libpq, libcurl, OpenSSL Crypto, pkg-config, libwebsockets, ICU4C and Expat development packages (Debian: libexpat1-dev). Media, worker and the rest of the route handlers are still being ported.
+CMake support is included for the full project. The HTTP and PostgreSQL adapters are enabled with `-DVR_WITH_BACKEND_LIBRARIES=ON`; this currently requires PostgreSQL/libpq, libcurl, OpenSSL Crypto, pkg-config, libwebsockets, ICU4C, Expat and libzip development packages (Debian: libexpat1-dev and libzip-dev). Media, worker and the rest of the route handlers are still being ported.
+
+From the repository root, run `sh backend/c/tools/build-backend.sh` for a Ninja Debug build of the backend and ZIP fixture. It uses system libraries by default and writes to `backend/c/.deps/cmake-backend`. Pass a directory as the first argument for a separate build. Set `CMAKE_BUILD_PARALLEL_LEVEL` to override the default of four jobs. The script only builds binaries. It does not run tests, access a database or start a service.
+
+On Debian 13 amd64, the following commands unpack libzip under `backend/c/.deps` without changing system packages. The setup script checks each package hash before extraction. For offline builds, pass a directory containing the official `libzip-dev_1.11.3-2_amd64.deb` file to the script. Include `libzip5_1.11.3-2_amd64.deb` if the matching runtime is absent. The other development libraries still need to be installed.
+
+```sh
+libzip_root=$(sh backend/c/tools/unpack-libzip-debian.sh)
+VR_LIBZIP_ROOT="$libzip_root" sh backend/c/tools/build-backend.sh backend/c/.deps/cmake-local
+```
 
 To build the API binary with those packages, configure CMake with `-DVR_WITH_BACKEND_LIBRARIES=ON` and run `videoroll-c api`. The internal services run as `videoroll-c service bilibili-publisher`, `videoroll-c service subtitle-service`, and `videoroll-c service youtube-ingest`; `VIDEOROLL_V2_BIND` selects each listener address, as in `deploy/rust-native/run-role.sh`. All roles open PostgreSQL connections using `DATABASE_URL` and never run migrations at startup. `GET /health` and `GET /api/v1/health` keep the Rust response shapes, and API `GET /ready` checks the database connection. Admin status/login/setup/logout use the existing `app_settings`, `auth_login_limits`, and `security_audit_events` tables and preserve the PBKDF2 and cookie formats. Read handlers for task assets, subtitle jobs, dubbing jobs, publish jobs/batches and metadata, playout assets, and converted videos are implemented. The operations alert API lists and filters the canonical `alert_events` table, deduplicates reports by fingerprint, acknowledges/resolves alerts, and scans the latest Rust-owned failed or unknown jobs under a PostgreSQL advisory transaction lock. The AI usage dashboard reads the existing `ai_usage_events` table with status/model aggregates, current price reconstruction and recent windows; pricing GET/PUT writes normalized models to canonical `app_settings` with Unicode whitespace trimming and finite nonnegative rate validation. Render connection GET/PUT preserves the `render_worker_connection` setting and rejects non-HTTP(S), credential-bearing, query, or fragment URLs; the YouDub summary returns the latest 12 matching jobs from a 40-row window with queued, running, and failed counts. Render management worker, enrollment, execution-list and execution-detail reads preserve the Python default and optional `rust-v2` filter, live lease counts, device flags, query filters, and native cancel/requeue readiness. Worker PATCH controls and credential revocation preserve runtime scoping and the explicit V1 write gate; Python device toggles update the canonical disabled-device label, while native device scheduling returns the Rust-compatible 409. The public worker protocol endpoint preserves the 180-second `/api/render-workers/v1` lease and 240-second `/render-workers/v1` lease. Enrollment creation and revocation preserve Python/native token formats, token hashing, runtime scoping, and the same write gate. Storage, review and YouTube settings expose GET/PUT, the YouTube proxy test and authenticated Home scan route are implemented, and remote API settings expose GET/PUT. YouTube source list/create/patch/delete, single-video ingest, and all three scan routes (`POST /youtube/ingest`, `POST /youtube/scan`, `POST /youtube/sources/{source_pk}/scan`, `POST /youtube/sources/{source_pk}/scan/start`) use the existing `youtube_sources` and `ingested_videos` tables; create upserts by source type and ID, resolves direct URLs/IDs and aliases through the configured yt-dlp runtime, and preserves scan history and lease fields. Single-video ingest validates YouTube URL, license and proof URL, creates a compatible task atomically with cross-runtime dedupe, and returns the original 200/201 status split. The asynchronous start route claims the durable lease before returning 202 and dispatches scans to a bounded worker set. Review settings preserve Rust Unicode trimming, character limits and case-insensitive word deduplication through ICU4C; PUT writes the canonical `publish.review.settings` value and invalidates stored task review fingerprints in the same PostgreSQL transaction. YouTube settings GET/PUT keep `youtube.settings`, merge existing scan history and lock fields, normalize proxy and Netscape cookie text, and return cookie summaries without returning credentials. The Home scan uses the same settings row for its renewable lease, reads the saved cookies and proxy, paginates YouTube Browse responses, filters Shorts and duration candidates, deduplicates through `ingested_videos`, then creates compatible task, workflow, operation inbox and workflow event rows. The C secret adapter reads legacy Fernet values with OpenSSL and rewrites them in the existing `dbplain:v1:` format on update; key-file checks follow the Rust ownership, permission and symlink rules. The proxy test accepts only official YouTube/Google HTTPS hosts, honors the configured or request proxy, disables redirects, caps each request at ten seconds, and withholds connection details that could expose proxy credentials. Storage settings preserve the `asset_ttl_days` default/clamp and optional cleanup capabilities; PUT accepts an optional integer, clamps it to 0–3650, and stores the canonical `storage.retention` JSON. The remote API settings GET omits the stored hash, while PUT updates or revokes the PBKDF2 token in the existing `app_settings` row and returns only public settings; the retired GET `/remote/auto/youtube` returns the original `410` detail without admin authentication. Publish metadata reads prefer the bounded `meta/{task_id}/publish_meta.json` file and fall back to `vr2_publish_meta` only when that snapshot is absent. Publish-batch reads retain original receipts and merge the newest actual job per platform/account into existing outcomes. Task list/detail read the existing PostgreSQL task view and perform conservative read-time publish-state reconciliation from confirmed receipts, with ownership, ledger, and lock fences matching the Rust behavior. All implemented handlers still need request/response comparison against the Rust API before `contract_status` can advance beyond `inventory_only`. Other known catalog routes are guarded and return `501` until their C handler is migrated.
 
@@ -37,9 +71,24 @@ Task list/detail now also recover a missing display title from the newest `metad
 
 The cached YouTube metadata and download-progress compatibility routes now read through C. Metadata uses the newest `metadata_json` asset and preserves Rust's URL validation, Unicode title trimming, description limit and optional fields. Progress combines the durable V2 download job and telemetry view with the original `app_settings` and `operation_inbox` fallback, including the completed-file size fallback.
 
-The separate `videoroll-c service social-publisher` role defaults to read-only standalone Rust SAU readiness, public-metadata account listing and read-only login session status. Set `DATABASE_URL`, `INTERNAL_API_SECRET`, and optional `VIDEOROLL_V2_SAU_BIND` (default 127.0.0.1:18087). Non-loopback requires exact `VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND=true`; configuring native check/login/publish or browser outbox true is rejected until those runtimes migrate. HMAC protects account listing and durable session status; no account credential column is read, and unsupported operations return 501. Test only on a disposable PG instance via `backend/c/tests/sau_native_read_differential.py`. A dormant typed account soft-disable core is differential-tested by `backend/c/tests/sau_account_disable_differential.py` against the original Rust standalone with synthetic rows only; no DELETE route is registered. Dormant typed login admission also reserves only a synthetic database session in `sau_login_start_differential.py`; no browser runtime or POST route is enabled.
+The standalone C social publisher provides readiness, public account metadata
+and persisted login session status. It uses `DATABASE_URL` and
+`INTERNAL_API_SECRET`. Its optional `VIDEOROLL_V2_SAU_BIND` defaults to
+`127.0.0.1:18087`. Non-loopback binding requires
+`VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND=true`. The read endpoints use the
+existing HMAC boundary and do not read account credentials. See the SAU sections
+below for opt-in admissions. Standalone credential import, account deletion
+and browser login execution remain unavailable in C.
 
-The separate `videoroll-c service egress-gateway` role implements only standalone DB-free readiness and the original startup boundary. Set `INTERNAL_API_SECRET` and optionally `VIDEOROLL_V2_EGRESS_BIND` (default `127.0.0.1:8020`); non-loopback binding requires exact `VIDEOROLL_V2_EGRESS_ALLOW_CONTAINER_BIND=true`. GET/HEAD `/health` is public to the bound listener; POST `/fetch` enforces its internal HMAC then returns 501. No downloader, external fetch or administrator routes are enabled. Verify with `backend/c/tests/egress_health_differential.py` (no database).
+The separate C egress gateway serves public GET/HEAD `/health` and internal
+POST `/fetch`. Set `INTERNAL_API_SECRET` and optionally `VIDEOROLL_V2_EGRESS_BIND`
+(default `127.0.0.1:8020`). Non-loopback binding requires
+`VIDEOROLL_V2_EGRESS_ALLOW_CONTAINER_BIND=true`. Fetch authenticates before
+reading the body, requires unambiguous Content-Length framing, and limits
+receipt to 32 KiB and 10 seconds. It validates and pins the destination on
+each redirect and bounds DNS work, fetch concurrency and response size.
+Disconnect cancels the fetch. The Rust agent research caller has yet to
+migrate. The C fetch handler has only been reviewed at source level.
 
 The three internal service roles use a generated exact route allow-list derived from `rust/src/parity.rs` and the Rust service boundary. The 72 catalog routes admitted by those roles are declared adapters. The YouTube source list, create, patch, delete, ingest and scan handlers are implemented; other unported service routes return `501` after the internal token check. Other catalog paths return `404` from the service role after the same credential check.
 
@@ -212,7 +261,7 @@ The optional CMake switch `VR_WITH_SAU_CHECK_PROXY=ON` enables
 Keep it off (default) unless ingress supplies canonical paths. A recheck
 can enqueue work in the configured SAU service. Use a check-capable service
 with the existing internal secret and social publisher URL. The native C
-standalone service still refuses execution. No import or delete is enabled.
+standalone service still relies on an external executor. Account deletion remains disabled.
 The API sends only a canonical UUID and an empty POST via the bounded
 social request pool. Run `tests/social_check_proxy_differential.py` with the
 opt-in C binary and Rust reference against a disposable PostgreSQL instance
@@ -245,15 +294,51 @@ The systemd pair in deploy/sau uses loopback ports 18087 (C) and 18088
 both binaries, start.py, conf.py, and service-owned cookies and logs folders.
 Test with tests/sau_check_http.py against disposable PG and a synthetic CLI.
 
+### Orchestrator SAU account import
+
+With canonical request paths at ingress, set `VIDEOROLL_C_SAU_IMPORT_PROXY=true`
+on the C API to accept `POST /api/v1/settings/publish/social/accounts/{platform}`.
+The switch defaults to off. The request needs a single Content-Length and
+canonical multipart framing. The form is limited to 2 MiB and the JSON file
+to 1 MiB. The C API trims the account name and forwards the original JSON
+bytes once to the configured SAU owner over a trusted HTTPS or loopback HTTP
+origin. The SAU owner handles persistence, rotation, and checking. Credentials
+are held in memory and cleared from buffers owned by the C handler.
+
+On the standalone listener, `VIDEOROLL_C_SAU_NATIVE_IMPORT=true` enables
+`POST /accounts/{platform}` with the same framing and size limits. It defaults
+to off and requires `VIDEOROLL_C_SAU_EXTERNAL_CHECKER=true`, canonical ingress,
+and the Rust checker running on the same database. In one transaction the C
+handler locks the account name and row, reuses the queued check when the
+canonical bytes match, or supersedes the pending job and rotates credentials
+before queuing a new check. C accepts finite decimal and exponent values,
+including fractional cookie expiration times. C and Rust can round some of
+those values differently during parsing, so switching owners can enqueue a
+new check for an otherwise identical import. Use the existing Rust import path
+when exact cross-owner deduplication is required. Account deletion remains
+unavailable in the C listener.
+
+### Standalone SAU publish admission
+
+`VIDEOROLL_C_SAU_EXTERNAL_PUBLISHER=true` enables authenticated
+`POST /sau/{platform}/publish` on a C SAU loopback or Unix listener with
+canonical request paths. It defaults to off and requires the existing Rust
+native SAU publisher on the same database. The C service admits jobs using the
+shared task, account, batch, and receipt guards. It commits the publish job,
+outbox row and inbox operation in one transaction. It starts no browser and
+supports no legacy browser outbox. Request JSON is capped at 128 KiB and must
+use a single Content-Length. Decimal numbers, duplicate JSON members, and
+some historical receipt formats remain outside the C adapter's supported subset.
+
 ### Provider diagnostics
 
-Configure the backend with `VR_WITH_ASR_PROVIDER_TESTS=ON` to run Whisper,
-Groq and Cloudflare diagnostics from both authenticated HTTP entry points.
+New backend builds enable Whisper, Groq and Cloudflare diagnostics at both authenticated HTTP entry points by default.
 This requires libavformat, libavcodec and libavutil. Use
-`VR_WITH_EMBEDDING_PROVIDER_TESTS=ON` for remote embedding tests.
-Both options default off. Existing endpoint and credential destination
-checks still apply. Local OpenVINO execution remains gated. The off build
-retains the preflight-only routes and their original tests.
+`VR_WITH_EMBEDDING_PROVIDER_TESTS=ON` for remote and local OpenVINO embedding tests.
+Embedding diagnostics default off. Set `VR_WITH_ASR_PROVIDER_TESTS=OFF` for ASR preflight only. Existing endpoint and credential destination
+checks still apply. With the options disabled, the routes only run preflight checks.
+Local OpenVINO runs the configured inference engine with models under
+`SUBTITLE_RAG_EMBEDDING_MODEL_DIR` and verifies the required model files.
 
 On Linux, enable both options and build the separate `asr-offline` target.
 Set `VIDEOROLL_C_TEST_BINARY` to that binary and run
@@ -286,16 +371,23 @@ authenticated POST requests to `knowledge/items`, `knowledge/import`,
 `/api/v1/subtitle/` or the standalone `/subtitle/` prefix.
 The build option defaults off. The remote path uses the stored
 `subtitle.translate` OpenAI-compatible settings and the existing
-`SUBTITLE_RAG_EMBEDDING_API_KEY` fallback. Local inference stays disabled.
+`SUBTITLE_RAG_EMBEDDING_API_KEY` fallback. The local path uses the OpenVINO
+engine and trusted model root described above. C takes a shared model
+directory lock during inference to coordinate with C model writers. Rust
+model writers do not share that lock. C starts an engine process for each
+inference and reclaims it within a bounded period.
 
 The worker has a 210 second admission and network budget including retries.
 Each provider attempt uses the remaining network budget, reserving five
 seconds for persistence. Commit/rollback and connection recovery can finish
 after that budget; an unconfirmed rollback discards its pool connection.
-Imports commit per successful item. Check already imported rows before
-retrying an interrupted batch, especially documents. Rebuilds commit once
-and use a savepoint per update. A failed remote embedding preserves any
-previous vector on a term update. Documents require a successful embedding.
+Imports commit per successful item. When a batch fails after a confirmed
+commit, the error includes `committed_rows` and `write_outcome_unknown`.
+The count includes multiple updates to the same item. Check already imported
+rows before retrying an interrupted batch, especially documents. Rebuilds
+commit once and use a savepoint per update. A failed remote embedding
+preserves any previous vector on a term update. Documents require a
+successful embedding.
 
 Enable the ASR and embedding test options above for the Linux `asr-offline`
 target. With that target as `VIDEOROLL_C_TEST_BINARY` and a matching
@@ -382,15 +474,25 @@ process termination and path collision using disposable PostgreSQL.
 `terminal_cleanup_pin_test.py` and `terminal_cleanup_stage_test.py` cover filesystem
 root replacement and journal recovery offline.
 
-`VR_WITH_MODEL_PROXY_PROVIDER_TESTS=ON` opts into direct HTTPS Hugging Face
-model-proxy diagnostics for the authenticated V1 and subtitle-service routes.
-The default remains typed admission only. The opt-in verifies the stored
-proxy emptiness without materializing credentials and refuses nonempty or
-unknown proxy selection, plain HTTP, ambiguous URL spelling and unqualified
-transport. It never silently bypasses a configured proxy. A real provider
-response and complete Rust proxy-error parity still require qualification.
-The `vr_model_proxy_direct_gate_test` fixture covers only non-network
-branches.
+### Subtitle model management
+
+Authenticated V1 and subtitle-service routes can download and delete Whisper
+and embedding models. Download workers use the saved proxy and Hugging Face
+token and prefer the manifest commit SHA for file requests. They stage files
+before installation and use an atomic directory exchange for forced replacement.
+The embedding download request can use the configured model directory.
+
+Whisper upload accepts the first file with a ZIP suffix. It requires a single
+Content-Length header and accepts at most 20 GiB of compressed data and 40 GiB
+of extracted data, with limits of 100,000 entries and 64 MiB for the central
+directory. The upload validates before installing into the configured model
+directory. Cancellation before installation discards the unpublished data.
+
+The authenticated V1 and subtitle-service model proxy check sends a bounded GET
+for Hugging Face connectivity. It uses an explicit or saved ASR proxy. The
+check disables environment proxies and redirects. Connections made by this
+process use public IP addresses. Target URLs use the default HTTP or HTTPS
+port. The reply omits proxy credentials and limits returned error detail.
 
 Dictionary uploads (`POST /subtitle/dictionaries/import`, API and
 subtitle-service HMAC) retain the existing write gate and now route declared
@@ -416,10 +518,16 @@ commit.
 Both protected POST paths now perform bounded typed JSON extraction using
 existing API or standalone HMAC auth, with the original gateway's
 `deny_unknown_fields`, native `Start` ignored fields, positional struct
-input and backend-specific validation order. The C standalone SAU role
-returns the original 409 disabled-login response after extraction. Its
-browser consumer remains unqualified; it does not enqueue an orphaned
-`rust-sau-login` operation or falsely report a browser login.
+input and backend-specific validation order. The C standalone role returns
+the original 409 after extraction unless `VIDEOROLL_C_SAU_EXTERNAL_LOGIN=true`
+is set. This switch requires a loopback or Unix socket listener with canonical
+request paths at ingress. Configure the existing Rust login and checker workers
+on the same PostgreSQL database and set the same `SOCIAL_LOGIN_BROWSER_URL` in
+both processes if overriding the default. The C listener bounds that URL to
+4096 bytes, takes the global session and account locks, captures the account
+snapshot and enqueues one `rust-sau-login` operation in one transaction. A
+successful response confirms admission. Browser execution and recovery stay
+with Rust.
 
 The orchestrator can opt into `VR_WITH_SAU_LOGIN_PROXY=ON` plus
 `VIDEOROLL_C_SAU_LOGIN_PROXY=true` only with canonical HTTP ingress and an

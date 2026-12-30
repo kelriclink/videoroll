@@ -313,13 +313,14 @@ done:
 /* Typed soft-disable only. The original DELETE holds the account lock
  * until commit; active browser login takes priority over check/publish.
  * Its response is static, so never load secrets, timestamps, or whole
- * login JSONB into C. No HTTP registration until ingress qualification. */
+ * login JSONB into C. The caller still owns ingress qualification. */
 unsigned int vr_sau_native_account_disable(vr_db_pool *db,const char *id,const atomic_bool *cancelled,char **body){
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;vr_db_result *account=NULL;
     vr_error error;unsigned int status=500U;
     const char *params[]={id},*platform,*state,*name,*value;
     const char *conflict=NULL;
     bool checking=false;
+    unsigned long changed=0UL;
     *body=NULL;
     if(!id||(cancelled&&atomic_load(cancelled))||!vr_db_transaction_begin(db,&tx,&error)||
        !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='3s'",0,NULL,&r,&error))goto done;
@@ -357,7 +358,8 @@ unsigned int vr_sau_native_account_disable(vr_db_pool *db,const char *id,const a
     vr_db_result_free(r);r=NULL;
     if((cancelled&&atomic_load(cancelled))||
        !vr_db_transaction_query(tx,VR_SAU_DISABLE_UPDATE_SQL,1,params,&r,&error)||
-       (cancelled&&atomic_load(cancelled)))goto done;
+       (cancelled&&atomic_load(cancelled))||
+       !vr_db_result_affected_rows(r,&changed)||changed!=1UL)goto done;
     *body=strdup("{\"ok\":true}");
     if(!*body)goto done;
     if(!vr_db_transaction_commit(tx,&error)){tx=NULL;goto done;}
@@ -371,7 +373,10 @@ busy:
     if(*body)status=409U;
 done:
     vr_db_result_free(account);vr_db_result_free(r);
-    if(tx)vr_db_transaction_rollback(tx);
+    if(tx&&!vr_db_transaction_rollback_checked(tx)){
+        tx=NULL;
+        status=500U;
+    }else tx=NULL;
     if(status==500U){free(*body);*body=NULL;}
     return status;
 }
@@ -393,7 +398,7 @@ static bool trim_ascii(const char *raw,char out[65],bool name){
 static bool login_url(const char *s){
     if(!s||strncmp(s,"/social-login/",14U)||strchr(s,'\\'))return false;
     size_t n=strlen(s);
-    /* Explicit conservative size bound for fixture-safe config only. */
+    /* Bound the browser URL included in the queue record and HTTP response. */
     if(n>4096U)return false;
     int32_t i=0;
     while(i<(int32_t)n){
@@ -407,9 +412,8 @@ static int bool_row(vr_db_result *r){
     return !v?-1:!strcmp(v,"t")?1:!strcmp(v,"f")?0:-1;
 }
 
-/* Actual Rust admission, not the browser/runtime. Caller supplies already
- * decoded NUL-free typed strings and an explicitly enabled validated config.
- * This remains dormant; no worker and no HTTP registration. */
+/* The Rust browser owner consumes this admission record. The caller passes
+ * decoded strings and the separately configured external login setting. */
 unsigned int vr_sau_native_session_start(vr_db_pool *db,bool enabled,const char *raw_platform,const char *raw_name,
     const char *url,const atomic_bool *cancelled,char **body){
     static const char default_url[]="/social-login/vnc.html?autoconnect=1&resize=scale&path=/social-login/websockify";
@@ -482,6 +486,7 @@ unsigned int vr_sau_native_session_start(vr_db_pool *db,bool enabled,const char 
     status=session_receipt(tx,id,cancelled,body,&error);
     if(status!=200U)goto done;
     status=500U;
+    if(cancelled&&atomic_load(cancelled))goto done;
     if(!vr_db_transaction_commit(tx,&error)){tx=NULL;goto done;}
     tx=NULL;status=200U;goto done;
 conflict:

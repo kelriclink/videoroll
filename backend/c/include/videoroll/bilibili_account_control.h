@@ -5,8 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Dormant source cores. Normal build refuses 501 before touching input or DB.
- * No HTTP route, provider call or selected credential reader. */
+/* Lock and disable a named account without deleting its history. */
 int vr_bilibili_named_account_disable(vr_db_pool *db,const char *account_id,
                                       char **response,vr_error *error);
 

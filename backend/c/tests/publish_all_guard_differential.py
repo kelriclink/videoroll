@@ -240,18 +240,20 @@ def main():
             raw=json.dumps(nested,ensure_ascii=False).replace('"integer": 18446744073709551615','"integer": 7, "integer": 18446744073709551615').encode()
             pair("nested duplicate last",tt,raw,raw=True)
             if not a.baseline:
-                prior=snapshot(tt)
                 for token in ("0.0","-0","1e3","18446744073709551616"):
                     raw=json.dumps(nested,ensure_ascii=False).replace("18446744073709551615",token).encode()
-                    held=req(c[2],tt,raw,raw=True);assert held[0]==501 and snapshot(tt)==prior,held
-                # Opaque response is output, unlike an opaque request.
-                # Unsupported floating lexical forms must hold before
-                # reserializing the actual durable receipt.
-                for value in ("1.25","18446744073709551616"):
+                    assert pair("mixed numeric mismatch",tt,raw,raw=True)[0]==409
+                for token,number in (("-0",-0.0),("1e3",1000.0),("0.125",0.125)):
+                    numeric={**body,"platform_options":{"douyin":{"x":number}}}
+                    numeric_task,*_=fixture(numeric)
+                    raw=json.dumps(numeric).replace('"x": '+str(number),'"x": '+token).encode()
+                    assert pair("mixed numeric replay",numeric_task,raw,raw=True)[0]==200
+                # The stored response is decoded as a Rust Value on replay.
+                for value in ("1.25","18446744073709551616","0.000001","-0.125"):
                     tt,bb,pj,_,bd,_=fixture()
                     f.sql(f"UPDATE publish_jobs SET response_json=jsonb_set(response_json,'{{numeric}}',{f.literal(value)}::jsonb) WHERE id='{pj}'")
-                    prior=snapshot(tt);held=req(c[2],tt,bd)
-                    assert held[0]==501 and snapshot(tt)==prior,held
+                    result=pair("mixed numeric response",tt,bd)
+                    assert result[0]==200 and result[1]["results"]["bilibili"]["response"]["numeric"]==float(value)
                 # Oversized response never copied; preserve original receipt.
                 tt,bb,pj,_,bd,_=fixture()
                 f.sql(f"UPDATE publish_jobs SET response_json=jsonb_build_object('fixture',repeat('x',2100000)) WHERE id='{pj}'")

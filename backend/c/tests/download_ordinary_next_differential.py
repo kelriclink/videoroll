@@ -133,12 +133,16 @@ def main():
         # Real Rust scoped worker and C unscoped contender share the claim
         # fence. No external fetch: missing source URL fails original dispatch.
         setting("workflow.youtube_download_concurrency",{"max_concurrent":1})
-        for _ in range(3):
+        for round_index in range(3):
             setting("workflow.global_pause",{"paused":False})
             item=seed()
             rust=subprocess.Popen([str(f.RUST),"trial-worker","--task",item[0],"--workflow",item[1]],
                 env=f.env_for(root,db),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             try:
+                # Exercise the Rust-wins path deterministically as well as
+                # racing both claimants in the other two rounds.
+                if round_index == 2:
+                    wait_event(item)
                 c=next_claim(db)
                 wait_event(item)
                 assert events(item)==1
@@ -149,7 +153,13 @@ def main():
                     rust.wait(timeout=10)
                     assert settle(db,item,c["lease_token"]).returncode==0
                 else:
-                    assert rust.wait(timeout=15)==0
+                    # trial_worker returns a conflict for a failed workflow.
+                    # Verify the actual dispatch error, not just a nonzero exit.
+                    assert rust.wait(timeout=15)==1
+                    assert sql(f"""SELECT count(*) FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
+                        WHERE j.id='{item[2]}' AND j.state='failed' AND w.state='failed'
+                        AND j.last_error LIKE '%missing YouTube source%' AND j.attempts=1
+                        AND j.lease_token IS NULL AND j.lease_until IS NULL""")=="1"
                 assert events(item)==1
                 assert next_claim(db)=={"claimed":False}
                 assert sql(f"SELECT count(*) FROM assets WHERE task_id='{item[0]}'")=="0"

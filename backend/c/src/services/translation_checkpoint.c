@@ -176,13 +176,15 @@ static bool valid_checkpoint(yyjson_val *obj,vr_translation_checkpoint_kind kind
         if(n>5U||n<(kind==VR_TRANSLATION_CHECKPOINT_PARTIAL?5U:3U))return false;
     }else return false;
     yyjson_val *revision=checkpoint_field(obj,"revision",0U),*identity=checkpoint_field(obj,"fingerprint",1U);
-    uint64_t expected=kind==VR_TRANSLATION_CHECKPOINT_PARTIAL?2U:parallelism>1U?9U:8U;
+    uint64_t expected=kind==VR_TRANSLATION_CHECKPOINT_PARTIAL?2U:
+        kind==VR_TRANSLATION_CHECKPOINT_OVERVIEW?1U:parallelism>1U?9U:8U;
     if(!yyjson_is_uint(revision)||yyjson_get_uint(revision)!=expected||!yyjson_is_str(identity)||
        yyjson_get_len(identity)!=fn||(fn&&memcmp(yyjson_get_str(identity),fingerprint,fn)))return false;
     yyjson_val *array=checkpoint_field(obj,array_key,2U),*update=checkpoint_field(obj,update_key,3U),*summary=checkpoint_field(obj,"summary",4U);
-    if(!yyjson_is_arr(array)||yyjson_arr_size(array)!=rows)return false;
+    if(!yyjson_is_arr(array)||(kind!=VR_TRANSLATION_CHECKPOINT_OVERVIEW&&yyjson_arr_size(array)!=rows))return false;
     if(kind==VR_TRANSLATION_CHECKPOINT_PARTIAL&&(!update||!summary))return false;
     if(summary&&!yyjson_is_str(summary))return false;
+    if(kind==VR_TRANSLATION_CHECKPOINT_OVERVIEW&&!yyjson_get_len(summary))return false;
     size_t i,n;yyjson_val *item;
     yyjson_arr_foreach(array,i,n,item){
         const char *text=yyjson_get_str(item);size_t len=yyjson_get_len(item);
@@ -191,7 +193,8 @@ static bool valid_checkpoint(yyjson_val *obj,vr_translation_checkpoint_kind kind
             if(!utf8_count(text,len,6000U))return false;
         }else{
             size_t start,trimmed;
-            if(!vr_management_trim_unicode_space(text,len,&start,&trimmed)||!trimmed)return false;
+            if(kind!=VR_TRANSLATION_CHECKPOINT_OVERVIEW&&
+               (!vr_management_trim_unicode_space(text,len,&start,&trimmed)||!trimmed))return false;
         }
     }
     return true;
@@ -201,7 +204,7 @@ bool vr_translation_checkpoint_restore(const char *raw,size_t n,vr_translation_c
                                        size_t rows,bool *accepted,yyjson_mut_doc **out,vr_error *e){
     *accepted=false;*out=NULL;vr_error_clear(e);
     if(rows>MAX_ROWS||fn>CHECKPOINT_LIMIT||(fn&&!utf8_count(fingerprint,fn,SIZE_MAX))||
-       (kind!=VR_TRANSLATION_CHECKPOINT_PARTIAL&&kind!=VR_TRANSLATION_CHECKPOINT_FINAL))
+       (kind!=VR_TRANSLATION_CHECKPOINT_PARTIAL&&kind!=VR_TRANSLATION_CHECKPOINT_FINAL&&kind!=VR_TRANSLATION_CHECKPOINT_OVERVIEW))
         return fail(e,VR_ERROR_INVALID_ARGUMENT,"invalid translation checkpoint request");
     if(!resume||!raw||!n||n>CHECKPOINT_LIMIT)return true;
     yyjson_read_err read_err={0};
