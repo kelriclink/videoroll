@@ -43,7 +43,7 @@ bool vr_settings_storage_json(vr_db_pool *database, bool include_capabilities,
     parameters[1] = cleanup_enabled ? "true" : "false";
     parameters[2] = scheduled_cleanup_enabled ? "true" : "false";
     parameters[3] = hours;
-    if (!vr_db_query_params(database, query, 4, parameters, &result, error)) {
+    if (!vr_db_query_prepared(database, query, 4, parameters, &result, error)) {
         return false;
     }
     if (vr_db_result_rows(result) != 1U || vr_db_result_is_null(result, 0U, 0U)) {
@@ -96,7 +96,7 @@ bool vr_settings_remote_api_json(vr_db_pool *database, char **json,
     }
     *json = NULL;
     *json_length = 0U;
-    if (!vr_db_query_params(database, query, 0, NULL, &result, error)) {
+    if (!vr_db_query_prepared(database, query, 0, NULL, &result, error)) {
         return false;
     }
     if (vr_db_result_rows(result) != 1U || vr_db_result_is_null(result, 0U, 0U)) {

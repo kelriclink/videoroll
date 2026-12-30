@@ -107,7 +107,7 @@ static bool query_one_json(vr_db_pool *database, const char *sql, int parameter_
                            vr_json_payload *payload, bool *not_found, vr_error *error) {
     vr_db_result *result = NULL;
     bool copied;
-    if (!vr_db_query_params(database, sql, parameter_count, parameters, &result, error)) {
+    if (!vr_db_query_prepared(database, sql, parameter_count, parameters, &result, error)) {
         return false;
     }
     if (vr_db_result_rows(result) == 0U || vr_db_result_is_null(result, 0U, 0U)) {
@@ -686,7 +686,7 @@ int vr_task_asset_open(vr_db_pool *database, const char *storage_root,
     }
     parameters[0] = task_id;
     parameters[1] = asset_id;
-    if (!vr_db_query_params(database, query, 2, parameters, &result, error)) {
+    if (!vr_db_query_prepared(database, query, 2, parameters, &result, error)) {
         return -1;
     }
     if (vr_db_result_rows(result) != 1U || vr_db_result_is_null(result, 0U, 0U)) {
@@ -1203,7 +1203,7 @@ static vr_task_read_status read_publish_batches(vr_db_pool *database,
         vr_error_set(error, VR_ERROR_INTERNAL, "publish batch limit serialization failed");
         return VR_TASK_READ_ERROR;
     }
-    if (!vr_db_query_params(database, query, 3, parameters, &result, error)) {
+    if (!vr_db_query_prepared(database, query, 3, parameters, &result, error)) {
         return VR_TASK_READ_ERROR;
     }
     vr_task_read_status status = VR_TASK_READ_ERROR;
@@ -1270,7 +1270,7 @@ vr_task_read_status vr_task_publish_meta_json(vr_db_pool *database,
     }
     memset(payload, 0, sizeof(*payload));
     parameters[0] = task_id;
-    if (!vr_db_query_params(database, task_exists_query, 1, parameters, &result, error)) {
+    if (!vr_db_query_prepared(database, task_exists_query, 1, parameters, &result, error)) {
         return VR_TASK_READ_ERROR;
     }
     if (vr_db_result_rows(result) != 1U || vr_db_result_is_null(result, 0U, 0U)) {
@@ -1333,7 +1333,7 @@ vr_task_read_status vr_task_publish_meta_json(vr_db_pool *database,
         return VR_TASK_READ_ERROR;
     }
 
-    if (!vr_db_query_params(database, saved_meta_query, 1, parameters, &result, error)) {
+    if (!vr_db_query_prepared(database, saved_meta_query, 1, parameters, &result, error)) {
         return VR_TASK_READ_ERROR;
     }
     if (vr_db_result_rows(result) == 0U || vr_db_result_is_null(result, 0U, 0U)) {
