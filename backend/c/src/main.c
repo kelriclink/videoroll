@@ -14,6 +14,7 @@
 #include "videoroll/outbox_publish_cleanup_dispatch.h"
 #include "videoroll/publish_timeout.h"
 #include "videoroll/render_recovery.h"
+#include "videoroll/social_publish_reconcile.h"
 #include "videoroll/storage_retention.h"
 #include "videoroll/youtube_sources.h"
 #include "app/abandoned_upload_gc.h"
@@ -72,6 +73,8 @@ static void print_usage(const char *program) {
     (void)printf("  %s publish-batch-finished-tick\n", program);
     (void)printf("  %s publish-timeout-worker\n", program);
     (void)printf("  %s publish-timeout-tick\n", program);
+    (void)printf("  %s social-reconcile-worker\n", program);
+    (void)printf("  %s social-reconcile-tick\n", program);
     (void)printf("  %s outbox-audit [--require-ready]\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
@@ -780,6 +783,51 @@ static int publish_timeout(bool resident) {
 #endif
 }
 
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+static int social_reconcile_tick(vr_db_pool *pool, bool resident) {
+    /* Each CLI pass owns a fresh single-connection pool. */
+    vr_db_result *limits = NULL;
+    vr_error error = {0};
+    bool ok = vr_db_query_params(pool,
+        "SELECT set_config('lock_timeout','3s',false),set_config('statement_timeout','10s',false)",
+        0, NULL, &limits, &error);
+    vr_db_result_free(limits);
+    if (!ok) {
+        (void)fprintf(stderr, "social reconciliation timeouts: %s\n", error.message);
+        return 1;
+    }
+    return vr_social_reconcile_tick(pool, resident ? &maintenance_stopping : NULL);
+}
+#endif
+
+static int social_reconcile(bool resident) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error = {0};
+    vr_db_pool *pool = NULL;
+    if (!vr_config_load(&config, &error)) {
+        (void)fprintf(stderr, "social reconciliation setup: %s\n", error.message);
+        return 2;
+    }
+    if (!config.social_publish_allowed) {
+        (void)fprintf(stderr, "social reconciliation requires VIDEOROLL_V2_ENABLE_SAU_PUBLISH=true\n");
+        return 2;
+    }
+    if (resident) return run_maintenance_worker(&config, "social reconciliation", 15, social_reconcile_tick);
+    if (!vr_db_pool_open(config.database_url, 1U, 10U, &pool, &error)) {
+        (void)fprintf(stderr, "social reconciliation setup: %s\n", error.message);
+        return 1;
+    }
+    int status = social_reconcile_tick(pool, false);
+    vr_db_pool_close(pool);
+    return status;
+#else
+    (void)fprintf(stderr, "%s requires a build with backend libraries\n",
+                  resident ? "social-reconcile-worker" : "social-reconcile-tick");
+    return 2;
+#endif
+}
+
 /* Explicit one-shot command, independent of the resident role lifecycle. */
 static int worker_reboot_recovery_tick(void) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
@@ -974,6 +1022,9 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && (!strcmp(argv[1], "publish-timeout-worker") || !strcmp(argv[1], "publish-timeout-tick"))) {
         return publish_timeout(!strcmp(argv[1], "publish-timeout-worker"));
+    }
+    if (argc == 2 && (!strcmp(argv[1], "social-reconcile-worker") || !strcmp(argv[1], "social-reconcile-tick"))) {
+        return social_reconcile(!strcmp(argv[1], "social-reconcile-worker"));
     }
     if (argc == 2 && (!strcmp(argv[1], "youtube-home-worker") || !strcmp(argv[1], "scan-youtube-home-due"))) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES

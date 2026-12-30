@@ -209,6 +209,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/publish_prepared_admission.c
         src/services/publish_all_guard.c
         src/services/social_publish_read.c
+        src/services/social_publish_reconcile.c
         src/services/sau_direct_admission.c
         src/services/bili_p2_admission.c
         src/services/sau_native_read.c
