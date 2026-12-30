@@ -10,6 +10,19 @@
 
 隔离验证（仓库根目录）：`VIDEOROLL_C_TEST_BINARY=/absolute/path/to/videoroll-c python3 backend/c/tests/download_ordinary_local_worker.py`。Linux 本地 `pgvector/pgvector:pg18` 镜像 `--pull=never --network=none`、临时 Unix socket、原 bootstrap 和全部迁移、真实 FFmpeg MP4 与 FFprobe；逐个运行 C one-shot 和常驻进程。覆盖暂停和遗留配额下的轮询、优先级连续处理、原片 ID 在 claim 事务内替换、校验拒绝、真实 probe 中断/暂停/失权/取消、精确 receipt 与下一业务键。测试进程专用 libpq 故障注入丢弃真实 COMMIT 成功回执，验证领取、成功及延期均停止且不领下一条。
 
+## 下载槽位准入（所有 `download_claim_scoped` 调用）
+
+- 领取和队列设置快照共用 `max_concurrent` 解析。JSON 整数或可选正负号的十进制 i64 文本有效，允许前导零，不跳过空格；缺失、浮点、越界或无效值默认 2，范围 1–16。设置 JSON 限 4 MiB；读取失败不领取。
+- 在事务内使用 READ COMMITTED、`row_security=off`、最多 5s 的单语句时限（保留原有更短时限）。先取 `videoroll:v2:job-claim` advisory try-lock，再对 `app_settings` 取 SHARE NOWAIT，直至领取和事件提交，覆盖首次插入暂停或限额。写者在先则确认回滚并跳过本轮；此锁也会短暂影响其它设置写入，真实切换前需验证权限和争用。
+- 用事务时间 `now()` 统计当前 generation 和阶段的有效原生租约与 `youtube-download:` 历史 processing 租约。调低限额不抢占已运行任务。成功领取必须同时返回该任务的一条 `job.claimed`，否则回滚；未知提交不重放。此上限不是工作进程数，也不授权启动多消费者。
+
+仅在隔离环境用现有测试驱动领取合成行，不执行媒体工作：
+
+```sh
+parent=$(readlink /proc/self/ns/net)
+unshare -mn --propagation private python3 -B backend/c/tests/download_slot_admission.py --driver /absolute/path/to/vr_download_progress_test --parent-netns "$parent"
+```
+
 ## 对照范围
 
 - Rust `main.rs` 的 trial-worker 入口、`executor.rs::{trial_worker,worker_loop_inner,manual_download,auto_worker}`：普通 Worker 领取后执行阶段，再由 scheduler 成功、失败、暂停或基础设施延期结算。trial-worker 禁止发布/配音真实副作用。C 此批只迁移可供下一批普通 Worker 使用的领取原语，不新增会领取而不结算的生产命令。

@@ -2,6 +2,7 @@
 
 #include "videoroll/download_runtime.h"
 #include "download_local.h"
+#include "queue_limits.h"
 #include "videoroll/json.h"
 
 #include <ctype.h>
@@ -613,35 +614,17 @@ static int64_t youtube_download_limit(vr_db_transaction *transaction,
         return -1;
     }
     if (vr_db_result_rows(result) == 1U) {
-        const char *text = vr_db_result_value(result, 0U, 0U, NULL);
+        size_t length = 0;
+        const char *text = vr_db_result_value(result, 0U, 0U, &length);
         vr_json_document *document = NULL;
-        if (text == NULL || !vr_json_parse(text, strlen(text), 4096U,
-                                           &document, error)) {
+        if (text == NULL || !vr_json_parse(text, length, 4U * 1024U * 1024U, &document, error)) {
             vr_db_result_free(result);
             return -1;
         }
-        vr_json_value value = vr_json_object_get_value(
-            document, vr_json_root_value(document), "max_concurrent");
-        int64_t requested;
-        if (vr_json_value_i64(document, value, &requested)) {
-            limit = requested;
-        } else {
-            const char *string_value;
-            size_t string_length;
-            if (vr_json_value_is_string(document, value, &string_value,
-                                        &string_length) &&
-                string_length < 64U) {
-                char copy[64];
-                memcpy(copy, string_value, string_length);
-                copy[string_length] = '\0';
-                if (parse_i64_text(copy, &requested)) limit = requested;
-            }
-        }
+        limit = vr_queue_download_limit(document);
         vr_json_document_free(document);
     }
     vr_db_result_free(result);
-    if (limit < 1) limit = 1;
-    if (limit > 16) limit = 16;
     return limit;
 }
 
@@ -688,10 +671,10 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         " WHERE t.runtime_owner='rust' AND t.status<>'canceled'::task_status"
         " AND w.current_stage=j.stage AND w.generation=j.generation"
         " AND j.stage='download' AND j.state='running'"
-        " AND j.lease_until>clock_timestamp() AND w.state='running')"
+        " AND j.lease_until>now() AND w.state='running')"
         " + (SELECT count(*) FROM operation_inbox op"
         " WHERE op.operation_key LIKE 'youtube-download:%'"
-        " AND op.status='processing' AND op.lease_until>clock_timestamp())";
+        " AND op.status='processing' AND op.lease_until>now())";
     static const char claim_sql[] =
         "WITH next AS ("
         " SELECT j.id,j.state AS prior_state,j.lease_until AS prior_lease_until"
@@ -761,7 +744,7 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         " 'previous_state',c.prior_state,'previous_lease_until',c.prior_lease_until,"
         " 'lease_token',c.lease_token,'boot_id',$4::text,'host',$5::text)"
         " FROM claimed c RETURNING job_id)"
-        " SELECT CASE WHEN $6::text IN ('manual-enqueued-transfer','ordinary-local') AND"
+        " SELECT CASE WHEN"
         " (SELECT count(*) FROM event WHERE job_id=claimed.id)<>1 THEN NULL ELSE id::text END,"
         " workflow_id::text,task_id::text,lease_token::text,"
         " attempts::text,max_attempts::text,generation::text,raw_id::text,raw_key,raw_sha,raw_size::text FROM claimed";
@@ -792,6 +775,17 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
     if (!runtime_identity(host, sizeof(host), boot_id, sizeof(boot_id),
                           &has_boot_id, error) ||
         !vr_db_transaction_begin(database, &transaction, error)) goto done;
+    /* Take a fresh snapshot after winning the shared job fence even when
+     * the pool defaults to repeatable read. Hidden leases are not vacancies. */
+    if (!vr_db_transaction_query(transaction, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                                 0, NULL, &result, error)) goto done;
+    vr_db_result_free(result);
+    if (!vr_db_transaction_query(transaction,
+            "SELECT set_config('row_security','off',true),"
+            " set_config('statement_timeout',LEAST(NULLIF(setting::int,0),5000)::text,true)"
+            " FROM pg_settings WHERE name='statement_timeout'",
+            0, NULL, &result, error) || vr_db_result_rows(result) != 1U) goto done;
+    vr_db_result_free(result);
     if (!vr_db_transaction_query(transaction, admission_lock_sql, 0, NULL,
                                  &result, error)) goto done;
     const char *value = vr_db_result_value(result, 0U, 0U, NULL);
@@ -811,6 +805,19 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         okay = true;
         goto done;
     }
+    /* A row lock alone misses the first pause or quota INSERT. Keep SHARE
+     * through claim + event COMMIT only, never through provider work. Do
+     * not queue behind a settings writer while holding the admission lock. */
+    if (!vr_db_transaction_query(transaction, "LOCK TABLE app_settings IN SHARE MODE NOWAIT",
+                                 0, NULL, &result, error)) {
+        if (error->code != VR_ERROR_LOCK_BUSY) goto done;
+        okay = vr_db_transaction_rollback_checked(transaction);
+        transaction = NULL;
+        if (okay) vr_error_clear(error);
+        else vr_error_set(error, VR_ERROR_INTERNAL, "download admission rollback unconfirmed");
+        goto done;
+    }
+    vr_db_result_free(result);
     if (!vr_db_transaction_query(transaction, pause_sql, 0, NULL, &result, error))
         goto done;
     value = vr_db_result_value(result, 0U, 0U, NULL);

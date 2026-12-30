@@ -3,6 +3,7 @@
 #include "videoroll/workdir_cleanup_lock.h"
 #include "videoroll/subtitle_queue.h"
 #include "videoroll/json.h"
+#include "queue_limits.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -117,38 +118,15 @@ bool vr_subtitle_broker_snapshot(vr_db_pool *db,char **response,vr_error *e) {
 }
 
 #define QUEUE_JSON_MAX (4U*1024U*1024U)
-static bool parse_i64(const char *s,size_t n,int64_t *out) {
-    if (!s || !n) return false;
-    size_t i=0;bool negative=s[0]=='-';
-    if (negative || s[0]=='+') i++;
-    if (i==n) return false;
-    uint64_t max=negative?(uint64_t)INT64_MAX+1U:INT64_MAX,acc=0;
-    for (;i<n;i++) {
-        if (s[i]<'0' || s[i]>'9') return false;
-        unsigned digit=(unsigned)(s[i]-'0');
-        if (acc>(max-digit)/10U) return false;
-        acc=acc*10U+digit;
-    }
-    *out=negative?(acc==(uint64_t)INT64_MAX+1U?INT64_MIN:-(int64_t)acc):(int64_t)acc;
-    return true;
-}
 static int64_t clamp(int64_t value,int64_t min,int64_t max) {
     return value<min?min:value>max?max:value;
 }
 static int64_t env_integer(const char *name,int64_t fallback,int64_t min,int64_t max) {
     const char *s=getenv(name);int64_t n;
-    return clamp(s && parse_i64(s,strlen(s),&n)?n:fallback,min,max);
+    return clamp(s && vr_queue_parse_i64(s,strlen(s),&n)?n:fallback,min,max);
 }
 static bool env_is(const char *name,const char *expected) {
     const char *s=getenv(name);return s && !strcmp(s,expected);
-}
-static int64_t download_limit(const vr_json_document *doc) {
-    vr_json_value value=vr_json_object_get_value(doc,vr_json_root_value(doc),"max_concurrent");
-    int64_t n=2,parsed;
-    const char *s;size_t length;
-    if (vr_json_value_i64(doc,value,&parsed) ||
-        (vr_json_value_is_string(doc,value,&s,&length) && parse_i64(s,length,&parsed))) n=parsed;
-    return clamp(n,1,16);
 }
 bool vr_subtitle_queue_settings_snapshot(vr_db_pool *db,uint32_t worker_count,
                                           char **response,vr_error *e) {
@@ -185,7 +163,7 @@ bool vr_subtitle_queue_settings_snapshot(vr_db_pool *db,uint32_t worker_count,
     int64_t cpu_extra=env_is("VIDEOROLL_V2_YOUDUB_PIPELINE_PARALLEL","1") &&
         !env_is("VIDEOROLL_V2_DUBBING_BACKEND","index-echo")?
         env_integer("VIDEOROLL_V2_DUBBING_CPU_EXTRA",1,0,1):0;
-    if (okay) okay=vr_json_object_set_i64(out,"download_concurrency",download_limit(setting),e) &&
+    if (okay) okay=vr_json_object_set_i64(out,"download_concurrency",vr_queue_download_limit(setting),e) &&
         vr_json_object_set_i64(out,"dubbing_slots",slots,e) &&
         vr_json_object_set_i64(out,"dubbing_cpu_extra",cpu_extra,e) &&
         vr_json_object_set_u64(out,"subtitle_worker_slots",worker_count,e) &&
