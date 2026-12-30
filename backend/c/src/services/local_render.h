@@ -3,6 +3,8 @@
 
 #include "render_input.h"
 
+bool vr_local_render_retry(bool *hw_decode,uint64_t *adaptive,uint64_t original);
+
 typedef struct {
     int64_t frame;
     double fps,speed,seconds,duration;

@@ -1155,6 +1155,8 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_compile_options(vr_p2_quality_report_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         add_executable(vr_render_memory_sample_test EXCLUDE_FROM_ALL tests/render_memory_sample.c)
         target_link_libraries(vr_render_memory_sample_test PRIVATE vr_services)
+        add_executable(vr_render_retry_test EXCLUDE_FROM_ALL tests/render_retry.c)
+        target_link_libraries(vr_render_retry_test PRIVATE vr_services)
         # Dormant pure synthetic local render policy DTO and selection.
         add_library(vr_local_render_policy STATIC EXCLUDE_FROM_ALL src/services/local_render_policy.c)
         target_include_directories(vr_local_render_policy PUBLIC include)
