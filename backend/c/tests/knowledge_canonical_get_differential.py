@@ -147,7 +147,7 @@ def request(port,path,headers=None):
         return response.status,mime,body
     finally:c.close()
 
-def start(binary,label,service,fixture,*,role="subtitle-service",db=None):
+def start(binary,label,service,fixture,*,role="subtitle-service",db=None,settings_fixture=False):
     root=fixture.root/label;root.mkdir()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
@@ -163,6 +163,11 @@ def start(binary,label,service,fixture,*,role="subtitle-service",db=None):
          "VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP":"false",
          "VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES":"false",
          "NO_PROXY":"127.0.0.1,localhost","no_proxy":"127.0.0.1,localhost"}
+    if settings_fixture:
+        runtime = root / 'runtime'
+        runtime.mkdir(mode=0o700)
+        env.update(VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES='true',
+                   VIDEOROLL_V2_YOUDUB_RUNTIME=str(runtime), VIDEOROLL_YOUDUB_RUNTIME=str(runtime))
     try:
         p=subprocess.Popen(["strace","-ff","-qq","-s","1024","-e","trace=execve,execveat,connect",
                             "-o",str(trace),*argv],env=env,stdout=log,stderr=log,start_new_session=True)
