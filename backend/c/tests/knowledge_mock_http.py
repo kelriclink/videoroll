@@ -103,9 +103,9 @@ def exercise(port, prefix, auth):
         f.sql("ALTER TABLE translation_knowledge_items DROP CONSTRAINT fail_insert")
     print("PASS", prefix, "deadline cap and confirmed rollback", flush=True)
     setting("subtitle.translate", dict(rag_embedding_provider="local"))
-    call(items, dict(term="unavailable", translation="保留"), 501)
+    call(items, dict(term="unavailable", translation="保留"), 502)
     assert f.sql("SELECT count(*) FROM translation_knowledge_items") == "6"
-    print("PASS", prefix, "CSV, SRT, local provider held", flush=True)
+    print("PASS", prefix, "CSV, SRT, local provider unavailable", flush=True)
 
 
 def compare_no_key(root, db):
@@ -131,6 +131,12 @@ def compare_no_key(root, db):
             code, _, rebuild = post(instance[2], path + "rebuild-embeddings", d.API, b"{}")
             assert code == 200 and rebuild["failed"] == 1, (code, rebuild)
             assert rebuild["errors"][0].pop("id") == ids[0]
+            setting("subtitle.translate", dict(rag_embedding_provider="local", rag_embedding_model="fixture-missing-model"))
+            code, _, missing = post(instance[2], path + "items", d.API,
+                                    encode(dict(term="unavailable", translation="保留")))
+            assert code == 502, (binary, code, missing)
+            assert f.sql("SELECT count(*) FROM translation_knowledge_items") == "1"
+            setting("subtitle.translate", {"rag_embedding_provider": "openai"})
             results.append((result, row, rebuild))
         finally:
             f.stop(instance)

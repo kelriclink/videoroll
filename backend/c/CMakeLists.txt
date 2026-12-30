@@ -184,6 +184,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/dubbing_status.c
         src/services/dubbing_engine_control_draft.c
         src/services/rag_subtitle.c
+        src/services/knowledge_native_embedding.c
+        src/services/knowledge_original_search.c
+        src/services/rag_original_hit_fixture.c
+        src/services/rag_lexical_candidates.c
         src/services/rag_context_fixture.c
         src/services/rag_lexical_score.c
         src/services/rag_synthetic_rank.c

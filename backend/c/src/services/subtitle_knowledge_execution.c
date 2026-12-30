@@ -216,12 +216,12 @@ int vr_knowledge_rebuild_execute(vr_db_pool *db,const char *item_type,const char
      * LEFT JOIN keeps a proof row even for an empty or oversized selection. */
     static const char sql[]=
         "WITH selected AS MATERIALIZED (SELECT id,item_type,term,translation,domain,aliases,title,content,description,"
-        "last_verified_at,created_at FROM translation_knowledge_items "
-        "WHERE ($1::text IS NULL OR item_type=$1) AND ($2::text IS NULL OR status=$2) "
+        "last_verified_at,created_at,xmin::text AS revision FROM translation_knowledge_items "
+        "WHERE native_scope IS NULL AND ($1::text IS NULL OR item_type=$1) AND ($2::text IS NULL OR status=$2) "
         "ORDER BY CASE WHEN last_verified_at IS NULL THEN 0 ELSE 1 END,last_verified_at ASC,created_at ASC,id ASC LIMIT $3::integer),"
         "proof AS (SELECT coalesce(sum(octet_length(row_to_json(selected)::text)),0)<=33554432 "
         "AND coalesce(bool_and((" PROOF("aliases") ")='ok'),true) AS ok FROM selected)"
-        " SELECT id::text,item_type,term,translation,domain,aliases::text,title,content,description,proof.ok"
+        " SELECT id::text,item_type,term,translation,domain,aliases::text,title,content,description,proof.ok,revision"
         " FROM proof LEFT JOIN selected ON proof.ok"
         " ORDER BY CASE WHEN last_verified_at IS NULL THEN 0 ELSE 1 END,last_verified_at ASC,created_at ASC,id ASC";
     const char *params[]={item_type,status&&*status?status:NULL,limit_text};
@@ -281,16 +281,17 @@ select_end:
         if(!alive(cancel,deadline)){free(literal);rc=503;goto done;}
         if(!command(tx,"SAVEPOINT rebuild_embedding_row",e)){free(literal);goto done;}
         const char *model=vr_embedding_execution_model_key(cfg);vr_db_result *result=NULL;
+        /* Do not attach a stale text fingerprint after a concurrent edit during inference. */
         bool updated_ok=vr_db_transaction_query(tx,
             "UPDATE translation_knowledge_items SET embedding=$2::vector,embedding_model=$3,embedding_text_hash=$4,"
-            "last_verified_at=now(),updated_at=now() WHERE id=$1::uuid",
-            4,(const char *const[]){id,literal,model,hash},&result,e);
+            "last_verified_at=now(),updated_at=now() WHERE id=$1::uuid AND xmin=$5::xid",
+            5,(const char *const[]){id,literal,model,hash,vr_db_result_value(rows,i,10,NULL)},&result,e);
         unsigned long count=0;bool count_ok=updated_ok&&vr_db_result_affected_rows(result,&count);
         free(literal);vr_db_result_free(result);
         if(updated_ok){
             if(!command(tx,"RELEASE SAVEPOINT rebuild_embedding_row",e)||!count_ok)goto done;
             if(count>0)++updated;
-            else{++failed;if(!row_error(d,errors,20U,"id",id,"knowledge row disappeared during rebuild"))goto done;}
+            else{++failed;if(!row_error(d,errors,20U,"id",id,"knowledge row changed or disappeared during rebuild"))goto done;}
         }else{
             if(!command(tx,"ROLLBACK TO SAVEPOINT rebuild_embedding_row",e)||
                !command(tx,"RELEASE SAVEPOINT rebuild_embedding_row",e))goto done;

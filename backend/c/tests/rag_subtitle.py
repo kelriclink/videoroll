@@ -33,13 +33,13 @@ def insert(text, *, collection="circuits", owner=None, expired=False, confidence
 
 def rejects(root, audio, env, server):
     ids = fixture(root, audio, config=CONFIG)
-    for opts in ({"use_embedding": True}, {"research_enabled": True}, {"wiki_enabled": True},
+    for opts in ({"use_embedding": "true"}, {"research_enabled": True}, {"wiki_enabled": True},
                  {"max_items": -1}, {"collection": "bad name"}, {"new_tool": True}):
         setting("subtitle.rag", {**RAG, **opts})
         tick.tick(env, ids, "idle")
         assert job(ids)[:2] == ["pending", 0]
     setting("subtitle.rag", RAG)
-    setting("subtitle.translate", {"rag_enabled": True})
+    setting("subtitle.translate", {"rag_enabled": True, "rag_auto_discover_terms": True})
     tick.tick(env, ids, "idle")
     setting("subtitle.translate", {})
     for provider in ("mock", "noop", "index_translate"):
@@ -83,6 +83,101 @@ def keyword_shapes(root, audio, env, rust_env, server):
     tick.compare_artifacts(root, rust, native, ["segments.json", "work/translation-00000.json",
                                                 "work/translation-00001.json"])
     print("PASS Rust/C mixed JSON keywords, document-only match and ignored nested metadata", flush=True)
+
+
+class Model(tick.Whisper):
+    def do_POST(self):
+        if self.path != "/v1/embeddings":
+            return super().do_POST()
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert body["model"] == "native" and body["encoding_format"] == "float"
+        assert self.headers["Authorization"] == "Bearer fixture"
+        self.server.inputs.append(body["input"])
+        self.reply(self.server.status, json.dumps({"data": [{"embedding": [1] + [0]*15}]}).encode(), "application/json")
+
+
+def hybrid(root, audio, env, rust_env, server, endpoint):
+    opts = dict(RAG, collection="hybrid", use_embedding=True, max_items=8, max_context_chars=1000)
+    setting("subtitle.rag", opts)
+    config = dict(VIDEOROLL_V2_EMBEDDING_ENDPOINT=endpoint, VIDEOROLL_V2_EMBEDDING_MODEL="native",
+                  VIDEOROLL_V2_EMBEDDING_KEY="fixture")
+    server.inputs = []
+    ids = []
+    for model, vector in [("native", [1]+[0]*15), ("other", [1]+[0]*15), ("native", [1]*17),
+                          ("native", [0]*16), ("native", [-1]+[0]*15), ("native", [None]*16)]:
+        item = insert("semantic only", collection="hybrid", kind="passage")
+        sql(f"UPDATE translation_knowledge_items SET title='', native_keywords='[]', embedding_model='{model}',"
+            f"native_embedding_json='{json.dumps(vector)}' WHERE id='{item}'")
+        ids.append(item)
+    term = insert("lexical", collection="hybrid", confidence=0.15)
+    server.replies[:] = [(200, tick.TRANSLATION_TRANSCRIPT)]*5
+    for server.status, expected in [(200, [ids[0], term]), (503, [term])]:
+        rust, native = [fixture(root, audio, config=CONFIG) for _ in range(2)]
+        tick.rust_trial(dict(rust_env, **config), rust)
+        tick.tick(dict(env, **config), native, "worked")
+        assert job(rust)[:2] == job(native)[:2] == ["succeeded", 1], (job(rust), job(native))
+        assert server.inputs[-1] == server.inputs[-2]
+        meta = json.loads((subtitle_dir(root, native) / "segments.json").read_bytes())
+        assert meta["rag_evidence_ids"] == expected, meta["rag_evidence_ids"]
+        tick.compare_artifacts(root, rust, native, ["segments.json", "work/translation-00000.json"])
+    assert len(server.inputs) == 4
+    setting("subtitle.rag", dict(opts, research_blocking=True))
+    blocked = fixture(root, audio, config=CONFIG)
+    tick.tick(dict(env, **config), blocked, "worked")
+    assert job(blocked)[:2] == ["pending", 0], job(blocked)
+    assert not (subtitle_dir(root, blocked) / "segments.json").exists()
+    print("PASS Rust/C native hybrid evidence, lexical fallback and blocking 503 deferral", flush=True)
+
+
+def original(root, audio, db, env, rust_env, server):
+    from unittest.mock import patch
+    from subtitle_knowledge_validate_differential import post
+    from subtitle_dictionary_differential import API
+
+    cfg = dict(rag_enabled=True, rag_domain="electronics", rag_top_k=3, rag_min_score=0.9,
+               rag_embedding_provider="openai", rag_embedding_dimensions=2, rag_embedding_model="sample-mock")
+    setting("subtitle.translate", cfg)
+    setting("subtitle.rag", dict(RAG, collection="both", max_context_chars=1600))
+    native = insert("native evidence", collection="both")
+    sql(f"UPDATE translation_knowledge_items SET embedding_model='old', native_embedding_json='[1,0]' WHERE id='{native}'")
+    exact, passage = str(uuid4()), str(uuid4())
+    sql(f"""INSERT INTO translation_knowledge_items(id,item_type,term,normalized_term,translation,title,content,
+        domain,target_lang,status) VALUES ('{exact}','term','Voltage','voltage','电压','','','electronics','zh','approved'),
+        ('{passage}','document','','','','manual','semantic passage','','zh','auto_approved')""")
+    write_env = dict(env, SUBTITLE_RAG_EMBEDDING_API_KEY="fixture", VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES="1")
+    with patch.object(f, "env_for", return_value=write_env):
+        instance = f.start(f.C, root, db)
+    try:
+        code, _, result = post(instance[2], "/api/v1/subtitle/knowledge/rebuild-embeddings", API, b"{}")
+        assert code == 200 and result["updated"] == result["total"] == 2, (code, result)
+    finally:
+        f.stop(instance)
+    assert sql(f"SELECT embedding_model FROM translation_knowledge_items WHERE id='{native}'") == "old"
+    assert sql("SELECT count(*) FROM translation_knowledge_items WHERE embedding_model='openai:sample-mock' "
+               "AND embedding::text='[0.125,0.25]' AND length(embedding_text_hash)=64") == "2"
+    for target, domain, status, model, vector in [
+            ("en", "", "approved", "sample-mock", "[1,2]"), ("zh", "other", "approved", "sample-mock", "[1,2]"),
+            ("zh", "", "pending", "sample-mock", "[1,2]"), ("zh", "", "approved", "other", "[1,2]"),
+            ("zh", "", "approved", "sample-mock", "[1,2,3]"), ("zh", "", "approved", "sample-mock", "[-1,-2]")]:
+        sql(f"""INSERT INTO translation_knowledge_items(id,item_type,content,target_lang,domain,status,embedding_model,embedding)
+            VALUES ('{uuid4()}','document','PRIVATE','{target}','{domain}','{status}','openai:{model}','{vector}')""")
+    server.replies[:] = [(200, tick.TRANSLATION_TRANSCRIPT)]*4
+    for context, expected in [(write_env, [exact, passage, native]), (env, [exact, native])]:
+        ids = fixture(root, audio, config=CONFIG)
+        tick.tick(context, ids, "worked")
+        assert job(ids)[:2] == ["succeeded", 1], job(ids)
+        meta = json.loads((subtitle_dir(root, ids) / "segments.json").read_bytes())
+        assert meta["rag_evidence_ids"] == expected, meta["rag_evidence_ids"]
+    rust = fixture(root, audio, config=CONFIG)
+    tick.rust_trial(rust_env, rust)
+    tick.compare_artifacts(root, rust, ids, ["segments.json", "work/translation-00000.json"])
+    setting("subtitle.rag", {"research_blocking": True})
+    setting("subtitle.translate", dict(cfg, rag_embedding_model="no-matching-vectors"))
+    ids = fixture(root, audio, config=CONFIG)
+    tick.tick(env, ids, "worked")
+    assert job(ids)[:2] == ["succeeded", 1], job(ids)
+    assert json.loads((subtitle_dir(root, ids) / "segments.json").read_bytes())["rag_evidence_ids"] == [exact]
+    print("PASS rebuilt V1 vectors, isolation, scoped exact-first merge, keyless Rust/C fallback and no-match probe", flush=True)
 
 
 def run(root, db, server):
@@ -167,12 +262,15 @@ def run(root, db, server):
     assert not meta["rag_evidence_ids"] and meta["rag_digest"] == sha256(b"").hexdigest()
     print("PASS empty search distinct from disabled RAG", flush=True)
     keyword_shapes(root, audio, env, rust_env, server)
+    hybrid(root, audio, env, rust_env, server, endpoint)
+    if f.C.name == "asr-offline":
+        original(root, audio, db, env, rust_env, server)
 
 
 if __name__ == "__main__":
     try:
         with tempfile.TemporaryDirectory(prefix="vr-rag-subtitle-") as temp, ThreadingHTTPServer(
-                ("127.0.0.1", 0), tick.Whisper) as server:
+                ("127.0.0.1", 0), Model) as server:
             server.requests, server.replies, server.on_request = [], [], None
             server.chat_requests, server.chat_sse, server.chat_fixture = [], False, None
             worker = threading.Thread(target=server.serve_forever, daemon=True)
