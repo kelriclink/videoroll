@@ -97,6 +97,37 @@ def pair(root, env, raw, name, config, export, suffix, next_stage="dubbing"):
     print("PASS", name, "Rust/C decode, audio, output layout, receipt and replay")
 
 
+def latest_registered(root, env, raw):
+    for index, kind in enumerate(('video_raw', 'subtitle_srt', 'subtitle_ass', 'video_final')):
+        final = kind == 'video_final'
+        x = seed(root, env, raw, {'render': {'burn_in': not final, 'soft_sub': False}})
+        task, workflow, _ = x['ids']
+        # Simulate a historical task without a per-generation subtitle receipt.
+        sql(f"UPDATE vr2_jobs SET result='{{}}' WHERE workflow_id='{workflow}' AND stage='subtitle'")
+        if final:
+            old = f'final/{task}/old.mp4'
+            (root / old).parent.mkdir(parents=True, exist_ok=True)
+            (root / old).hardlink_to(raw)
+            sql(f"INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes) VALUES "
+                f"(gen_random_uuid(),'{task}','video_final','{old}','{hash_(raw.read_bytes())}',{raw.stat().st_size})")
+        assert sql(f"SELECT count(*) FROM assets WHERE task_id='{task}' AND kind='{kind}'") == '1'
+        # Same timestamp: larger UUID wins even though the older file is readable.
+        sql(f"INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes,created_at) "
+            f"SELECT 'ffffffff-ffff-ffff-ffff-fffffffffff{index}',"
+            f"task_id,kind,storage_key||'.missing',sha256,size_bytes,created_at FROM assets "
+            f"WHERE task_id='{task}' AND kind='{kind}'")
+        if final:
+            c_tick(env, x)
+            assert receipt(x)[0]['storage_key'] == x['raw']
+        else:
+            diagnostic = c_tick(env, x, None)
+            assert 'file' in diagnostic.lower() or 'storage' in diagnostic.lower(), diagnostic
+            assert job_state(x)[0] != 'succeeded'
+            assert sql(f"SELECT count(*) FROM assets WHERE task_id='{task}' AND kind='video_final'") == '0'
+            setting('workflow.global_pause', {'paused': False})
+        print('PASS no older registered asset fallback:', kind)
+
+
 def recovery(root, env, raw):
     x = seed(root, env, raw)
     task, workflow, _ = x["ids"]
@@ -289,6 +320,7 @@ def run(root, db):
     c_tick(env, x)
     receipt(x, "publish")
     print("PASS local parallel dubbing leaves primary workflow at publication")
+    latest_registered(root, env, raw)
     recovery(root, env, raw)
     device = os.environ.get("VIDEOROLL_C_TEST_VAAPI_DEVICE")
     if device:

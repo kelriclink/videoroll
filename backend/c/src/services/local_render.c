@@ -379,6 +379,14 @@ static bool vaapi_encode(const vr_config *config,int raw,int subtitle,int output
 
 static bool ffmpeg_rejected(const vr_error *error) {return error->code==VR_ERROR_INVALID_ARGUMENT;}
 
+/* A rejected VBR mode need not mean the decoder is unusable. Retry CQP
+ * before giving up zero-copy decode; retain the upload fallback afterwards. */
+bool vr_local_render_retry(bool *hw_decode,uint64_t *adaptive,uint64_t original) {
+    if (*adaptive) {*adaptive=0;return true;}
+    if (!*hw_decode) return false;
+    *hw_decode=false;*adaptive=original;return true;
+}
+
 static bool try_vaapi(const vr_config *config,int raw,int sub,int output,int drm,const vr_video_probe *media,
     const encode_profile *p,vr_storage_digest_guard guard,vr_local_render_report report,void *context,
     encode_metrics *metrics,vr_error *error) {
@@ -395,6 +403,7 @@ static bool try_vaapi(const vr_config *config,int raw,int sub,int output,int drm
         double target=fmin(120000000.0,fmax(250000.0,fmax(floor,ceil(1.5*(double)media->video_bitrate))));
         adaptive=(uint64_t)ceil(target/1000.0)*1000U;
     }
+    const uint64_t original=adaptive;
     /* Overlay keeps the main video on the GPU. Libass can still render
      * directly into decoded frames for incompatible drivers and inputs. */
     bool can_overlay=media->frame_rate_rational[0]&&media->frame_rate<=240.0&&
@@ -407,10 +416,9 @@ static bool try_vaapi(const vr_config *config,int raw,int sub,int output,int drm
         }
         if (vaapi_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,false,adaptive,
                 guard,report,context,metrics,error)) return true;
-        if (!ffmpeg_rejected(error)||(!hw&&!adaptive)) return false;
+        if (!ffmpeg_rejected(error)||!vr_local_render_retry(&hw,&adaptive,original)) return false;
         if (!reset_output(output,guard,context,error)) return false;
-        if (hw) hw=false;
-        else {adaptive=0;metrics->rate_fallback=true;}
+        metrics->rate_fallback=original&&!adaptive;
     }
 }
 
