@@ -48,6 +48,10 @@ bool vr_db_transaction_query_prepared(vr_db_transaction *transaction, const char
 bool vr_db_transaction_commit(vr_db_transaction *transaction, vr_error *error);
 bool vr_db_transaction_rollback_checked(vr_db_transaction *transaction);
 void vr_db_transaction_rollback(vr_db_transaction *transaction);
+/* Consumes the transaction like commit. On failure, unknown=true means the
+ * caller must reconcile rather than replay. A NULL unknown ignores detail. */
+bool vr_db_transaction_commit_checked(vr_db_transaction *transaction, bool *unknown,
+                                      vr_error *error);
 void vr_db_result_free(vr_db_result *result);
 vr_db_result_kind vr_db_result_type(const vr_db_result *result);
 size_t vr_db_result_rows(const vr_db_result *result);

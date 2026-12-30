@@ -745,30 +745,34 @@ bool vr_db_transaction_query_prepared(vr_db_transaction *transaction, const char
 }
 
 bool vr_db_transaction_commit(vr_db_transaction *transaction, vr_error *error) {
+    return vr_db_transaction_commit_checked(transaction, NULL, error);
+}
+
+bool vr_db_transaction_commit_checked(vr_db_transaction *transaction, bool *unknown,
+                                      vr_error *error) {
     PGresult *result;
     bool succeeded;
+    if (unknown) *unknown = true;
     if (transaction == NULL || !transaction->active) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "PostgreSQL transaction is not active");
         return false;
     }
-    result = PQexec(transaction->pool->connections[transaction->connection_index].connection,
-                    "COMMIT");
-    /* PostgreSQL COMMIT on an already aborted transaction can succeed at
-     * protocol level with command tag ROLLBACK. Never report that as a commit. */
-    succeeded = result != NULL && PQresultStatus(result) == PGRES_COMMAND_OK &&
-                strcmp(PQcmdStatus(result),"COMMIT")==0;
-    if (result != NULL) {
-        PQclear(result);
-    }
-    if (!succeeded) {
-        result = PQexec(transaction->pool->connections[transaction->connection_index].connection,
-                        "ROLLBACK");
-        if (result != NULL) {
-            PQclear(result);
-        }
-    }
+    PGconn *connection = transaction->pool->connections[transaction->connection_index].connection;
+    result = PQexec(connection, "COMMIT");
+    /* Only a COMMIT tag confirms success. A later ROLLBACK cannot establish
+     * the outcome of a lost reply. Recognize explicit server rejection only
+     * after ReadyForQuery, excluding connection and completion-unknown codes. */
+    const bool command = result && PQresultStatus(result) == PGRES_COMMAND_OK;
+    succeeded = command && strcmp(PQcmdStatus(result), "COMMIT") == 0;
+    const char *state = result ? PQresultErrorField(result, PG_DIAG_SQLSTATE) : NULL;
+    const bool rejected = (command && strcmp(PQcmdStatus(result), "ROLLBACK") == 0) ||
+        (state && PQresultStatus(result) == PGRES_FATAL_ERROR && connection_idle(connection) &&
+         strncmp(state, "08", 2) != 0 && strcmp(state, "40003") != 0);
+    const bool uncertain = !succeeded && !rejected;
+    if (unknown) *unknown = uncertain;
+    PQclear(result);
     transaction->active = false;
-    release_connection(transaction->pool, transaction->connection_index);
+    release_connection_checked(transaction->pool, transaction->connection_index, uncertain);
     free(transaction);
     if (!succeeded) {
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to commit PostgreSQL transaction");
