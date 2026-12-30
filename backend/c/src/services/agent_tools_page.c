@@ -112,7 +112,7 @@ static void deny_dtd(void *arg, const char *n, const char *id, const char *pub, 
 }
 static atomic_uint parsers;
 char *at_page_text(const char *src, size_t n, bool html) {
-    if (n > 500000)
+    if (!src || !n || n > 500000)
         return NULL;
     size_t tags = 0;
     for (int32_t i = 0; i < (int32_t)n;) {
@@ -159,6 +159,12 @@ char *at_page_text(const char *src, size_t n, bool html) {
         int32_t start = i;
         UChar32 cp;
         U8_NEXT((const uint8_t *)src, i, (int32_t)n, cp);
+        /* Numeric character references can introduce C1 controls after XML decoding. */
+        if (cp < 0 || (u_charType(cp) == U_CONTROL_CHAR && cp != 9 && cp != 10 && cp != 13)) {
+            free(a);
+            free(text);
+            return NULL;
+        }
         if (u_isUWhiteSpace(cp)) {
             gap = used != 0;
             continue;

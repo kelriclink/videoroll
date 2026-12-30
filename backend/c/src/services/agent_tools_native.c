@@ -24,6 +24,10 @@ static bool score(PGresult *r, int i, const char *q, vr_rag_rank_row *row) {
             break;
         if (!yyjson_is_str(v))
             continue;
+        if (yyjson_get_len(v) > 100) {
+            ok = false;
+            break;
+        }
         spans[used++] = (vr_rag_score_span){yyjson_get_str(v), yyjson_get_len(v)};
     }
     vr_rag_lexical_score_result result;
@@ -39,7 +43,7 @@ static bool score(PGresult *r, int i, const char *q, vr_rag_rank_row *row) {
     return end != PQgetvalue(r, i, 5) && !*end;
 }
 yyjson_doc *at_native_hits(at_session *s, const char *collection, const char *query) {
-    if (!collection || !*collection || strlen(collection) > 96)
+    if (!query || !*query || strlen(query) > 6000 || !collection || !*collection || strlen(collection) > 96)
         return NULL;
     PGresult *r =
         at_sql(s,
@@ -64,7 +68,7 @@ yyjson_doc *at_native_hits(at_session *s, const char *collection, const char *qu
     for (int i = 0; i < count; i++)
         if (!score(r, i, query, &rows[i]) || (i % 128 == 0 && !at_live(s)))
             goto done;
-    if (vr_rag_synthetic_rank(&q, rows, (size_t)count, &result) != VR_RAG_RANK_OK)
+    if (!at_live(s) || vr_rag_synthetic_rank(&q, rows, (size_t)count, &result) != VR_RAG_RANK_OK)
         goto done;
     for (size_t j = 0; j < result.count; j++) {
         int i = (int)result.items[j].index;

@@ -2,6 +2,7 @@
 #include "videoroll/agent_tools.h"
 #include <assert.h>
 #include <libpq-fe.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,18 @@ static void pure(void) {
     assert(article && strstr(article, "Technical evidence") && !strstr(article, "NAV") &&
            !strstr(article, "BAD"));
     free(article);
+    assert(!at_page_text(NULL, 1, false) && !at_page_text("a\0b", 3, false) &&
+           !at_page_text("\xff", 1, false) && !at_page_text("a", 500001, false));
+    char body[21000];
+    snprintf(body, sizeof(body), "<main>&#x80;%s</main>", html);
+    assert(!at_page_text(body, strlen(body), true));
+    snprintf(body, sizeof(body), "<!DOCTYPE html [<!ENTITY x 'text'>]>%s", html);
+    assert(!at_page_text(body, strlen(body), true));
+    for (size_t i = 0; i < 5001; i++)
+        memcpy(body + i * 4, "🌍", 4);
+    plain = at_page_text(body, 20004, false);
+    assert(plain && strlen(plain) == 20000 && !memcmp(plain, body, 20000));
+    free(plain);
     char hash[65];
     assert(vr_agent_provider_identity("search", "fixture", "key1", hash) &&
            !strcmp(hash, "516b9b580d73bb556c024a87c4eb1d931a60bb0ee5dbea741c8ba15c1859c3b7"));
@@ -153,6 +166,25 @@ static void integration(const char *port, const char *endpoint) {
     d = vr_agent_retrieve(&t, &job, "search_knowledge", "PCB", 5000, &e);
     assert(d && yyjson_arr_size(ROOT(d)) == 2 &&
            yyjson_equals_str(yyjson_ptr_get(ROOT(d), "/1/content"), "test"));
+    yyjson_doc_free(d);
+    t.original_enabled = false;
+    sql(db, "DELETE FROM vr2_knowledge_items;INSERT INTO vr2_knowledge_items "
+            "SELECT gen_random_uuid(),kind,title,body,kw::jsonb,c,'global',NULL,'test',NULL,NULL,"
+            "now()-age*interval '1 second' FROM (VALUES "
+            "('term','a','x','[\"PCB\"]',1,2),('term','b','x','[\"PCB\"]',1,1),"
+            "('doc','x',repeat(' ',10000)||'PCB','[]',1,3),('term','z','x','[]',0.5,4),"
+            "('term','q','x','[]',0.4,5),('doc','PCB',repeat('🌍',700),'[]',0.5,6)) "
+            "v(kind,title,body,kw,c,age)");
+    d = vr_agent_retrieve(&t, &job, "search_knowledge", "PCB", 5000, &e);
+    assert(d && yyjson_arr_size(ROOT(d)) == 5);
+    const char *titles[] = {"b", "a", "PCB", "x", "z"};
+    const double scores[] = {0.93, 0.93, 0.5, 0.15, 0.04};
+    for (size_t i = 0; i < 5; i++) {
+        yyjson_val *hit = yyjson_arr_get(ROOT(d), i);
+        assert(yyjson_equals_str(FIELD(hit, "title"), titles[i]));
+        assert(fabs(yyjson_get_num(FIELD(hit, "score")) - scores[i]) < 1e-6);
+    }
+    assert(yyjson_get_len(yyjson_ptr_get(ROOT(d), "/2/content")) == 650 * 4);
     yyjson_doc_free(d);
     pthread_t p[2];
     for (int i = 0; i < 2; i++)
