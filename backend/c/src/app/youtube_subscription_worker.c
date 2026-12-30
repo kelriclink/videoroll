@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Dedicated process: no other child reaper or signal owner. */
@@ -33,6 +34,30 @@ static bool decimal(const char *text, bool sign) {
     if (!text) return false;
     if (*text == '+' || (sign && *text == '-')) ++text;
     return *text && strspn(text, "0123456789") == strlen(text);
+}
+
+static uint64_t interval_seconds(void) {
+    const char *raw = getenv("YOUTUBE_SOURCE_SCAN_TICK_SECONDS");
+    if (!decimal(raw, false)) return 30;
+    errno = 0;
+    uintmax_t value = strtoumax(raw, NULL, 10);
+    if (errno || value > UINT64_MAX) return 30;
+    return value < 15 ? 15 : (uint64_t)value;
+}
+
+static bool delay_after_scan(uint64_t seconds) {
+    /* Relative, never anchored to tick start. Bound stop latency to one second
+     * and avoid time_t overflow even for the maximum unsigned setting. */
+    while (seconds && !atomic_load(&stopping)) {
+        struct timespec remaining = {.tv_sec = 1};
+        --seconds;
+        int rc;
+        do {
+            rc = clock_nanosleep(CLOCK_MONOTONIC, 0, &remaining, &remaining);
+        } while (rc == EINTR && !atomic_load(&stopping));
+        if (rc && rc != EINTR) return false;
+    }
+    return true;
 }
 
 static int64_t ttl_seconds(void) {
@@ -95,27 +120,31 @@ done:
 
 static int report_count(size_t completed) {
     if (printf("source_scans_completed=%zu\n", completed) < 0 || fflush(stdout)) {
-        fprintf(stderr, "source-tick: report failed; do not replay committed work\n");
+        fprintf(stderr, "subscription scanner: report failed; do not replay committed work\n");
         return 1;
     }
     return 0;
 }
 
-int vr_source_tick(void) {
+int vr_youtube_subscription_worker_main(bool once) {
     vr_config config;
     vr_error error = {0};
     if (!vr_config_load(&config, &error)) {
-        fprintf(stderr, "source-tick: invalid configuration\n");
+        fprintf(stderr, "subscription scanner: invalid configuration\n");
         return 2;
     }
-    if (!config.source_scanner_enabled) return report_count(0);
+    if (!config.source_scanner_enabled) {
+        if (once) return report_count(0);
+        fprintf(stderr, "youtube-subscription-worker: require VIDEOROLL_V2_SOURCE_SCANNER=true\n");
+        return 2;
+    }
     const char *gate = getenv("VIDEOROLL_C_ENABLE_DIRECT_SUBSCRIPTIONS");
     const char *path = config.download_binary;
     int64_t ttl = ttl_seconds();
     struct stat info;
     if (!gate || strcmp(gate, "true") || ttl > 3600 || !path || path[0] != '/' ||
         stat(path, &info) || !S_ISREG(info.st_mode) || access(path, X_OK)) {
-        fprintf(stderr, "source-tick: require VIDEOROLL_C_ENABLE_DIRECT_SUBSCRIPTIONS=true, "
+        fprintf(stderr, "subscription scanner: require VIDEOROLL_C_ENABLE_DIRECT_SUBSCRIPTIONS=true, "
                         "absolute executable VIDEOROLL_V2_YT_DLP and TTL <= 3600\n");
         return 2;
     }
@@ -123,18 +152,25 @@ int vr_source_tick(void) {
     vr_db_pool *db = NULL;
     vr_db_result *settings = NULL;
     vr_subscription_worker *worker = NULL;
-    size_t completed = 0;
     bool ok = install_stop() && !atomic_load(&stopping) &&
         vr_db_pool_open(config.database_url, 1, 5, &db, &error) &&
         vr_db_query_params(db, "SET row_security=off", 0, NULL, &settings, &error);
     vr_db_result_free(settings);
     if (ok) worker = vr_subscription_worker_create(db, &config, &stopping, &error);
-    ok = worker && scan_due(worker, ttl, &completed);
+    ok = worker != NULL;
+    const uint64_t interval = interval_seconds();
+    while (ok) {
+        size_t completed = 0;
+        ok = scan_due(worker, ttl, &completed) && report_count(completed) == 0;
+        if (!ok || once) break;
+        ok = delay_after_scan(interval);
+        if (atomic_load(&stopping)) break;
+    }
     vr_subscription_worker_destroy(worker);
     vr_db_pool_close(db);
     if (!ok) {
-        fprintf(stderr, "source-tick: stopped or held; inspect durable state before retry\n");
+        fprintf(stderr, "subscription scanner: stopped or held; inspect durable state before retry\n");
         return 1;
     }
-    return report_count(completed);
+    return 0;
 }

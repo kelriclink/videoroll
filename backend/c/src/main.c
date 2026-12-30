@@ -82,6 +82,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s abandoned-upload-gc\n", program);
     (void)printf("  %s abandoned-upload-gc-tick\n", program);
     (void)printf("  %s source-tick\n", program);
+    (void)printf("  %s youtube-subscription-worker\n", program);
     (void)printf("  %s youtube-home-worker\n", program);
     (void)printf("  %s scan-youtube-home-due\n", program);
     (void)printf("  %s publish-cleanup-worker\n", program);
@@ -1136,9 +1137,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && (!strcmp(argv[1], "social-reconcile-worker") || !strcmp(argv[1], "social-reconcile-tick"))) {
         return social_reconcile(!strcmp(argv[1], "social-reconcile-worker"));
     }
-    if (argc == 2 && !strcmp(argv[1], "source-tick")) {
+    if (argc == 2 && (!strcmp(argv[1], "source-tick") || !strcmp(argv[1], "youtube-subscription-worker"))) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
-        return vr_source_tick();
+        return vr_youtube_subscription_worker_main(!strcmp(argv[1], "source-tick"));
 #else
         (void)fprintf(stderr, "%s requires a build with backend libraries\n", argv[1]);
         return 2;

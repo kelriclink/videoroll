@@ -2,6 +2,7 @@
 """Private PG18 and a local synthetic executable. No real downloader or feed."""
 import argparse
 from pathlib import Path
+import select
 import signal
 import subprocess
 import tempfile
@@ -178,6 +179,72 @@ def exercise(f, c, minimal, wrapped):
                     p.kill()
                     p.wait(timeout=3)
     print("PASS minimum TTL, SIGTERM child cleanup, owner and settings races, pause before next claim", flush=True)
+
+    role = "youtube-subscription-worker"
+    seed("PLack900001", "PLnext001")
+    for binary, flags in ((minimal, {}), (c, {FLAG: "1"}), (c, {GATE: "TRUE"})):
+        p = subprocess.run([binary, role], cwd=f.root, env={**env, **flags}, capture_output=True, timeout=6)
+        assert p.returncode == 2 and not p.stdout
+    p = subprocess.run([c, "worker-group", role], cwd=f.root, capture_output=True, timeout=6,
+                       env={**env, "VIDEOROLL_C_ENABLE_WORKER_GROUP": "true"})
+    assert p.returncode == 2 and not calls.read_text()
+    p = subprocess.run([wrapped, "resident"], cwd=f.root, capture_output=True, timeout=6,
+                       env={**env, "TEST_DROP_ACK": "4"})
+    assert p.returncode == 1 and not p.stdout and b"held" in p.stderr
+    check("PLack900001", "total_scan_count=1 AND scan_lock_owner IS NULL")
+    check("PLnext001", "last_scan_started_at IS NULL")
+    print("PASS resident gates, no automatic group selection, stop after lost settlement ACK", flush=True)
+
+    def count_line(p, timeout):
+        assert select.select([p.stdout], [], [], timeout)[0], "missing tick"
+        return p.stdout.readline()
+
+    # A long first pass distinguishes sleep-after-completion from a fixed grid.
+    seed("PLwait001")
+    release.unlink(missing_ok=True)
+    child.unlink(missing_ok=True)
+    start = time.monotonic()
+    with subprocess.Popen([c, role], env={**env, "YOUTUBE_SOURCE_SCAN_TICK_SECONDS": "+1"},
+                          cwd=f.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0) as p:
+        try:
+            while not child.exists():
+                assert p.poll() is None and time.monotonic() - start < 6
+                time.sleep(.02)
+            sql("INSERT INTO youtube_sources(id,source_type,source_id) VALUES (gen_random_uuid(),'playlist','PLnew0001')")
+            time.sleep(2)
+            release.touch()
+            assert count_line(p, 5) == b"source_scans_completed=1\n"
+            end = time.monotonic()
+            check("PLnew0001", "last_scan_started_at IS NULL")
+            assert count_line(p, 21) == b"source_scans_completed=1\n"
+            assert 14.7 <= time.monotonic() - end < 21
+            assert calls.read_text().splitlines() == [PL + "PLwait001", PL + "PLnew0001"]
+            p.send_signal(signal.SIGINT)
+            assert p.wait(timeout=3) == 0 and not p.stdout.read()
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=3)
+    print("PASS immediate snapshot, actual 15s after completion, new due snapshot and idle SIGINT", flush=True)
+
+    seed("PLflat002")
+    sql("""INSERT INTO app_settings(key,value_json) VALUES ('workflow.global_pause','{"paused":true}')""")
+    with subprocess.Popen([c, role], env=env, cwd=f.root, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, bufsize=0) as p:
+        try:
+            assert count_line(p, 6) == b"source_scans_completed=0\n" and not calls.read_text()
+            end = time.monotonic()
+            sql("DELETE FROM app_settings WHERE key='workflow.global_pause'")
+            assert count_line(p, 37) == b"source_scans_completed=1\n"
+            assert 29.7 <= time.monotonic() - end < 37
+            assert calls.read_text().splitlines() == [PL + "PLflat002"]
+            p.terminate()
+            assert p.wait(timeout=3) == 0 and not p.stdout.read()
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=3)
+    print("PASS paused first pass, actual 30s default, resume and idle SIGTERM", flush=True)
 
     seed("PLflat001")
     sql(f"CREATE ROLE tick_reader LOGIN PASSWORD '{f.password}'; "

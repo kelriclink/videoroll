@@ -21,6 +21,22 @@ RSS-only shard. The separately reviewed
 in for flat, and no proxy adapter is selected here. No DB flag, test macro
 on the CLI, environment executable path, or generic `HELD` grants authority.
 
+## Explicit resident
+
+`videoroll-c youtube-subscription-worker` requires **both** flags above
+exactly `true` (otherwise exit 2), with the same provider and visibility
+requirements. It is not in the worker-group allow-list. It scans immediately,
+prints and flushes one count per completed pass, then waits before taking
+a fresh snapshot, even for empty or paused passes. The delay is measured
+from completion, not a fixed grid. `YOUTUBE_SOURCE_SCAN_TICK_SECONDS` is
+unsigned decimal (optional leading `+`), default 30 on missing or invalid
+input, minimum 15 seconds. Monotonic one-second slices avoid deadline
+overflow for large values. SIGINT/SIGTERM while idle exits 0.
+
+Unlike a retrying scheduler, this process exits on a hold, database or
+timer error, or output failure. Do not configure blind automatic restarts.
+No second pass or compensating unlock is attempted on uncertain evidence.
+
 ## Direct cookie-free flat enumeration
 
 The process provider requires `vr_subscription_worker_claim_direct_flat`

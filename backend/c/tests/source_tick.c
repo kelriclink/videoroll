@@ -51,6 +51,7 @@ bool __wrap_vr_db_transaction_commit(vr_db_transaction *tx, vr_error *error) {
     return true;
 }
 
-int main(void) {
-    return vr_source_tick();
+int main(int argc, char **argv) {
+    assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "resident")));
+    return vr_youtube_subscription_worker_main(argc == 1);
 }
