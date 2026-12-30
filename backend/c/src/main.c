@@ -19,6 +19,7 @@
 #include "videoroll/youtube_sources.h"
 #include "app/abandoned_upload_gc.h"
 #include "app/bili_p2_reconcile.h"
+#include "app/outbox_adopt.h"
 #include "app/render_receipt_worker.h"
 #include "app/youtube_home_worker.h"
 #endif
@@ -79,6 +80,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s social-reconcile-worker\n", program);
     (void)printf("  %s social-reconcile-tick\n", program);
     (void)printf("  %s outbox-audit [--require-ready]\n", program);
+    (void)printf("  %s outbox-adopt --quiesced [--sau-ready]\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
     (void)printf("  %s recover-failed-dubbing JOB_ID\n", program);
@@ -968,6 +970,14 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "contract-audit") == 0) {
         return print_contract_audit();
+    }
+    if (strcmp(argv[1], "outbox-adopt") == 0) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_outbox_adopt(argc, argv);
+#else
+        (void)fprintf(stderr, "outbox-adopt requires a build with backend libraries\n");
+        return 2;
+#endif
     }
     if (strcmp(argv[1], "outbox-audit") == 0) {
         if (argc == 2) return outbox_audit(false);

@@ -248,6 +248,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/task_control.c
         src/services/publish_cancel_reconcile.c
         src/services/outbox_audit.c
+        src/app/outbox_adopt.c
         src/services/outbox_publish_cleanup.c
         src/services/outbox_publish_dispatch.c
         src/services/task_create.c
