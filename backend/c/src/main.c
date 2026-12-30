@@ -21,6 +21,7 @@
 #include "app/bili_p2_reconcile.h"
 #include "app/outbox_adopt.h"
 #include "app/render_receipt_worker.h"
+#include "app/task_ownership_audit.h"
 #include "app/youtube_home_worker.h"
 #endif
 
@@ -81,6 +82,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s social-reconcile-tick\n", program);
     (void)printf("  %s outbox-audit [--require-ready]\n", program);
     (void)printf("  %s outbox-adopt --quiesced [--sau-ready]\n", program);
+    (void)printf("  %s task-ownership-audit [--after <UUID>] [--limit <LIMIT>]\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
     (void)printf("  %s recover-failed-dubbing JOB_ID\n", program);
@@ -976,6 +978,14 @@ int main(int argc, char **argv) {
         return vr_outbox_adopt(argc, argv);
 #else
         (void)fprintf(stderr, "outbox-adopt requires a build with backend libraries\n");
+        return 2;
+#endif
+    }
+    if (strcmp(argv[1], "task-ownership-audit") == 0) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_task_ownership_audit_main(argc, argv);
+#else
+        (void)fprintf(stderr, "task-ownership-audit requires a build with backend libraries\n");
         return 2;
 #endif
     }

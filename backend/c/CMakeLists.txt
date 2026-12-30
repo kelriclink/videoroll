@@ -326,6 +326,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/app/abandoned_upload_gc.c
         src/app/bili_p2_reconcile.c
         src/app/render_receipt_worker.c
+        src/app/task_ownership_audit.c
         src/app/youtube_home_worker.c
         src/services/youtube_home_feed.c
         src/services/youtube_home_scan.c
