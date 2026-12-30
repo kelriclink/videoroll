@@ -13,18 +13,25 @@
 
 /* No checkpoint, lease, normalized_term or internal event metadata in DTO.
  * Hydrate only the empty/not-array steps; preserve existing nonempty arrays,
- * and filter event payloads to objects in original chronological/id order. */
+ * and filter event payloads to objects in original chronological/id order.
+ * Build one ID set per page/tree. The one-time EXISTS guard also skips
+ * scanning the event table on complete pages without an index. */
+#define HYDRATE(summary) \
+    ", missing AS MATERIALIZED (SELECT id FROM selected WHERE NOT " summary \
+    " AND (jsonb_typeof(steps) IS DISTINCT FROM 'array' OR steps='[]'::jsonb))," \
+    " hydrated AS (SELECT e.run_id,jsonb_agg(e.event ORDER BY e.created_at,e.id) AS steps" \
+    " FROM translation_agent_events e WHERE EXISTS(SELECT 1 FROM missing)" \
+    " AND e.run_id=ANY(ARRAY(SELECT id FROM missing))" \
+    " AND jsonb_typeof(e.event)='object' GROUP BY e.run_id) "
+#define RUNS_FROM " FROM selected r LEFT JOIN hydrated h ON h.run_id=r.id"
 #define AGENT_DTO(summary) \
     "jsonb_build_object('id',r.id,'agent_type',r.agent_type,'status',r.status," \
     "'term',r.term,'domain',r.domain,'target_lang',r.target_lang,'task_id',r.task_id," \
     "'subtitle_job_id',r.subtitle_job_id,'subtitle_job_status'," \
     "(SELECT j.status::text FROM subtitle_jobs j WHERE j.id=r.subtitle_job_id)," \
     "'query',r.query,'steps',CASE WHEN " summary " THEN '[]'::jsonb" \
-    " WHEN jsonb_typeof(r.steps)='array' THEN CASE WHEN r.steps<>'[]'::jsonb THEN r.steps" \
-    " ELSE COALESCE((SELECT jsonb_agg(e.event ORDER BY e.created_at,e.id)" \
-    " FROM translation_agent_events e WHERE e.run_id=r.id AND jsonb_typeof(e.event)='object'),'[]'::jsonb) END" \
-    " ELSE COALESCE((SELECT jsonb_agg(e.event ORDER BY e.created_at,e.id)" \
-    " FROM translation_agent_events e WHERE e.run_id=r.id AND jsonb_typeof(e.event)='object'),'[]'::jsonb) END," \
+    " WHEN jsonb_typeof(r.steps)='array' AND r.steps<>'[]'::jsonb THEN r.steps" \
+    " ELSE COALESCE(h.steps,'[]'::jsonb) END," \
     "'result',CASE WHEN " summary " OR jsonb_typeof(r.result)<>'object' THEN '{}'::jsonb ELSE r.result END," \
     "'error',r.error,'knowledge_item_id',r.knowledge_item_id,'parent_agent_run_id',r.parent_agent_run_id," \
     "'started_at'," AGENT_UTC("r.started_at") ",'finished_at'," AGENT_UTC("r.finished_at") "," \
@@ -34,20 +41,25 @@ int vr_subtitle_agent_runs(vr_db_pool *db,const char *const filters[6],
                           bool descendants,const char *id,char **response,
                           const char **detail,vr_error *error) {
     static const char list_sql[]=
-        "SELECT COALESCE(jsonb_agg(" AGENT_DTO("$6::boolean")
-        " ORDER BY r.updated_at DESC,r.started_at DESC,r.id DESC),'[]'::jsonb)::text"
-        " FROM (SELECT * FROM translation_agent_runs WHERE ($1::text IS NULL OR status=$1)"
+        "WITH selected AS MATERIALIZED (SELECT id,agent_type,status,term,domain,target_lang,task_id,subtitle_job_id,"
+        "query,CASE WHEN $6::boolean THEN '[]'::jsonb ELSE steps END AS steps,"
+        "CASE WHEN $6::boolean THEN '{}'::jsonb ELSE result END AS result,error,knowledge_item_id,"
+        "parent_agent_run_id,started_at,finished_at,created_at,updated_at FROM translation_agent_runs WHERE ($1::text IS NULL OR status=$1)"
         " AND ($3::uuid IS NULL OR task_id=$3) AND (NOT $4::boolean OR task_id IS NULL)"
-        " ORDER BY updated_at DESC,started_at DESC,id DESC LIMIT $2::bigint OFFSET $5::bigint) r";
+        " ORDER BY updated_at DESC,started_at DESC,id DESC LIMIT $2::bigint OFFSET $5::bigint)"
+        HYDRATE("$6::boolean")
+        "SELECT COALESCE(jsonb_agg(" AGENT_DTO("$6::boolean")
+        " ORDER BY r.updated_at DESC,r.started_at DESC,r.id DESC),'[]'::jsonb)::text" RUNS_FROM;
     static const char tree_sql[]=
         "WITH RECURSIVE roots AS (SELECT id FROM translation_agent_runs WHERE parent_agent_run_id IS NULL"
         " AND ($1::text IS NULL OR status=$1) ORDER BY updated_at DESC,started_at DESC LIMIT $2::bigint),"
-        " agent_tree AS (SELECT r.* FROM translation_agent_runs r JOIN roots ON roots.id=r.id"
-        " UNION ALL SELECT child.* FROM translation_agent_runs child JOIN agent_tree parent ON child.parent_agent_run_id=parent.id)"
-        " SELECT COALESCE(jsonb_agg(" AGENT_DTO("false")
-        " ORDER BY r.updated_at DESC,r.started_at DESC),'[]'::jsonb)::text FROM agent_tree r";
+        " selected AS (SELECT r.* FROM translation_agent_runs r JOIN roots ON roots.id=r.id"
+        " UNION ALL SELECT child.* FROM translation_agent_runs child JOIN selected parent ON child.parent_agent_run_id=parent.id)"
+        HYDRATE("false") "SELECT COALESCE(jsonb_agg(" AGENT_DTO("false")
+        " ORDER BY r.updated_at DESC,r.started_at DESC),'[]'::jsonb)::text" RUNS_FROM;
     static const char detail_sql[]=
-        "SELECT " AGENT_DTO("false") "::text FROM translation_agent_runs r WHERE r.id=$1::uuid";
+        "WITH selected AS (SELECT * FROM translation_agent_runs WHERE id=$1::uuid)"
+        HYDRATE("false") "SELECT " AGENT_DTO("false") "::text" RUNS_FROM;
     vr_db_result *result=NULL;
     *response=NULL;
     *detail="internal server error";
