@@ -172,6 +172,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/terminal_cleanup_file.c
         src/services/terminal_cleanup_stage.c
         src/services/terminal_youdub.c
+        src/services/terminal_youdub_bridge.c
         src/services/terminal_cleanup_run.c
         src/services/terminal_pending.c
         src/services/terminal_native.c
@@ -578,6 +579,18 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_workdir_candidate_core_test tests/workdir_candidate_core.c)
     target_link_libraries(vr_workdir_candidate_core_test PRIVATE vr_services)
     target_compile_options(vr_workdir_candidate_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_terminal_youdub_bridge_core_test EXCLUDE_FROM_ALL tests/terminal_youdub_bridge_core.c)
+    target_link_libraries(vr_terminal_youdub_bridge_core_test PRIVATE vr_services Threads::Threads)
+    target_compile_options(vr_terminal_youdub_bridge_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_terminal_youdub_run_core_test EXCLUDE_FROM_ALL tests/terminal_youdub_run_core.c)
+    target_link_libraries(vr_terminal_youdub_run_core_test PRIVATE vr_services)
+    target_compile_options(vr_terminal_youdub_run_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    foreach(symbol vr_terminal_cleanup_acquire vr_terminal_cleanup_renew vr_terminal_cleanup_release
+            vr_terminal_cleanup_page_read vr_terminal_youdub_candidates vr_terminal_youdub_lock
+            vr_db_query_params vr_db_transaction_query vr_db_result_free vr_db_result_affected_rows
+            vr_db_transaction_commit vr_db_transaction_rollback_checked vr_db_transaction_rollback)
+        target_link_options(vr_terminal_youdub_run_core_test PRIVATE "LINKER:--wrap=${symbol}")
+    endforeach()
     add_executable(vr_terminal_youdub_proof_core_test EXCLUDE_FROM_ALL tests/terminal_youdub_proof_core.c)
     target_link_libraries(vr_terminal_youdub_proof_core_test PRIVATE vr_services)
     target_compile_options(vr_terminal_youdub_proof_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)

@@ -340,23 +340,47 @@ testing. Do not install that test binary.
 
 ### Terminal storage cleanup migration
 
-The shared terminal-cleanup lease, keyset task paging and read-only
-per-task resource plan are available in C. A read-only filesystem scan
-collects task-owned orphan files and refuses symlinks or unsafe object types.
-The plan checks active work, shared references, native holds and
-publication-batch retention. A file removal core handles regular files,
-missing files, hard links and unsafe paths. It is not wired to HTTP. Native
-object lookup is limited to the task being evaluated. These components do
-not remove files or enable the terminal cleanup POST. The pending-delete receipt writer is also implemented and compared with
-Rust. Remaining work is to connect storage deletion and pending receipts
-in the task transaction, add YouDub cache cleanup, and verify the combined
-HTTP behavior.
+The authenticated `POST /api/v1/maintenance/storage/cleanup-terminal` runs only
+with `VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP`. It keeps the shared Rust lease,
+checks task ownership, live work, references and retention holds, and stages
+regular files under the initially opened storage directory. It removes staged
+files after commit. Recovery inspects interrupted stages before a fresh
+eligibility check and preserves replacement paths. Staging requires
+same-filesystem rename and directory fsync. An uncertain shared-file commit
+can leave a restored orphan that requires reconciliation.
 
-`POST /api/v1/maintenance/storage/cleanup-terminal` now has a gated C implementation for terminal legacy and native task files. It keeps the shared Rust cleanup lease, task and reference fences, publication/retention holds, Rust-compatible pending-delete receipts and progress fields; filesystem operations stay under the initially opened storage directory. The route remains `partial`: when configured YouDub has candidate cache cleanup, C returns 501 rather than claiming that cache was cleaned. Some unusual file types are conservatively skipped. C atomically stages regular files before updating their database references, then removes the staged files only after a confirmed commit. An interrupted cleanup restores the staged files before a fresh eligibility check and refuses to overwrite a replacement path. Staging requires same-filesystem rename and directory fsync support; an uncertain commit can leave a conservatively restored orphan that requires later reconciliation. The C service has not been deployed by these source changes.
+The manual YouDub phase runs after shared cleanup when
+`VIDEOROLL_V2_YOUDUB_RUNTIME`, `VIDEOROLL_V2_YOUDUB_PYTHON` and
+`VIDEOROLL_V2_YOUDUB_BRIDGE` are configured. C checks the original UUIDv5,
+active work, manual holds and publication rules under the task lock, then runs
+the original bridge with a 90-second timeout and 1 MiB stdout limit. It
+renews the cleanup lease while the bridge runs. It holds the settings row
+through receipt commit and counts only confirmed `storage.youdub_cache_cleaned`
+receipts. Progress reports shared and YouDub bytes separately, and the final
+response totals them. The bridge preserves the SQLite ledger. If the bridge
+removes files before a failed receipt commit, a retry can write a receipt with
+zero directories and bytes. The previous deletion's counts cannot be recovered.
+This change enables no scheduled cleanup. The route stays `partial` pending
+isolated PostgreSQL and HTTP regression testing.
 
-Run the isolated Rust/C HTTP comparison with `VIDEOROLL_C_TEST_BINARY=/path/to/videoroll-c VIDEOROLL_RUST_TEST_BINARY=/path/to/videoroll-v2 python3 backend/c/tests/terminal_cleanup_http_test.py`. It creates its own PostgreSQL container and temporary storage and checks authorization, the opt-in gate, lock contention, protected references and the YouDub guard. `terminal_cleanup_run_test.py` compares stored state and response counters; `terminal_pending_record_test.py` also exercises a real permission-denied removal as an unprivileged user (requires root for that test's setuid setup). `terminal_cleanup_pin_test.py` verifies that replacing the storage path cannot redirect an in-progress cleanup. `terminal_cleanup_crash_http_test.py` uses a disposable database and temporary storage to exercise process termination before and after commit, transaction rollback and path collision. `terminal_cleanup_stage_test.py` tests the filesystem journal in isolation.
+Build `vr_terminal_youdub_run_core_test` and `vr_terminal_youdub_bridge_core_test`
+and run `backend/c/tests/terminal_youdub_run_test.py` and
+`backend/c/tests/terminal_youdub_bridge_test.py` with `VIDEOROLL_C_TEST_BINARY`
+pointing to the build's `videoroll-c`. The runner test uses the actual bridge,
+a temporary SQLite ledger and a simulated database boundary. The supervisor
+test covers timeout, cancellation, lease loss and child process cleanup.
 
-The C terminal YouDub candidate and lock proof now follows the Rust UUIDv5 receipt, active-work checks, manual holds and current publication-batch retention. It is a database proof only and does not invoke the bridge or delete cache. `terminal_youdub_proof_test.py` compares these decisions with an isolated Rust API and a synthetic bridge.
+`backend/c/tests/terminal_cleanup_http_test.py` creates its own PostgreSQL
+container and temporary storage. It compares the Rust and C responses, files
+and YouDub receipts and tests retry after a deferred receipt failure. Set
+`VIDEOROLL_C_TEST_BINARY` and `VIDEOROLL_RUST_TEST_BINARY` to matching test
+binaries. `terminal_youdub_proof_test.py` covers eligibility decisions.
+`terminal_cleanup_run_test.py` compares shared storage counters and database
+state. `terminal_pending_record_test.py` exercises permission-denied removal
+with a test-only UID change. `terminal_cleanup_crash_http_test.py` covers
+process termination and path collision using disposable PostgreSQL.
+`terminal_cleanup_pin_test.py` and `terminal_cleanup_stage_test.py` cover filesystem
+root replacement and journal recovery offline.
 
 `VR_WITH_MODEL_PROXY_PROVIDER_TESTS=ON` opts into direct HTTPS Hugging Face
 model-proxy diagnostics for the authenticated V1 and subtitle-service routes.
