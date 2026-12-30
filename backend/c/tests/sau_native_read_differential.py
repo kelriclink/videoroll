@@ -386,30 +386,38 @@ def main():
                 # Axum Multipart extracts only the header; its lazy body is
                 # untouched by disabled import. Never send a credential body.
                 invalid_boundary=Response(400,"text/plain; charset=utf-8",b"Invalid `boundary` for `multipart/form-data` request",())
-                canonical_media=("multipart/form-data; boundary=fixture","multipart/form-data;boundary=fixture-123_ABC",'multipart/form-data; boundary="fixture-abc"',"Multipart/Form-Data; BOUNDARY=fixture")
+                canonical_media=("multipart/form-data; boundary=fixture","multipart/form-data;boundary=fixture-123_ABC",'multipart/form-data; boundary="fixture-abc"',"Multipart/Form-Data; BOUNDARY=fixture",
+                                 'multipart/form-data; charset=utf-8; boundary="a;b c"; foo=bar',
+                                 'multipart/form-data; boundary=a.b!', 'multipart/form-data; boundary=',
+                                 'multipart/form-data+foo; boundary=abc', 'multipart/form-data; boundary='+'x'*80)
                 for platform in ("douyin","kuaishou","xiaohongshu","bilibili","unknown","%E7%A7%91%E6%8A%80"):
                     path=f"/accounts/{platform}"
                     for media in canonical_media:
                         header=dict(AUTH,**{"Content-Type":media})
                         a,b=[call(base,path+"?ignored=1","POST",header) for base in bases];assert a==b==disabled,(path,media,a,b)
-                    for media in (None,"application/json","text/plain","application/x-www-form-urlencoded","multipart/form-data"):
+                    for media in (None,"application/json","text/plain","application/x-www-form-urlencoded","multipart/form-data",
+                                  'multipart/mixed; boundary=b','multipart/form-data; foo=b',
+                                  'multipart/form-data; boundary="unfinished','multipart/form-data; boundary=x; invalid',
+                                  'multipart/form-data; boundary =x','multipart/form-data; boundary=""'):
                         header=AUTH if media is None else dict(AUTH,**{"Content-Type":media})
                         a,b=[call(base,path,"POST",header) for base in bases];assert a==b==invalid_boundary,(path,media,a,b)
                     for token,status in ((None,401),("wrong",403)):
                         header={"Content-Type":canonical_media[0]}
                         if token is not None:header["x-videoroll-internal-token"]=token
                         a,b=[call(base,path,"POST",header) for base in bases];assert a==b and a.status==status
-                # Ambiguous/unsupported MIME variants stay at 501; original
-                # multer may accept more than the C canonical subset.
+                # The disabled worker never reads any fields, even for repeated boundaries.
                 for media in ('multipart/form-data; boundary="a b"',"multipart/form-data; boundary=a; boundary=b","multipart/form-data; boundary=a; x=y","multipart/form-data; boundary="+"a"*71):
-                    assert call(bases[1],"/accounts/douyin","POST",dict(AUTH,**{"Content-Type":media})).status==501
+                    for base in bases:
+                        assert call(base,"/accounts/douyin","POST",dict(AUTH,**{"Content-Type":media}))==disabled
                 assert snapshot()==before
                 print("PASS disabled native SAU import header-only canonical/malformed MIME and auth",flush=True)
                 # The C fixture leaves these writes disabled. Do not call Rust mutators.
                 for method,path in (
                                     ("DELETE",f"/accounts/{ids[0]}"),("POST","/login-sessions/douyin"),
                                     ("POST","/sau/douyin/publish"),("DELETE",f"/login-sessions/{session_ids[0]}")):
-                    assert call(bases[1],path,method,AUTH).status==501
+                    expected = 415 if method == "POST" else 501  # missing JSON MIME vs disabled DELETE
+                    result = call(bases[1],path,method,AUTH)
+                    assert result.status == expected, (method,path,result)
                     assert call(bases[1],path,method).status==401
                 for base in bases:
                     assert call(base,"/api/v1/tasks",headers=AUTH).status==404
