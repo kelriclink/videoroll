@@ -1,5 +1,15 @@
 # 普通下载 Worker：限定作用域领取
 
+## 显式常驻切片：只复用已登记的本地原片
+
+`download-ordinary-local-worker` 仅在启用后端库、显式传入此命令且 `VIDEOROLL_C_ENABLE_ORDINARY_LOCAL_WORKER=true` 时运行。沿用数据库和存储配置，只接受本机 `/usr/bin/ffprobe`（不按 PATH 搜索）；拒绝其它 probe 覆盖、remote renderer、worker gateway 和 Index-Echo。没有自动启动、部署或重启配置。**不能与 Rust Worker、其它 C 下载消费者或 shadow 消费者并跑**，不改变已有 one-shot 命令。
+
+- 仅 `local`、未停止、created/ingested/downloaded、最新 generation 的普通 download，原 `vr2:<workflow>:download:<generation>`，且下一 Subtitle 业务键不存在。复用原 advisory lock、全局暂停、并发配额、priority/size、attempt、lease 与 `job.claimed`。只选最新 `video_raw`、全表唯一 storage key、正大小、完整 SHA-256、`v2/raw/<当前 task 规范 UUID>/` 下由 ASCII 字母数字、下划线、连字符或非首位点组成的分段路径。不会为缺少登记、YouTube、manual 或 source_recovery 任务领取。
+- 领取语句返回具体 asset ID、key、hash 与大小，读取、分块校验、真实探测及事务收尾复查。仅读安全 descriptor，不下载、不恢复缺片、不取元信息或封面。复用原 existing_asset receipt、duration、registry 和 `vr2:<workflow>:subtitle:<generation>`（pending，5 次尝试）；不执行 Subtitle。校验不符走普通失败；文件不可用、登记发生变化或进程停止时，仍拥有租约才走原 `job.ordinary_scope_deferred`（退 attempt、60s、保留 last_error、不采样熔断），全局暂停另走原 `job.global_paused`。取消、失权或过期时不替其它所有者结算。 若存在对象登记，领取和更新均要求该记录仍为 live 且大小、校验值一致；不得复活已删除对象或覆盖冲突的登记。
+- 单进程单槽立即领取，处理后继续领取，空闲等 3s；仅尚未进入 tick 的连接建立失败等 5s。任何未处理的 tick 失败（尤其领取、成功或退款 COMMIT 未确认）直接非零退出，重启前人工核对 ledger，不能盲重试。SIGINT/SIGTERM 中断等待、校验及受控子进程，提交前检查停止；已进入 COMMIT 以数据库实际结果为准，不承诺同步 libpq 或文件系统阻塞的硬停止时限。不是 Rust 混合阶段 Worker，不做启动恢复、发布或其它维护。
+
+隔离验证（仓库根目录）：`VIDEOROLL_C_TEST_BINARY=/absolute/path/to/videoroll-c python3 backend/c/tests/download_ordinary_local_worker.py`。Linux 本地 `pgvector/pgvector:pg18` 镜像 `--pull=never --network=none`、临时 Unix socket、原 bootstrap 和全部迁移、真实 FFmpeg MP4 与 FFprobe；逐个运行 C one-shot 和常驻进程。覆盖暂停和遗留配额下的轮询、优先级连续处理、原片 ID 在 claim 事务内替换、校验拒绝、真实 probe 中断/暂停/失权/取消、精确 receipt 与下一业务键。测试进程专用 libpq 故障注入丢弃真实 COMMIT 成功回执，验证领取、成功及延期均停止且不领下一条。
+
 ## 对照范围
 
 - Rust `main.rs` 的 trial-worker 入口、`executor.rs::{trial_worker,worker_loop_inner,manual_download,auto_worker}`：普通 Worker 领取后执行阶段，再由 scheduler 成功、失败、暂停或基础设施延期结算。trial-worker 禁止发布/配音真实副作用。C 此批只迁移可供下一批普通 Worker 使用的领取原语，不新增会领取而不结算的生产命令。

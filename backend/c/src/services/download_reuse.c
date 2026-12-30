@@ -4,6 +4,7 @@
 #include "videoroll/worker_policy.h"
 
 #include "videoroll/download_reuse.h"
+#include "download_local.h"
 #include "videoroll/json.h"
 #include "videoroll/storage.h"
 #include "videoroll/youtube_sources.h"
@@ -117,7 +118,8 @@ typedef struct {
     const vr_download_job_lease *lease;
     bool *suspended;
     double pause_at, heartbeat_at;
-    /* Optional, only installed for an owned explicit manual reuse lease. */
+    const volatile sig_atomic_t *stop;
+    /* Optional proof guard for selected raw reuse leases. */
     bool (*scope_check)(void *context, vr_error *error);
     void *scope_context;
     double scope_at;
@@ -131,6 +133,10 @@ static double verification_now(void) {
 
 static bool verification_active(void *context, vr_error *error) {
     verification_guard *guard = context;
+    if (guard->stop && *guard->stop) {
+        vr_error_set(error,VR_ERROR_CONFLICT,"local download worker stopping");
+        return false;
+    }
     double now = verification_now();
     if (guard->scope_check && now<=0.0) {
         vr_error_set(error,VR_ERROR_INTERNAL,"manual scope clock unavailable");
@@ -655,11 +661,54 @@ done:
     return okay;
 }
 
+typedef struct {
+    vr_db_pool *database;
+    const vr_download_job_lease *lease;
+    const vr_local_raw *raw;
+    bool changed;
+} local_scope;
+
+/* Recheck the claim snapshot during verification, then under settlement locks. */
+static bool local_proof_current(local_scope *scope, vr_db_transaction *tx, vr_error *error) {
+    static const char sql[]=
+        "SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
+        " JOIN tasks t ON t.id=j.task_id JOIN assets a ON a.task_id=t.id"
+        " WHERE j.id=$1::uuid AND j.workflow_id=$2::uuid AND j.task_id=$3::uuid"
+        " AND j.state='running' AND j.stage='download' AND j.lease_token=$4::uuid"
+        " AND j.lease_until>clock_timestamp() AND j.generation=$5::int AND w.generation=j.generation"
+        " AND w.state='running' AND w.current_stage=j.stage AND t.runtime_owner='rust'"
+        " AND a.id=$6::uuid AND a.storage_key=$7 AND a.sha256=$8 AND a.size_bytes=$9::bigint"
+        " AND a.id=(SELECT id FROM assets WHERE task_id=t.id AND kind='video_raw'::asset_kind"
+        " ORDER BY created_at DESC,id DESC LIMIT 1)"
+        " AND " VR_LOCAL_DOWNLOAD_SCOPE;
+    const vr_download_job_lease *lease=scope->lease;
+    const vr_local_raw *raw=scope->raw;
+    char generation[16];
+    (void)snprintf(generation,sizeof(generation),"%d",lease->generation);
+    const char *args[]={lease->job_id,lease->workflow_id,lease->task_id,lease->lease_token,
+                        generation,raw->id,raw->key,raw->sha,raw->size};
+    vr_db_result *row=NULL;
+    if (tx ? !vr_db_transaction_query(tx,sql,9,args,&row,error)
+           : !vr_db_query_params(scope->database,sql,9,args,&row,error)) return false;
+    scope->changed=vr_db_result_rows(row)!=1U;
+    vr_db_result_free(row);
+    if (scope->changed) vr_error_set(error,VR_ERROR_CONFLICT,"local raw lease or proof changed");
+    return !scope->changed;
+}
+
+static bool local_scope_check(void *context, vr_error *error) {
+    return local_proof_current(context,NULL,error);
+}
+
 /* Bounded ordinary download. A missing registered source requires its exact
  * historical checksum/path proof; Index-Echo is deliberately not claimed. */
 static bool ordinary_download(vr_db_pool *database, const vr_config *config,
                               const char *task_id, const char *workflow_id, bool acquire,
-                              const vr_download_job_lease *selected, bool manual_enqueued, bool manual_transfer, bool *settled, vr_error *error) {
+                              const vr_download_job_lease *selected, bool manual_enqueued, bool manual_transfer,
+                              const vr_local_raw *local, bool *settled, vr_error *error) {
+    if (local && (!selected || acquire || manual_enqueued || manual_transfer)) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"local worker requires a reuse-only lease");return false;
+    }
     if (manual_transfer && (!manual_enqueued || !acquire || selected || !vr_download_manual_transfer_authorized())) {
         vr_error_set(error,VR_ERROR_UNAVAILABLE,"manual enqueued transfer authority not qualified");return false;
     }
@@ -688,6 +737,12 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     int fd=-1, destination=-1;
     manual_reuse_scope manual_scope={0};
     verification_guard guard={.database=database,.config=config,.lease=&lease,.suspended=&suspended};
+    local_scope scope_local={.database=database,.lease=&lease,.raw=local};
+    if (local) {
+        guard.stop=local->stop;
+        guard.scope_check=local_scope_check;
+        guard.scope_context=&scope_local;
+    }
     if (selected && !verification_active(&guard,error)) goto done;
     if (!vr_db_query_params(database,
         "SELECT a.id::text,a.storage_key,a.sha256,a.size_bytes::text,t.source_type::text,t.source_url"
@@ -715,6 +770,11 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         }
     }
     vr_db_result_free(row); row=NULL;
+    if (local && (!fields[TYPE] || strcmp(fields[TYPE],"local") ||
+        !fields[ID] || strcmp(fields[ID],local->id) || !fields[KEY] || strcmp(fields[KEY],local->key) ||
+        !fields[SHA] || strcmp(fields[SHA],local->sha) || !fields[SIZE] || strcmp(fields[SIZE],local->size))) {
+        outside_scope="local raw proof changed after claim";goto done;
+    }
     fresh=fields[ID]==NULL;
     if (fresh && !acquire) {okay=true;goto done;}
     char video[12];
@@ -749,6 +809,7 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     uint64_t opened_size=0,size=0;
     if (!fresh && !invalid_dispatch) {
         fd=vr_storage_open_file(config->storage_root,fields[KEY],&opened_size,error);
+        if (local && fd<0) {outside_scope="local raw file unavailable";goto done;}
         if (fd<0) {
             if (error->code!=VR_ERROR_NOT_FOUND) {
                 if (!acquire || !error->system_errno) {
@@ -960,6 +1021,7 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         !lock_row(tx,"SELECT id FROM vr2_workflows WHERE id=$1::uuid FOR UPDATE",1,&params[1],error) ||
         !lock_row(tx,"SELECT id FROM vr2_jobs WHERE id=$1::uuid FOR UPDATE",1,
                  (const char *const[]){lease.job_id},error)) goto done;
+    if (local && (*local->stop || !local_proof_current(&scope_local,tx,error))) goto done;
     if (!lock_row(tx,
         "SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id"
         " WHERE t.id=$1::uuid AND w.id=$2::uuid AND j.id=$3::uuid AND j.lease_token=$4::uuid"
@@ -1004,8 +1066,10 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
             " VALUES($1,$2,$3::bigint,'live',now()+interval '2 days') ON CONFLICT(storage_key)"
             " DO UPDATE SET checksum_sha256=excluded.checksum_sha256,size_bytes=excluded.size_bytes,"
             " state='live',updated_at=now(),retain_until=GREATEST(storage_objects.retain_until,excluded.retain_until)"
-            " WHERE storage_objects.state<>'deleting'",
-            3,(const char *const[]){fields[KEY],sha,bytes},error)) {
+            " WHERE storage_objects.state<>'deleting' AND (NOT $4::boolean OR"
+            " (storage_objects.state='live' AND storage_objects.size_bytes=excluded.size_bytes"
+            " AND lower(storage_objects.checksum_sha256)=excluded.checksum_sha256))",
+            4,(const char *const[]){fields[KEY],sha,bytes,local?"true":"false"},error)) {
             if (error->code==VR_ERROR_CONFLICT)
                 vr_error_set(error,VR_ERROR_CONFLICT,"garbage collector has fenced this object; retry with a new key");
             goto done;
@@ -1111,25 +1175,47 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
         " 'vr2:'||$1::text||':subtitle:'||$3::text,'{}'::jsonb,5,'rust-v2')"
         " ON CONFLICT(operation_key) DO NOTHING",
         3,(const char *const[]){workflow_id,task_id,generation},&row,error)) goto done;
+    if (local) {
+        unsigned long inserted;
+        if (!vr_db_result_affected_rows(row,&inserted) || inserted!=1UL) {
+            outside_scope="local subtitle operation already exists";goto done;
+        }
+    }
     vr_db_result_free(row);row=NULL;
     if (!changed_one(tx,"UPDATE vr2_workflows SET current_stage='subtitle',updated_at=now() WHERE id=$1::uuid",
                      1,&params[1],error)) goto done;
+    if (local && *local->stop) goto done;
     okay=vr_db_transaction_commit(tx,error);tx=NULL;*settled=okay;
+    if (local && !okay) commit_uncertain=true;
     if (okay) vr_youtube_downloaded_cover_committed(cover);
 done:
     if (fd>=0) close(fd);
     if (destination>=0) close(destination);
-    if (tx) vr_db_transaction_rollback(tx);
+    if (tx) {
+        bool rolled_back=vr_db_transaction_rollback_checked(tx);
+        if (local && !rolled_back) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"unable to confirm local download rollback");
+            commit_uncertain=true;
+        }
+    }
     vr_db_result_free(row);
     free(candidate_key);
     vr_youtube_downloaded_info_free(info);
     vr_youtube_downloaded_cover_free(cover);
     for (size_t i=0;i<N;++i) free(fields[i]);
-    if (manual_transfer && commit_uncertain) return false;
+    if (commit_uncertain) return false;
     if (claimed && !okay) {
         vr_error original=*error;
         if (!suspended && !vr_download_queue_paused(database,&suspended,error)) return false;
         if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
+        if (local) {
+            if (*local->stop) outside_scope="ordinary local worker stopping";
+            if (scope_local.changed) outside_scope="local raw lease or proof changed";
+            if (!outside_scope && !local_proof_current(&scope_local,NULL,error)) {
+                if (!scope_local.changed) return false;
+                outside_scope="local raw lease or proof changed";
+            }
+        }
         if (outside_scope) return vr_download_worker_scope_defer(database,&lease,outside_scope,error);
         if (original.system_errno==ENOSPC)
             return vr_download_worker_defer_io(database,&lease,&original,error);
@@ -1160,7 +1246,7 @@ bool vr_download_manual_enqueued_reuse(vr_db_pool *database, const vr_config *co
     }
     *settled=false;
     if (config->remote_renderer_enabled || config->worker_gateway) return true;
-    return ordinary_download(database,config,task_id,workflow_id,false,NULL,true,false,settled,error);
+    return ordinary_download(database,config,task_id,workflow_id,false,NULL,true,false,NULL,settled,error);
 }
 
 /* Source-only native manual dispatch: a separate constant-false gate precedes
@@ -1176,19 +1262,19 @@ bool vr_download_manual_enqueued_transfer_run(vr_db_pool *database,const vr_conf
         config->remote_renderer_enabled || config->worker_gateway) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid manual enqueued transfer owner");return false;
     }
-    return ordinary_download(database,config,task_id,workflow_id,true,NULL,true,true,settled,error);
+    return ordinary_download(database,config,task_id,workflow_id,true,NULL,true,true,NULL,settled,error);
 }
 
 bool vr_download_ordinary_reuse(vr_db_pool *database, const vr_config *config,
                                 const char *task_id, const char *workflow_id,
                                 bool *settled, vr_error *error) {
-    return ordinary_download(database,config,task_id,workflow_id,false,NULL,false,false,settled,error);
+    return ordinary_download(database,config,task_id,workflow_id,false,NULL,false,false,NULL,settled,error);
 }
 
 bool vr_download_ordinary_run(vr_db_pool *database, const vr_config *config,
                                const char *task_id, const char *workflow_id,
                                bool *settled, vr_error *error) {
-    return ordinary_download(database,config,task_id,workflow_id,true,NULL,false,false,settled,error);
+    return ordinary_download(database,config,task_id,workflow_id,true,NULL,false,false,NULL,settled,error);
 }
 
 bool vr_download_ordinary_tick(vr_db_pool *database, const vr_config *config,
@@ -1204,7 +1290,24 @@ bool vr_download_ordinary_tick(vr_db_pool *database, const vr_config *config,
     if (config->remote_renderer_enabled || config->worker_gateway) return true;
     if (!vr_download_claim_ordinary_next(database,config->job_lease_seconds,&lease,processed,error)) return false;
     if (!*processed) return true;
-    return ordinary_download(database,config,lease.task_id,lease.workflow_id,true,&lease,false,false,settled,error);
+    return ordinary_download(database,config,lease.task_id,lease.workflow_id,true,&lease,false,false,NULL,settled,error);
+}
+
+bool vr_download_local_tick(vr_db_pool *database, const vr_config *config,
+                            const volatile sig_atomic_t *stop, bool *processed, vr_error *error) {
+    vr_download_job_lease lease={0};
+    vr_local_raw raw={.stop=stop};
+    bool settled=false;
+    if (!database || !config || !stop || !processed || !error || config->remote_renderer_enabled ||
+        config->worker_gateway || !config->ffprobe_binary || strcmp(config->ffprobe_binary,"/usr/bin/ffprobe")) {
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid ordinary local worker configuration");
+        return false;
+    }
+    *processed=false;
+    if (*stop) return true;
+    if (!vr_download_claim_local(database,config->job_lease_seconds,&raw,&lease,processed,error)) return false;
+    if (!*processed) return true;
+    return ordinary_download(database,config,lease.task_id,lease.workflow_id,false,&lease,false,false,&raw,&settled,error);
 }
 
 /* A bounded recovery-worker checkpoint: use an already completed source only.

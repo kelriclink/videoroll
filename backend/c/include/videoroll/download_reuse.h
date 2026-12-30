@@ -5,6 +5,7 @@
 #include "videoroll/db.h"
 #include "videoroll/download_runtime.h"
 
+#include <signal.h>
 #include <stdint.h>
 
 /* Probes an already opened regular video file and returns its duration in ms. */
@@ -49,6 +50,12 @@ bool vr_download_ordinary_run(vr_db_pool *database, const vr_config *config,
  * worker loop, remote dispatch, publication or further stage execution. */
 bool vr_download_ordinary_tick(vr_db_pool *database, const vr_config *config,
                                bool *processed, bool *settled, vr_error *error);
+
+/* Resident only: local registered raw, no acquisition or stage dispatch.
+ * Any false return is fatal; never retry an unconfirmed transaction. */
+bool vr_download_local_tick(vr_db_pool *database, const vr_config *config,
+                            const volatile sig_atomic_t *stop, bool *processed, vr_error *error);
+
 /* Verify/restore a completed recovery checkpoint under a native download lease. */
 bool vr_download_recovery_checkpoint(vr_db_pool *database, const vr_config *config,
                                      const char *task_id, const char *workflow_id,

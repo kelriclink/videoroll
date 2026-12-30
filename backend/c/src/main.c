@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <sys/select.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 #ifndef VR_VERSION
@@ -52,6 +53,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-ordinary-reuse TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-run TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-tick\n", program);
+    (void)printf("  %s download-ordinary-local-worker\n", program);
     (void)printf("  %s worker-maintenance\n", program);
     (void)printf("  %s worker-maintenance-with-reboot-recovery\n", program);
     (void)printf("  %s worker-maintenance-tick\n", program);
@@ -442,17 +444,21 @@ static int run_reboot_recovery(vr_db_pool *database) {
     return 0;
 }
 
+static bool worker_signals(sigset_t *signals) {
+    struct sigaction stop = {.sa_handler = stop_maintenance};
+    return sigemptyset(&stop.sa_mask) == 0 && sigemptyset(signals) == 0 &&
+           sigaddset(signals,SIGINT) == 0 && sigaddset(signals,SIGTERM) == 0 &&
+           sigaction(SIGINT,&stop,NULL) == 0 && sigaction(SIGTERM,&stop,NULL) == 0 &&
+           sigprocmask(SIG_UNBLOCK,signals,NULL) == 0;
+}
+
 static int run_resident_worker(const vr_config *config, const char *label, time_t period,
                                size_t connections, int (*maintenance_tick)(vr_db_pool *, bool),
                                void (*resident_tick)(vr_db_pool *, const vr_config *, void *),
                                void *context, int (*run_startup)(vr_db_pool *)) {
     enum { CONNECT_RETRY_SECONDS = 5 };
-    struct sigaction stop = {.sa_handler = stop_maintenance};
     sigset_t stop_signals;
-    if (sigemptyset(&stop.sa_mask) != 0 || sigemptyset(&stop_signals) != 0 ||
-        sigaddset(&stop_signals, SIGINT) != 0 || sigaddset(&stop_signals, SIGTERM) != 0 ||
-        sigaction(SIGINT, &stop, NULL) != 0 || sigaction(SIGTERM, &stop, NULL) != 0 ||
-        sigprocmask(SIG_UNBLOCK, &stop_signals, NULL) != 0) {
+    if (!worker_signals(&stop_signals)) {
         perror("worker maintenance signals");
         return 1;
     }
@@ -532,6 +538,53 @@ static void run_historical_p2_resident_tick(vr_db_pool *database, const vr_confi
     }
 }
 #endif
+
+/* Unlike fixed-period maintenance, a completed attempt drains immediately.
+ * Retry only connection setup, never a failed or ambiguous transaction. */
+static int download_local_worker(void) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    vr_config config;
+    vr_error error={0};
+    const char *enabled=getenv("VIDEOROLL_C_ENABLE_ORDINARY_LOCAL_WORKER");
+    const char *backend=getenv("VIDEOROLL_V2_DUBBING_BACKEND");
+    const char *probe=getenv("VIDEOROLL_V2_FFPROBE");
+    if (!enabled || strcmp(enabled,"true") || !vr_config_load(&config,&error) ||
+        config.remote_renderer_enabled || config.worker_gateway ||
+        (backend && !strcmp(backend,"index-echo")) || (probe && strcmp(probe,"/usr/bin/ffprobe")) ||
+        access("/usr/bin/ffprobe",X_OK)!=0) {
+        (void)fprintf(stderr,"ordinary local worker: disabled or unsupported configuration\n");
+        return 2;
+    }
+    config.ffprobe_binary="/usr/bin/ffprobe";
+    sigset_t signals;
+    if (!worker_signals(&signals)) {perror("ordinary local worker signals");return 1;}
+    while (!maintenance_stopping) {
+        vr_db_pool *database=NULL;
+        bool processed=false;
+        unsigned int delay=config.worker_poll_seconds;
+        if (!vr_db_pool_open(config.database_url,1U,10U,&database,&error)) {
+            (void)fprintf(stderr,"ordinary local worker: database setup failed (%d)\n",error.code);
+            delay=5U;
+        } else {
+            bool okay=vr_download_local_tick(database,&config,&maintenance_stopping,&processed,&error);
+            vr_db_pool_close(database);
+            if (!okay) {
+                (void)fprintf(stderr,"ordinary local worker: tick failed (%d); reconcile before restart\n",error.code);
+                return 1;
+            }
+        }
+        if (processed || maintenance_stopping) continue;
+        struct timespec next;
+        if (clock_gettime(CLOCK_MONOTONIC,&next)!=0) {perror("ordinary local worker clock");return 1;}
+        next.tv_sec+=delay;
+        if (!wait_maintenance(next,&signals)) {perror("ordinary local worker wait");return 1;}
+    }
+    return 0;
+#else
+    (void)fprintf(stderr,"download-ordinary-local-worker requires a build with backend libraries\n");
+    return 2;
+#endif
+}
 
 static int historical_p2_worker(void) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
@@ -875,6 +928,9 @@ int main(int argc, char **argv) {
         (void)fprintf(stderr, "%s requires a build with backend libraries\n", argv[1]);
         return 2;
 #endif
+    }
+    if (strcmp(argv[1], "download-ordinary-local-worker") == 0 && argc == 2) {
+        return download_local_worker();
     }
     if (strcmp(argv[1], "download-ordinary-tick") == 0 && argc == 2) {
         return download_ordinary_tick();
