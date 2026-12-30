@@ -1268,7 +1268,29 @@ bool vr_settings_youtube_update_json(vr_db_pool *database, const vr_config *conf
     }
     if (!vr_json_object_has_only_keys(input, allowed_keys,
                                       sizeof(allowed_keys) / sizeof(allowed_keys[0]))) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube setting key is not migrated yet");
+        const vr_json_value root = vr_json_root_value(input);
+        const size_t count = vr_json_value_size(input, root);
+        const char *unknown = NULL;
+        if (count > 12U) {
+            vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "too many YouTube setting fields");
+            goto done;
+        }
+        /* serde_json::Value visits keys in lexical order. Keep a bounded
+         * fallback for keys that cannot be represented in vr_error. */
+        for (size_t i = 0; i < count; ++i) {
+            const char *key;
+            size_t length;
+            vr_json_value value;
+            if (!vr_json_object_entry_at(input, root, i, &key, &length, &value) ||
+                memchr(key, '\0', length)) continue;
+            size_t j = 0;
+            while (j < sizeof(allowed_keys) / sizeof(allowed_keys[0]) &&
+                   strcmp(key, allowed_keys[j]) != 0) ++j;
+            if (j == sizeof(allowed_keys) / sizeof(allowed_keys[0]) &&
+                (!unknown || strcmp(key, unknown) < 0)) unknown = key;
+        }
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "YouTube setting %s is not migrated yet",
+                     unknown && strlen(unknown) <= 200U ? unknown : "key");
         goto done;
     }
     cookies_txt_is_string = vr_json_object_string(input, "cookies_txt",
