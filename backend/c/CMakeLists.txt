@@ -767,6 +767,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_db_prepared_cache_test PRIVATE vr_db vr_app)
     target_compile_options(vr_db_prepared_cache_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-UNDEBUG>)
+    add_executable(vr_db_commit_checked_test tests/db_commit_checked.c)
+    target_link_libraries(vr_db_commit_checked_test PRIVATE vr_db vr_app)
+    target_compile_options(vr_db_commit_checked_test PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-UNDEBUG>)
     add_executable(vr_db_commit_test tests/db_commit.c)
     target_link_libraries(vr_db_commit_test PRIVATE vr_db vr_app)
     target_compile_options(vr_db_commit_test PRIVATE
