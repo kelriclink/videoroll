@@ -404,7 +404,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         COMPILE_DEFINITIONS "VR_BUILTIN_SKILLS_SOURCE_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/../../rust/resources/agent-skills\"")
     target_sources(vr_services PRIVATE src/services/agent_tools.c
         src/services/agent_tools_retrieval.c src/services/agent_provider_cache.c
-        src/services/agent_parallel.c
+        src/services/agent_parallel.c src/services/agent_parallel_learning.c
         src/services/agent_gate_fixture.c src/services/agent_terms_fixture.c
         src/services/wiki_response_fixture.c src/services/specialist_action_fixture.c)
     target_sources(vr_services PRIVATE src/services/egress_fetch_lifecycle.c

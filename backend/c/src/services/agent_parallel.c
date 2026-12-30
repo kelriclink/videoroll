@@ -1,5 +1,5 @@
 #include "videoroll/agent_parallel.h"
-#include "agent_provider_cache.h"
+#include "agent_parallel_learning.h"
 #include "videoroll/agent_verification.h"
 #include <inttypes.h>
 #include <openssl/evp.h>
@@ -16,6 +16,7 @@ typedef struct {
     yyjson_val *candidate;
     bool web, wiki;
     yyjson_doc *result;
+    at_learning learning;
     vr_error error;
 } child;
 struct work {
@@ -26,7 +27,7 @@ struct work {
     unsigned count;
     atomic_uint next;
 };
-static bool uuid5(const char *ns, const char *name, char out[37]) {
+bool at_uuid5(const char *ns, const char *name, char out[37]) {
     unsigned char raw[16], h[EVP_MAX_MD_SIZE];
     if (!vr_agent_uuid_parse(ns, strlen(ns), raw))
         return false;
@@ -56,7 +57,7 @@ static bool parent_id(work *w) {
     if (!buf)
         return false;
     snprintf(buf, len, "parallel-v6|%s|%s|%s|%s", p->fingerprint, m->id, m->model, m->endpoint);
-    bool ok = at_digest(buf, strlen(buf), hash) && uuid5(p->run_id, hash, w->id);
+    bool ok = at_digest(buf, strlen(buf), hash) && at_uuid5(p->run_id, hash, w->id);
     free(buf);
     return ok;
 }
@@ -369,7 +370,7 @@ static void execute(child *c) {
     char *norm = at_lower(term);
     PGresult *r = NULL;
     yyjson_doc *ck = NULL, *result = NULL;
-    if (!norm || !uuid5(w->id, norm, c->id) || !at_begin(&s))
+    if (!norm || !at_uuid5(w->id, norm, c->id) || !at_begin(&s))
         goto done;
     r = at_sql(&s,
                "INSERT INTO "
@@ -456,6 +457,11 @@ static yyjson_doc *aggregate(at_session *s, work *w) {
                    *web = yyjson_mut_arr(d);
     if (!d || !v || !terms || !docs || !web)
         goto done;
+    bool learn = p->learn_pending;
+    for (unsigned i = 0; i < w->count; i++)
+        if (!w->children[i].result)
+            learn = false;
+    at_learning *sorted[MAX_STEPS];
     for (unsigned i = 0; i < w->count; i++) {
         child *c = &w->children[i];
         if (!c->result) {
@@ -467,6 +473,24 @@ static yyjson_doc *aggregate(at_session *s, work *w) {
             continue;
         }
         yyjson_val *row = ROOT(c->result), *mapping = GET(row, "mapping");
+        if (learn) {
+            c->learning = (at_learning){.p = p,
+                                        .parent = w->id,
+                                        .child = c->id,
+                                        .term = at_text(c->candidate, "term"),
+                                        .candidate = c->candidate,
+                                        .result = row};
+            if (!at_verify(s, &c->learning))
+                goto done;
+            if (c->learning.rejected)
+                mapping = NULL;
+            unsigned j = i;
+            while (j && strcmp(sorted[j - 1]->norm, c->learning.norm) > 0) {
+                sorted[j] = sorted[j - 1];
+                j--;
+            }
+            sorted[j] = &c->learning;
+        }
         if (yyjson_is_obj(mapping) && !yyjson_mut_arr_append(terms, yyjson_val_mut_copy(d, mapping)))
             goto done;
         if (!append_rows(d, docs, GET(row, "knowledge")) || !append_rows(d, web, GET(row, "web")))
@@ -508,6 +532,12 @@ static yyjson_doc *aggregate(at_session *s, work *w) {
         !yyjson_mut_obj_add_bool(d, v, "gate_skipped_research", !w->count) ||
         !yyjson_mut_obj_add_arr(d, v, "knowledge_learning"))
         goto done;
+    if (!at_begin(s))
+        goto done;
+    if (learn)
+        for (unsigned i = 0; i < w->count; i++)
+            if (!at_learn(s, sorted[i], d, yyjson_mut_obj_get(v, "knowledge_learning")))
+                goto done;
     summary = at_finish(d, v);
     d = NULL;
 done:
@@ -526,7 +556,7 @@ yyjson_doc *vr_agent_parallel_run(const vr_agent_parallel *p, vr_error *error) {
     if (!p || !p->tools || !p->tools->enabled || !p->tools->target_lang || !p->job || !p->model ||
         !p->provider || !p->provider->id || !p->provider->model || !p->provider->endpoint ||
         !p->source || !p->run_id || !p->fingerprint || !p->steps || p->steps > MAX_STEPS ||
-        p->parallelism < 2 || p->tools->max_web > 4 || p->learn_pending) {
+        p->parallelism < 2 || p->tools->max_web > 4) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "parallel research disabled or invalid");
         return NULL;
     }
@@ -602,7 +632,7 @@ yyjson_doc *vr_agent_parallel_run(const vr_agent_parallel *p, vr_error *error) {
     if (!summary)
         goto done;
     encoded = yyjson_write(summary, 0, NULL);
-    ok = encoded && at_begin(&s) &&
+    ok = encoded &&
          at_exec(&s,
                  "UPDATE translation_agent_runs SET "
                  "status='succeeded',result=$2,finished_at=now(),updated_at=now() WHERE id=$1 AND "
@@ -639,8 +669,11 @@ done:
         if (!error->code)
             vr_error_set(error, VR_ERROR_UNAVAILABLE, "research incomplete or budget exhausted");
     }
-    for (unsigned i = 0; i < w.count; i++)
+    for (unsigned i = 0; i < w.count; i++) {
         yyjson_doc_free(w.children[i].result);
+        free(w.children[i].learning.norm);
+        yyjson_doc_free(w.children[i].learning.cited);
+    }
     yyjson_doc_free(candidates);
     PQfinish(s.db);
     return summary;
