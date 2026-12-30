@@ -1,34 +1,35 @@
-# Agent run list query: ordinary UUID/filter parity
+# Agent history: list and detail GET parity
 
-Compare original Rust `subtitle_remaining_v1::{AgentQuery,agent_runs,
-agent_row,hydrate_empty_steps}` and serde_urlencoded / uuid 1.29.3.
-`task_id: Option<Uuid>` accepts simple 32-hex, hyphenated 36-byte,
-braced 38-byte and URN 45-byte forms (URN prefix case-insensitive).
-Previous C `query_optional_uuid` accepted only canonical hyphenated
-36-byte spelling; source shows legitimate ordinary task query cannot
-return the original row list under alternate spelling.
+Scope: [HTTP audit](../docs/RUST_C_API_AUDIT_20261228.tsv) rows 202–203 and
+234–235. The browser and standalone roles use different guards. The Rust
+oracle is `subtitle_remaining_v1::{agent_runs,agent_run,hydrate_empty_steps}`,
+with `browser_gateway_v1` and `legacy_service_v1` ahead of the handler.
 
-The existing GET agent runs handler now iterates the same bounded
-already-decoded query fragments used by agent videos, in source order.
-Known duplicate fields reject before parsing duplicate value, unknown
-fields remain ignored; typed decimal/bool/UUID extraction precedes
-business status trim/control/length and incompatible filters. Reuse
-the existing checked decimal and UUID byte parsers; canonicalize only
-valid query UUIDs for the unchanged bound SQL filter. Preserve exact
-duplicate/int/bool errors where qualified (UUID crate-specific dynamic
-diagnostic text remains unqualified; plain400 class only). Existing
-URI ingest, raw path matcher, detail path handling, route registry,
-auth, DB projection/query/ordering/hydration and read behavior unchanged.
-No config, credentials, model, filesystem or network action.
+Before this fix, Rust returned 200 for a seeded run identified by a simple,
+braced or URN UUID. C returned browser 404 or standalone 400. A malformed
+`task_id` produced only a generic C query error, and the standalone detail
+returned JSON instead of the Rust plain-text extractor error. The earlier
+test skipped body comparisons for these errors.
 
-Actual existing dual-entry synthetic PG18 fixture:
+The C HTTP handler now uses the existing UUID extractor for both inputs,
+binding a canonical UUID to the unchanged history SQL. Invalid detail IDs
+still yield a browser JSON 404 but a standalone plain-text 400 after HMAC.
+Typed extraction, including UUID errors, precedes business validation. A
+duplicate known key is rejected before parsing its second value. No change
+to authorization, the route inventory, event hydration or writes.
+
+Run from the project root with two local builds, permission to create mount
+and network namespaces, `strace`, `ip`, Docker and cached `pgvector/pgvector:pg18`:
+
 ```sh
-python3 -B -u backend/c/tests/subtitle_agent_runs_differential.py
+python3 -B backend/c/tests/subtitle_agent_runs_differential.py --rust "$RUST_BIN" --c "$C_BIN"
 ```
-All five tested spellings produce same task-filtered DTO and summary
-pagination, alternate missing UUID returns empty. All seven known fields
-duplicate rejected in input order, before the duplicate value and later
-invalid fields; ignored unknown duplicates preserve list. Old list/detail
-DTO, pagination, hydration, timestamps, status/incompatible filters,
-auth and unchanged private DB continue. No raw route aliases tested or
-changed; no parity status promotion.
+
+2026-12-30: 101 matching GET pairs per role. Compare status, Content-Type,
+typed JSON or exact plain bytes for list/summary, descendants and orphan
+handling, event ordering, five UUID spellings, missing records, malformed
+inputs, seven duplicate keys and authentication precedence. The four HTTP
+processes use a private read-only login and traced Unix-socket PG connections.
+Seven table snapshots including events, operation receipts and outbox remained
+unchanged. This synthetic fixture does not qualify concurrent history changes,
+raw request-target handling, all URL encodings, or large response limits.

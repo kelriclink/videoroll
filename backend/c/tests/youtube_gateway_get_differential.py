@@ -5,55 +5,18 @@ Actual paired Rust/C API + standalone youtube-ingest roles, isolated PG18,
 synthetic source rows, no network/platform/yt-dlp. Direct LWS raw alias
 mismatches are a known cutover blocker, not accepted contract parity.
 """
-import argparse
-from contextlib import ExitStack
-import http.client
-import json
-import os
-from pathlib import Path
-import sys
-import tempfile
 from uuid import uuid4
 
-from knowledge_canonical_get_differential import (
-    API_HEADER, SERVICE_HEADER, Fixture, PATH, namespace_check, start, stop, wire,
-)
+from knowledge_canonical_get_differential import API_HEADER, SERVICE_HEADER
+from paired_read_fixture import JSON, paired_readers, request, same, snapshot
 from routes_contract_youtube import ALIASES, CANONICAL
 
-JSON = "application/json"
 PREFIX = "/api/v1"
 DENIED = (404, JSON, {"detail": "youtube browser operation not found"})
 NOT_FOUND = (404, JSON, {"detail": "Not Found"})
 UNAUTHORIZED = (401, JSON, {"detail": "not authorized"})
 MISSING = (401, JSON, {"detail": "internal service credentials required"})
 INVALID = (403, JSON, {"detail": "invalid internal service credentials"})
-
-
-def request(port, path, headers, method):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    try:
-        conn.request(method, path, headers=headers)
-        response = conn.getresponse()
-        assert response.getheader("Location") is None
-        media = response.getheader("Content-Type")
-        data = response.read(1048577)
-        assert len(data) <= 1048576
-        if method == "HEAD":
-            assert not data
-        elif media == JSON:
-            data = json.loads(data)
-        return response.status, media, data
-    finally:
-        conn.close()
-
-
-def reader(f):
-    f.sql(f"""CREATE ROLE source_reader LOGIN PASSWORD '{f.password}';
-        ALTER ROLE source_reader SET default_transaction_read_only = on;
-        GRANT SELECT ON youtube_sources TO source_reader;""")
-    url = f.db.replace("//postgres:", "//source_reader:")
-    assert url != f.db
-    return url
 
 
 def seed(f):
@@ -68,17 +31,8 @@ def seed(f):
     return ids
 
 
-def snapshot(f):
-    # Full rows, including queue receipts and leases even if counts stay equal.
-    tables = ("youtube_sources", "tasks", "ingested_videos", "pipeline_runs",
-              "vr2_workflows", "vr2_events", "operation_inbox", "outbox_events", "app_settings")
-    fields = [f"'{table}', (SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM {table} t)"
-              for table in tables]
-    return f.sql("SELECT jsonb_build_object(" + ",".join(fields) + ")::text")
-
-
-def same(a, b):
-    return a[:2] == b[:2] and wire(a[2], b[2])
+TABLES = ("youtube_sources", "tasks", "ingested_videos", "pipeline_runs", "vr2_workflows",
+          "vr2_events", "operation_inbox", "outbox_events", "app_settings")
 
 
 def run(f, api, service, ids, before):
@@ -131,7 +85,7 @@ def run(f, api, service, ids, before):
     exact(service, "/health", {}, NOT_FOUND, "POST")
     for path in (CANONICAL, detail):
         exact(service, path, internal, (404, JSON, b""), "HEAD")
-    assert snapshot(f) == before
+    assert snapshot(f, TABLES) == before
 
     blockers = []
     for ports, prefix, auth in ((api, PREFIX, browser), (service, "", internal)):
@@ -151,59 +105,20 @@ def run(f, api, service, ids, before):
                 blockers.append((target, rust[0], c[0]))
             else:
                 count += 1
-    assert snapshot(f) == before
+    assert snapshot(f, TABLES) == before
     f.sql("DELETE FROM youtube_sources WHERE id IN (" + ",".join(f"'{i}'::uuid" for i in ids) + ")")
-    empty = snapshot(f)
+    empty = snapshot(f, TABLES)
     exact(api, PREFIX + CANONICAL, browser, (200, JSON, []))
     exact(service, CANONICAL, internal, (200, JSON, []))
-    assert snapshot(f) == empty
+    assert snapshot(f, TABLES) == empty
     print(f"PASS {count} matched pairs including empty lists; nine table snapshots unchanged")
     print("RAW PATH BLOCKERS (Rust status, C status):", blockers, flush=True)
-    return blockers, empty
+    return blockers
 
 
 def main():
-    if not __debug__:
-        raise SystemExit("assertions required")
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--rust", type=Path, default=os.getenv("VIDEOROLL_RUST_TEST_BINARY"))
-    parser.add_argument("--c", type=Path, default=os.getenv("VIDEOROLL_C_TEST_BINARY"))
-    parser.add_argument("--parent-netns")
-    parser.add_argument("--require-raw-path-fidelity", action="store_true")
-    args = parser.parse_args()
-    binaries = (args.rust, args.c)
-    if not all(b and b.is_file() and os.access(b, os.X_OK) for b in binaries):
-        parser.error("provide executable --rust and --c binaries")
-    rust, c = [b.resolve() for b in binaries]
-    assert not rust.samefile(c)
-    if not args.parent_netns:
-        argv = ["unshare", "-mn", "--propagation", "private", sys.executable, "-B", __file__,
-                "--parent-netns", os.readlink("/proc/self/ns/net"), "--rust", str(rust), "--c", str(c)]
-        if args.require_raw_path_fidelity:
-            argv.append("--require-raw-path-fidelity")
-        os.execvpe("unshare", argv, {"PATH": PATH})
-    with tempfile.TemporaryDirectory(prefix="vr-yt-read-") as tmp:
-        env = {"PATH": PATH, "HOME": tmp}
-        namespace_check(env, args.parent_netns)
-        f = Fixture(Path(tmp), env)
-        try:
-            f.init()
-            db = reader(f)
-            ids = seed(f)
-            before = snapshot(f)
-            with ExitStack() as stack:
-                ports = []
-                for service in (False, True):
-                    for label, binary in (("rust", rust), ("c", c)):
-                        label += "-service" if service else "-api"
-                        inst = start(binary, label, service, f, role="youtube-ingest", db=db)
-                        stack.callback(stop, inst, f)
-                        ports.append(inst[2])
-                blockers, empty = run(f, ports[:2], ports[2:], ids, before)
-            assert snapshot(f) == empty
-        finally:
-            f.close()
-    print("PASS private PG18 cleanup and four traced HTTP roles", flush=True)
+    with paired_readers("youtube-ingest", TABLES, seed, strict_paths=True) as (f, api, service, ids, args):
+        blockers = run(f, api, service, ids, snapshot(f, TABLES))
     if args.require_raw_path_fidelity and blockers:
         raise SystemExit("raw path admission is still not qualified")
 

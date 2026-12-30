@@ -3517,12 +3517,14 @@ static bool subtitle_knowledge_route(const vr_route_contract *route) {
          strcmp(route->handler,"delete_knowledge_item_view")==0);
 }
 
+enum { AGENT_QUERY_ERROR_CAPACITY = 224 };
+
 /* Reuse the existing AgentVideoQuery decimal parser for AgentQuery.
  * Iterate the same already-decoded LWS query fragments in order so
  * known duplicate fields are refused before parsing duplicate values. */
 static int agent_runs_query(struct lws *wsi,char status[65],char task_id[37],
                             int64_t *limit,int64_t *offset,bool *descendants,
-                            bool *unassigned,bool *summary,char error[160]){
+                            bool *unassigned,bool *summary,char error[AGENT_QUERY_ERROR_CAPACITY]){
     static const char *const keys[]={"status","limit","include_descendants","task_id",
                                     "unassigned","offset","summary"};
     enum {K_STATUS,K_LIMIT,K_DESCENDANTS,K_TASK,K_UNASSIGNED,K_OFFSET,K_SUMMARY,K_COUNT};
@@ -3543,7 +3545,7 @@ static int agent_runs_query(struct lws *wsi,char status[65],char task_id[37],
         for(size_t k=0;k<K_COUNT;k++){
             if(name_len!=strlen(keys[k])||memcmp(fragment,keys[k],name_len))continue;
             if(found[k]){
-                (void)snprintf(error,160,"Failed to deserialize query string: duplicate field `%s`",keys[k]);
+                (void)snprintf(error,AGENT_QUERY_ERROR_CAPACITY,"Failed to deserialize query string: duplicate field `%s`",keys[k]);
                 return 400;
             }
             found[k]=true;
@@ -3553,26 +3555,21 @@ static int agent_runs_query(struct lws *wsi,char status[65],char task_id[37],
             else if(k==K_LIMIT||k==K_OFFSET){
                 const char *why=agent_video_integer(value,vlen,k==K_LIMIT?limit:offset);
                 if(why){
-                    (void)snprintf(error,160,"Failed to deserialize query string: %s: %s",keys[k],why);
+                    (void)snprintf(error,AGENT_QUERY_ERROR_CAPACITY,"Failed to deserialize query string: %s: %s",keys[k],why);
                     return 400;
                 }
             }else if(k==K_TASK){
-                /* uuid::parse_str accepts canonical, simple, braced and
-                 * case-insensitive URN forms. Canonicalize only a valid
-                 * query value, not an HTTP route path. */
-                unsigned char bytes[16];
-                if(!vr_agent_uuid_parse(value,vlen,bytes))goto malformed;
-                static const char hex[]="0123456789abcdef";size_t at=0U;
-                for(size_t i=0;i<16U;i++){
-                    if(i==4U||i==6U||i==8U||i==10U)task_id[at++]='-';
-                    task_id[at++]=hex[bytes[i]>>4U];task_id[at++]=hex[bytes[i]&15U];
+                char reason[128];
+                if(!read_task_uuid(value,vlen,task_id,reason)){
+                    (void)snprintf(error,AGENT_QUERY_ERROR_CAPACITY,
+                        "Failed to deserialize query string: task_id: UUID parsing failed: %s",reason);
+                    return 400;
                 }
-                task_id[at]=0;
             }else{
                 bool value_bool=false;
                 if(vlen==4U&&!memcmp(value,"true",4U))value_bool=true;
                 else if(vlen!=5U||memcmp(value,"false",5U)){
-                    (void)snprintf(error,160,"Failed to deserialize query string: %s: provided string was not `true` or `false`",keys[k]);
+                    (void)snprintf(error,AGENT_QUERY_ERROR_CAPACITY,"Failed to deserialize query string: %s: provided string was not `true` or `false`",keys[k]);
                     return 400;
                 }
                 if(k==K_DESCENDANTS)*descendants=value_bool;
@@ -3593,7 +3590,7 @@ static int agent_runs_query(struct lws *wsi,char status[65],char task_id[37],
     }
     return 200;
 malformed:
-    (void)snprintf(error,160,"Failed to deserialize query string");return 400;
+    (void)snprintf(error,AGENT_QUERY_ERROR_CAPACITY,"Failed to deserialize query string");return 400;
 }
 
 static bool subtitle_agent_route(const vr_route_contract *route) {
@@ -3604,20 +3601,19 @@ static bool subtitle_agent_route(const vr_route_contract *route) {
 static int subtitle_agent_handler(struct lws *wsi,vr_http_session *session,
                                   const vr_http_context *context,const char *path,
                                   const char *handler) {
-    char status[65],task_id[37],limit_s[32],offset_s[32],query_error[160];
+    char status[65],task_id[37],run_id[37],limit_s[32],offset_s[32],query_error[AGENT_QUERY_ERROR_CAPACITY];
     const char *filters[6]={NULL};
     const char *id=NULL,*detail=NULL;
     bool descendants=false,unassigned=false,summary=false;
     int64_t limit=30,offset=0;
     if (strcmp(handler,"get_agent_run_view")==0) {
-        const char prefix[]="/subtitle/agents/runs/";
-        if (strncmp(path,prefix,sizeof(prefix)-1)!=0 ||
-            !valid_uuid_text(path+sizeof(prefix)-1)) {
+        char message[VR_HTTP_PATH_CAPACITY+256U];
+        if (!read_uuid_from_path(path,"/subtitle/agents/runs/","run_id",NULL,run_id,message)) {
             if (strcmp(context->service_role,"orchestrator_api")==0)
                 return queue_response(wsi,session,404,"{\"detail\":\"subtitle browser operation not found\"}");
-            return queue_response(wsi,session,400,"{\"detail\":\"invalid UUID\"}");
+            return queue_response_with_type(wsi,session,400U,message,"text/plain; charset=utf-8",NULL,NULL);
         }
-        id=path+sizeof(prefix)-1;
+        id=run_id;
     } else {
         int query_status=agent_runs_query(wsi,status,task_id,&limit,&offset,&descendants,
                                           &unassigned,&summary,query_error);
