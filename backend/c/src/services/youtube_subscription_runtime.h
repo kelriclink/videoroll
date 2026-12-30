@@ -12,6 +12,19 @@ vr_youtube_subscription_result vr_subscription_worker_list(const vr_subscription
     vr_youtube_subscription_ids *,vr_error *);
 vr_youtube_subscription_result vr_subscription_worker_claim(const vr_subscription_worker *,
     const char *uuid,int64_t ttl,vr_youtube_subscription_due **,vr_error *);
+/* Direct-only startup owner scope. PAUSED and PROXY are positive settings
+ * observations; HELD/ERROR never authorize another provider or a retry.
+ * The scoped claim revalidates settings atomically with the durable lease. */
+typedef enum {
+    VR_SUB_SCOPE_HELD=0, VR_SUB_SCOPE_READY, VR_SUB_SCOPE_SKIPPED,
+    VR_SUB_SCOPE_PAUSED, VR_SUB_SCOPE_PROXY, VR_SUB_SCOPE_ERROR
+} vr_subscription_scope_result;
+vr_subscription_scope_result vr_subscription_worker_list_direct(const vr_subscription_worker *,
+    vr_youtube_subscription_ids *,vr_error *);
+vr_subscription_scope_result vr_subscription_worker_claim_direct(const vr_subscription_worker *,
+    const char *uuid,int64_t ttl,vr_youtube_subscription_due **,vr_error *);
+bool vr_subscription_worker_direct_claim_valid(const vr_subscription_worker *,
+    vr_youtube_subscription_due *,vr_error *);
 bool vr_subscription_worker_view(const vr_subscription_worker *,const vr_youtube_subscription_due *,
     vr_youtube_subscription_intent *);
 bool vr_subscription_worker_renew(const vr_subscription_worker *,vr_youtube_subscription_due *,vr_error *);

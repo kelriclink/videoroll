@@ -1412,6 +1412,15 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_compile_options(vr_h1_browser_read_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
     endif()
     if(VR_WITH_EGRESS_FETCH_CONTRACT_TEST)
+        add_executable(vr_youtube_subscription_worker_test EXCLUDE_FROM_ALL
+            tests/youtube_subscription_worker.c)
+        target_include_directories(vr_youtube_subscription_worker_test PRIVATE src/services)
+        target_link_libraries(vr_youtube_subscription_worker_test PRIVATE vr_services)
+        target_link_options(vr_youtube_subscription_worker_test PRIVATE
+            LINKER:--wrap=vr_catalog_dns_resolve LINKER:--wrap=vr_youtube_direct_rss_transport
+            LINKER:--wrap=vr_source_provider_decode LINKER:--wrap=vr_db_transaction_query
+            LINKER:--wrap=vr_db_transaction_commit LINKER:--wrap=clock_nanosleep LINKER:--wrap=clock_gettime)
+        target_compile_options(vr_youtube_subscription_worker_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
         add_executable(vr_youtube_direct_rss_worker_test EXCLUDE_FROM_ALL tests/youtube_direct_rss_worker.c)
         target_include_directories(vr_youtube_direct_rss_worker_test PRIVATE src/services)
         target_link_libraries(vr_youtube_direct_rss_worker_test PRIVATE vr_services)
