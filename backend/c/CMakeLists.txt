@@ -325,10 +325,13 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/worker_output_upload.c
         src/services/youtube_meta.c
         src/app/abandoned_upload_gc.c
+        src/app/bili_auto_append.c
         src/app/bili_p2_reconcile.c
         src/app/bili_subtitle_reconcile.c
         src/app/render_receipt_worker.c
+        src/app/social_handoff.c
         src/app/task_ownership_audit.c
+        src/app/worker_group.c
         src/app/youtube_home_worker.c
         src/services/youtube_home_feed.c
         src/services/youtube_home_scan.c
@@ -353,6 +356,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     )
     add_executable(vr_publish_timeout_fixture EXCLUDE_FROM_ALL tests/publish_timeout_fixture.c)
     target_link_libraries(vr_publish_timeout_fixture PRIVATE vr_services)
+    # No production SAU transport is selected. Only the isolated driver supplies one.
+    add_executable(vr_social_handoff_fixture EXCLUDE_FROM_ALL tests/social_handoff/driver.c)
+    target_link_libraries(vr_social_handoff_fixture PRIVATE vr_services)
+    target_compile_options(vr_social_handoff_fixture PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
     if(VR_WITH_BILI_OBSERVED_WORKER_DRAFT)
         add_library(vr_bili_observed_worker_draft STATIC EXCLUDE_FROM_ALL src/services/bilibili_worker_observed_draft.c)
         target_link_libraries(vr_bili_observed_worker_draft PRIVATE vr_services)

@@ -186,12 +186,13 @@ static vr_db_pool *db,*observer;
 static atomic_bool stop;
 static vr_config config;
 static vr_subscription_run run;
-static unsigned flat,dns,wire,locks,commits,waits,snapshots,renews;
+static unsigned flat,dns,wire,locks,commits,waits,snapshots,renews,dedupe_pages;
 static int elapsed;
 enum scenario { EMPTY, ORDER, LIST_PROXY, LIST_PAUSE, LIST_STOP, LIST_BUSY, PAUSE_NEXT, MODE_NEXT,
     CLAIM_STOP, SCOPE_ERROR,
     FLAT_HOLD, FLAT_PROXY, FLAT_STOP, LEASE_LOST, DNS_PROXY, SOCKET_PROXY, PARSE_PROXY,
-    ITEM_PROXY, ITEM_STOP, FINISH_PROXY, FINISH_STOP, CLAIM_ACK, RENEW_ACK, ITEM_ACK, FINISH_ACK, RESIDENT };
+    ITEM_PROXY, ITEM_STOP, FINISH_PROXY, FINISH_STOP, CLAIM_ACK, RENEW_ACK, ITEM_ACK, FINISH_ACK, RESIDENT,
+    INTAKE_STOP, INTAKE_LOST, INTAKE_ACK, INTAKE_SLOW };
 static enum scenario mode;
 
 static vr_db_result *query(const char *sql,const char *value){
@@ -213,7 +214,7 @@ static void settings(const char *value){
         "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",value));
 }
 static void reset(enum scenario s){
-    flat=dns=wire=locks=commits=waits=snapshots=renews=0;elapsed=0;mode=s;
+    flat=dns=wire=locks=commits=waits=snapshots=renews=dedupe_pages=0;elapsed=0;mode=s;
     config=(vr_config){.source_scanner_enabled=true};atomic_store(&stop,false);
     exec("DELETE FROM app_settings WHERE key IN ('workflow.global_pause','youtube.settings')");
     exec("DELETE FROM youtube_sources WHERE id IN ('" A "','" B "')");
@@ -249,6 +250,17 @@ bool __wrap_vr_db_transaction_query(vr_db_transaction *tx,const char *sql,int n,
         vr_db_result_free(result);vr_db_transaction_rollback(other);
     }
     if(strstr(sql,"UPDATE youtube_sources SET scan_lock_until="))++renews;
+    if(mode>=INTAKE_STOP && strstr(sql,"SELECT source_id FROM ingested_videos WHERE platform='youtube' AND source_id IN (")){
+        assert(renews==dedupe_pages && n==(dedupe_pages?1:500));
+        ++dedupe_pages;
+        elapsed+=21; /* cross the 20-second renewal boundary without sleeping */
+        if(mode==INTAKE_STOP)atomic_store(&stop,true);
+        if(mode==INTAKE_LOST)exec("UPDATE youtube_sources SET scan_lock_owner='replacement' WHERE id='" A "'");
+    }
+    if(mode==INTAKE_SLOW && strstr(sql,"INSERT INTO tasks")){
+        assert(renews==2);
+        elapsed+=21;
+    }
     if(mode==ITEM_PROXY&&strstr(sql,"pg_advisory_xact_lock"))settings(PROXY);
     if(mode==ITEM_STOP&&strstr(sql,"INSERT INTO tasks"))atomic_store(&stop,true);
     if(mode==FINISH_STOP&&strstr(sql,"SET last_scan_finished_at="))atomic_store(&stop,true);
@@ -260,7 +272,7 @@ bool __wrap_vr_db_transaction_commit(vr_db_transaction *tx,vr_error *error){
     ++commits;
     if(mode==MODE_NEXT&&commits==3)settings(PROXY);
     if((mode==CLAIM_ACK&&commits==1)||((mode==RENEW_ACK||mode==ITEM_ACK)&&commits==2)||
-       (mode==FINISH_ACK&&commits==3)){
+       (mode==INTAKE_ACK&&commits==2)||(mode==FINISH_ACK&&commits==3)){
         vr_error_set(error,VR_ERROR_UNAVAILABLE,"fixture lost acknowledgement");return false;
     }
     return true;
@@ -368,6 +380,38 @@ static void cadence(void){
     reset(RESIDENT);expect(false,VR_SUB_SCOPE_PAUSED);
     assert(run.interval==15&&run.ttl==60&&waits==16&&snapshots==1&&run.ticks==2);
 }
+/* The worker has one DB slot: a renewal inside a dedupe or intake transaction
+ * cannot succeed. The observer independently checks the durable effects. */
+static void intake(enum scenario s){
+    reset(s);
+    exec("UPDATE youtube_sources SET scan_limit=1 WHERE id='" A "'");
+    vr_error e={0};
+    vr_subscription_worker *worker=vr_subscription_worker_create(db,&config,&stop,&e);
+    vr_youtube_subscription_due *d=NULL;
+    assert(worker && vr_subscription_worker_claim_direct(worker,A,60,&d,&e)==VR_SUB_SCOPE_READY);
+    vr_youtube_subscription_item items[501]={0};
+    for(unsigned i=0;i<501;++i)assert(snprintf(items[i].id,sizeof(items[i].id),"beat%07u",i)==11);
+    assert(vr_subscription_worker_flat_attempt(worker,d,VR_SUB_PRIMARY,true,items,501,&e));
+    char *json=NULL;size_t len=0;
+    vr_youtube_subscription_finish_outcome outcome=vr_subscription_worker_finish(worker,d,&json,&len,&e);
+    if(s==INTAKE_SLOW){
+        assert(outcome==VR_SUB_FINISH_SUCCEEDED && json && len && dedupe_pages==2 && renews==3);
+        truth("SELECT total_scan_count=1 AND last_scan_created_count=1 AND scan_lock_owner IS NULL" FIRST);
+        truth("SELECT count(*)=1 AND min(source_id)='beat0000000' FROM ingested_videos WHERE source_id LIKE 'beat%'");
+        free(json);json=NULL;
+    }else{
+        assert(outcome==VR_SUB_FINISH_HELD && !json && !len && dedupe_pages==1);
+        assert(renews==(s==INTAKE_STOP?0U:1U) && commits==(s==INTAKE_ACK?2U:1U));
+        truth("SELECT last_scan_finished_at IS NULL AND scan_lock_owner IS NOT NULL" FIRST);
+        if(s==INTAKE_LOST)truth("SELECT scan_lock_owner='replacement'" FIRST);
+        truth("SELECT count(*)=0 FROM ingested_videos WHERE source_id LIKE 'beat%'");
+    }
+    unsigned writes=commits;
+    atomic_store(&stop,false);
+    assert(vr_subscription_worker_finish(worker,d,&json,&len,&e)==VR_SUB_FINISH_HELD && commits==writes);
+    vr_youtube_subscription_free(d);
+    vr_subscription_worker_destroy(worker);
+}
 int main(void){
     const char *url=getenv("VR_RSS_FIXTURE_DB");assert(url&&getenv("YOUTUBE_USER_AGENT"));
     vr_error error={0};atomic_init(&stop,false);
@@ -411,7 +455,8 @@ int main(void){
         if(s==ITEM_ACK)truth("SELECT count(*)=2 FROM tasks");
         if(s<ITEM_ACK)truth("SELECT count(*)=1 FROM tasks");
     }
+    for(enum scenario s=INTAKE_STOP;s<=INTAKE_SLOW;++s)intake(s);
     vr_db_pool_close(db);vr_db_pool_close(observer);
-    puts("subscription owner PG18: ordered one-shot, cadence, settings races, cancellation and lost ACKs passed");
+    puts("subscription owner PG18: ordered one-shot, cadence, settings races, intake renewals, cancellation and lost ACKs passed");
     return 0;
 }

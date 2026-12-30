@@ -47,6 +47,16 @@ The three internal service roles use a generated exact route allow-list derived 
 
 The publish platform settings GET/PUT routes now preserve the canonical `publish.platforms` settings entry and Rust's Bilibili default, social opt-in gate, advisory lock, versioned update and response DTO. This does not implement social publishing or account/session management. Run `VIDEOROLL_RUST_TEST_BINARY=/path/to/matching/rust/videoroll-v2 python3 backend/c/tests/publish_platforms_differential.py` with the local `pgvector/pgvector:pg18` image and a full C Debug build; the test creates and removes only its own disposable database container and compares both APIs and stored state. Generic malformed-request response formatting is not fully verified, so the route ledger remains `inventory_only`.
 
+## Explicit worker responsibilities
+
+The full CMake build does not start these responsibilities with the API. Drain
+competing owners before selecting a role; these are not a Rust Worker replacement.
+
+- [Worker groups](docs/WORKER_GROUP.md): supervise an explicit list of database residents on Linux, without automatic restarts.
+- [Bilibili auto-append](docs/BILI_AUTO_APPEND.md): queue proven native YouDub P2 output after P1 publication. This writes a live intent, not an upload or a dry run.
+- [SAU handoff](docs/SOCIAL_HANDOFF.md): single-intent claim and receipt handling, with an offline test adapter only. No production sender.
+- [Subscription intake](docs/SUBSCRIPTION_INTAKE_HEARTBEAT.md): renew existing worker leases during deduplication and task creation. This does not start a scanner.
+
 ## Contract files
 
 - `contracts/legacy_routes.json` is the source-commit snapshot with per-route C migration state.

@@ -17,6 +17,7 @@
 #include "videoroll/storage.h"
 #include "youtube_direct_rss_transport.h"
 #include "youtube_subscription_startup.h"
+#include "subscription_intake_heartbeat.h"
 
 #include <arpa/inet.h>
 #include <curl/curl.h>
@@ -4587,13 +4588,16 @@ done:
     return succeeded;
 }
 
+static bool intake_checkpoint(vr_youtube_subscription_due *claim, const atomic_bool *cancel, vr_error *error);
+
 static bool source_scan_mark_existing(vr_db_pool *database, vr_scan_feed *feed,
-                                      bool strict_due,const atomic_bool *cancel,vr_error *error) {
+                                      vr_youtube_subscription_due *claim,const atomic_bool *cancel,vr_error *error) {
     static const char sql_prefix[] =
         "SELECT source_id FROM ingested_videos WHERE platform='youtube' AND source_id IN (";
     size_t start;
     for (start = 0U; start < feed->count; start += 500U) {
-        if(cancel&&atomic_load(cancel)){vr_error_set(error,VR_ERROR_UNAVAILABLE,"YouTube subscription scan interrupted");return false;}
+        /* Never renew from inside a transaction: the worker may have just one connection. */
+        if (!intake_checkpoint(claim, cancel, error)) return false;
         const size_t count = feed->count - start < 500U ? feed->count - start : 500U;
         const size_t sql_capacity = sizeof(sql_prefix) + count * 6U;
         char *sql = malloc(sql_capacity);
@@ -4622,7 +4626,7 @@ static bool source_scan_mark_existing(vr_db_pool *database, vr_scan_feed *feed,
         }
         if (position + 2U >= sql_capacity) goto done;
         memcpy(sql + position, ")", 2U);
-        if(strict_due){
+        if(claim){
             if(!vr_db_transaction_begin(database,&tx,error)||!subscription_timeout(tx,error)||
                !source_tx_query(tx,sql,(int)count,parameters,&result,error))goto done;
         }else if(!query(database,sql,(int)count,parameters,&result,error))goto done;
@@ -4924,7 +4928,7 @@ static bool source_scan_execute(vr_db_pool *database, const vr_config *config,
     }
     feed_completed = true;
     discovered = feed.count;
-    if (!source_scan_mark_existing(database, &feed,false,NULL,error)) goto finish;
+    if (!source_scan_mark_existing(database, &feed,NULL,NULL,error)) goto finish;
     for (feed_index = 0U; feed_index < feed.count; ++feed_index)
         if (feed.items[feed_index].ingested) ++duplicates;
     created = calloc((size_t)limit, sizeof(*created));
@@ -5935,6 +5939,7 @@ struct vr_subscription_worker {
 struct vr_youtube_subscription_due {
     vr_db_pool *database;
     const vr_subscription_worker *worker;
+    vr_intake_heartbeat intake;
     subscription_direct_guard direct_scope; /* stop!=NULL marks a scoped claim */
     const vr_v2_manual_scan_owner *manual_owner;const atomic_bool *manual_cancel;
     char uuid[37],token[37],type[9],id[129],license[16];
@@ -6051,6 +6056,7 @@ static vr_youtube_subscription_result subscription_claim(vr_db_pool *db,
         .flat=flat?w:NULL};
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;vr_youtube_subscription_result status=VR_SUB_DUE_ERROR;
     char ttl_text[16];(void)snprintf(ttl_text,sizeof(ttl_text),"%lld",(long long)ttl);
+    if (w && !vr_intake_heartbeat_start(&d->intake, ttl)) { status=VR_SUB_DUE_HELD; goto done; }
     if(!make_uuid(d->token,e)||!vr_db_transaction_begin(db,&tx,e)||
        !subscription_write_setup(tx,direct?&d->direct_scope:NULL,e))goto done;
     if(direct){
@@ -6176,6 +6182,10 @@ static bool subscription_renew(vr_youtube_subscription_due *d,const atomic_bool 
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;unsigned long rows=0;
     char ttl[16];(void)snprintf(ttl,sizeof(ttl),"%lld",(long long)d->ttl);
     const subscription_direct_guard *guard=d->direct_scope.stop?&d->direct_scope:NULL;
+    if (d->worker && !vr_intake_heartbeat_start(&d->intake, d->ttl)) {
+        vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube subscription clock unavailable");
+        return false;
+    }
     if(!vr_db_transaction_begin(d->database,&tx,e)||!subscription_write_setup(tx,guard,e)||
        !subscription_effect_scope(tx,guard,e)||
        !source_tx_query(tx,"UPDATE youtube_sources SET scan_lock_until=clock_timestamp()+($3::bigint*interval '1 second')"
@@ -6188,6 +6198,22 @@ static bool subscription_renew(vr_youtube_subscription_due *d,const atomic_bool 
     if(!vr_db_transaction_commit(tx,e)){tx=NULL;goto done;}
     tx=NULL;ok=true;
 done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
+}
+/* The finish path has consumed the public claim. Keep its original TTL and
+ * scope, but never admit a second finish or replay a lost renewal ACK. */
+static bool intake_checkpoint(vr_youtube_subscription_due *d,const atomic_bool *cancel,vr_error *error){
+    if (!subscription_active(cancel)) {
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"YouTube subscription scan interrupted");
+        return false;
+    }
+    if (!d || !d->worker) return true;
+    switch (vr_intake_heartbeat_check(&d->intake,cancel)) {
+    case VR_INTAKE_WAIT: return true;
+    case VR_INTAKE_RENEW: return subscription_renew(d,cancel,error);
+    default:
+        vr_error_set(error,VR_ERROR_UNAVAILABLE,"YouTube subscription heartbeat held");
+        return false;
+    }
 }
 bool vr_youtube_subscription_renew(vr_youtube_subscription_due *d,const atomic_bool *cancel,vr_error *e){
     return subscription_enabled()&&d&&!d->worker&&!d->consumed&&e&&subscription_active(cancel)&&
@@ -6538,11 +6564,11 @@ static bool subscription_finish_impl(const vr_subscription_worker *w,vr_youtube_
     if(!feed_completed){failure=d->failure?d->failure:"YouTube source scan interrupted";goto settle;}
     discovered=d->feed.count;
     if(!subscription_active(cancel)||!subscription_owns(d,e)){failure="YouTube source scan lease lost or interrupted";goto settle;}
-    if(!source_scan_mark_existing(d->database,&d->feed,true,cancel,e)){failure="YouTube source scan dedupe failed";goto settle;}
+    if(!source_scan_mark_existing(d->database,&d->feed,d,cancel,e)){failure="YouTube source scan dedupe failed";goto settle;}
     for(size_t i=0;i<d->feed.count;i++)if(d->feed.items[i].ingested)++duplicates;
     for(size_t i=0;i<d->feed.count&&selected<d->limit;i++){
         vr_scan_video *entry=&d->feed.items[i];if(entry->ingested)continue;
-        if(!subscription_active(cancel)||!subscription_owns(d,e)){failure="YouTube source scan lease lost or interrupted";goto settle;}
+        if(!intake_checkpoint(d,cancel,e)||!subscription_owns(d,e)){failure="YouTube source scan lease lost or interrupted";goto settle;}
         ++selected;bool duplicate=false,flow=false;char task[37],workflow[37];char *start_error=NULL;
         if(!scan_create_task(d->database,d->uuid,d->token,entry->id,d->license,d->proof,d->auto_process,
              entry->has_published_at,entry->published_at,entry->published_nanoseconds,&duplicate,task,workflow,&flow,&start_error,true,
@@ -6561,7 +6587,7 @@ static bool subscription_finish_impl(const vr_subscription_worker *w,vr_youtube_
             free(start_error);
         }
     }
-    if(!subscription_active(cancel)||!subscription_owns(d,e)){failure="YouTube source scan lease lost or interrupted";goto settle;}
+    if(!intake_checkpoint(d,cancel,e)||!subscription_owns(d,e)){failure="YouTube source scan lease lost or interrupted";goto settle;}
     if(!subscription_report(d,discovered,duplicates,created,created_count,started,started_count,json,length,e)){
         failure="YouTube source scan report failed";goto settle;
     }

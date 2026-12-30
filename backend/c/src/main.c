@@ -19,11 +19,13 @@
 #include "videoroll/storage_retention.h"
 #include "videoroll/youtube_sources.h"
 #include "app/abandoned_upload_gc.h"
+#include "app/bili_auto_append.h"
 #include "app/bili_p2_reconcile.h"
 #include "app/bili_subtitle_reconcile.h"
 #include "app/outbox_adopt.h"
 #include "app/render_receipt_worker.h"
 #include "app/task_ownership_audit.h"
+#include "app/worker_group.h"
 #include "app/youtube_home_worker.h"
 #endif
 
@@ -53,6 +55,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s api\n", program);
     (void)printf("  %s render-tick\n", program);
     (void)printf("  %s render-receipt-worker\n", program);
+    (void)printf("  %s bili-auto-append-tick\n", program);
     (void)printf("  %s bili-p2-reconcile-tick\n", program);
     (void)printf("  %s bili-p2-reconcile-worker\n", program);
     (void)printf("  %s bili-subtitle-reconcile-tick\n", program);
@@ -65,6 +68,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-ordinary-run TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-tick\n", program);
     (void)printf("  %s download-ordinary-local-worker\n", program);
+    (void)printf("  %s worker-group ROLE [ROLE...]\n", program);
     (void)printf("  %s worker-maintenance\n", program);
     (void)printf("  %s worker-maintenance-with-reboot-recovery\n", program);
     (void)printf("  %s worker-maintenance-tick\n", program);
@@ -1018,6 +1022,22 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "api") == 0 && argc == 2) {
         return run_role("orchestrator_api");
+    }
+    if (strcmp(argv[1], "worker-group") == 0) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_worker_group_main(argc - 2, argv + 2);
+#else
+        (void)fprintf(stderr, "worker-group requires a build with backend libraries\n");
+        return 2;
+#endif
+    }
+    if (strcmp(argv[1], "bili-auto-append-tick") == 0 && argc == 2) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_bili_auto_append_main();
+#else
+        (void)fprintf(stderr, "bili-auto-append-tick requires a build with backend libraries\n");
+        return 2;
+#endif
     }
     if (strcmp(argv[1], "render-tick") == 0 && argc == 2) {
         return render_tick();
