@@ -402,6 +402,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
         $<$<C_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
     set_source_files_properties(src/services/subtitle_agent_skills.c PROPERTIES
         COMPILE_DEFINITIONS "VR_BUILTIN_SKILLS_SOURCE_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/../../rust/resources/agent-skills\"")
+    target_sources(vr_services PRIVATE src/services/agent_tools.c
+        src/services/agent_gate_fixture.c src/services/agent_terms_fixture.c
+        src/services/wiki_response_fixture.c src/services/specialist_action_fixture.c)
     target_sources(vr_services PRIVATE src/services/egress_fetch_lifecycle.c
         src/services/egress_fetch_contract.c src/services/egress_fetch_response.c
         src/services/egress_policy.c)
