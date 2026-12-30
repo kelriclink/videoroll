@@ -3,6 +3,10 @@
 
 #include "videoroll/storage.h"
 #include <sys/types.h>
+#include <time.h>
+
+bool vr_render_memory_sample(const char *value,size_t length,struct timespec modified,
+    struct timespec now,uint64_t *total,uint64_t *used);
 
 /* The open descriptor owns the device reservation until closed. */
 int vr_render_admit_vaapi(const char *root, dev_t device, const char *ticket_id,

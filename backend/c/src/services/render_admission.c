@@ -121,20 +121,44 @@ static int inspect_lanes(int dir, uintmax_t device, const char *name, unsigned s
     return 0;
 }
 
+bool vr_render_memory_sample(const char *value,size_t length,struct timespec modified,
+    struct timespec now,uint64_t *total,uint64_t *used) {
+    double seconds=difftime(now.tv_sec,modified.tv_sec);
+    if (seconds<0 || (seconds==0 && now.tv_nsec<modified.tv_nsec) ||
+        seconds>5 || (seconds==5 && now.tv_nsec>modified.tv_nsec)) return false;
+    /* scanf unsigned conversions accept negative and overflowing counters. */
+    const char *ws=" \r\n\t\v\f";
+    uint64_t fields[2]={0};
+    size_t pos=0;
+    for (unsigned i=0;i<2;++i) {
+        while (pos<length && value[pos] && strchr(ws,value[pos])) ++pos;
+        if (pos<length && value[pos]=='+') ++pos;
+        if (pos==length || value[pos]<'0' || value[pos]>'9') return false;
+        while (pos<length && value[pos]>='0' && value[pos]<='9') {
+            unsigned digit=(unsigned)(value[pos++]-'0');
+            if (fields[i]>(UINT64_MAX-digit)/10U) return false;
+            fields[i]=fields[i]*10U+digit;
+        }
+        if (pos<length && (!value[pos] || !strchr(ws,value[pos]))) return false;
+    }
+    while (pos<length && value[pos] && strchr(ws,value[pos])) ++pos;
+    if (pos!=length || !fields[0] || fields[1]>fields[0]) return false;
+    *total=fields[0];*used=fields[1];return true;
+}
+
 static bool read_memory_sample(const char *pci,uint64_t *total,uint64_t *used) {
-    char path[128],value[128],extra;
+    char path[128],value[128];
     if (snprintf(path,sizeof(path),"/run/videoroll-gpu-memory/%s",pci)>=(int)sizeof(path)) return false;
     int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if (fd<0) return false;
     struct stat meta;
-    time_t now=time(NULL);
+    struct timespec now;
     ssize_t n=-1;
     if (fstat(fd,&meta)==0&&S_ISREG(meta.st_mode)&&meta.st_uid==0&&!(meta.st_mode&0022)&&
-        now>=meta.st_mtime&&difftime(now,meta.st_mtime)<=5.0) n=read(fd,value,sizeof(value)-1U);
+        meta.st_size>0&&(uintmax_t)meta.st_size<sizeof(value)&&clock_gettime(CLOCK_REALTIME,&now)==0)
+        n=read(fd,value,sizeof(value));
     close(fd);
-    if (n<=0 || n>=(ssize_t)(sizeof(value)-1U)) return false;
-    value[n]='\0';
-    return sscanf(value,"%" SCNu64 " %" SCNu64 " %c",total,used,&extra)==2&&*total&&*used<=*total;
+    return n>0 && n==meta.st_size && vr_render_memory_sample(value,(size_t)n,meta.st_mtim,now,total,used);
 }
 
 static bool read_i915_memory(const char *sys,uint64_t *total,uint64_t *used) {
