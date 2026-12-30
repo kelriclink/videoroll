@@ -1,15 +1,33 @@
 # Subscription scan owner: offline qualification only
 
 **Internal direct-only claim fencing, not a Rust worker replacement.**
-No CLI, polling process or production provider is added. Use the scoped list
+No CLI or polling process is added. Use the scoped list
 and claim together. Their typed mode is not authority to invoke a proxy.
 
 Rust runs flat enumeration for **every** source (including the Shorts tab for
 channels), then RSS only when there are no combined flat items. There is no
-RSS-only shard. The native flat process owner is still held. The separately
-reviewed [direct RSS continuation](SUBSCRIPTION_DIRECT_RSS.md) cannot stand
+RSS-only shard. The separately reviewed
+[direct RSS continuation](SUBSCRIPTION_DIRECT_RSS.md) cannot stand
 in for flat, and no proxy adapter is selected here. No DB flag, test macro
 on the CLI, environment executable path, or generic `HELD` grants authority.
+
+## Direct cookie-free flat enumeration
+
+The process provider requires `vr_subscription_worker_claim_direct_flat`
+and accepts only canonical PRIMARY/SHORTS intents from that live claim.
+Effective proxy, cookie material (even disabled), unsupported settings,
+custom extractor configuration or ambient proxy variables hold the work.
+Use a trusted, stable absolute `VIDEOROLL_V2_YT_DLP` supporting the fixed
+options, default SIGCHLD, an exclusive reaper and immutable environment.
+The default bare binary name is insufficient. The child receives a clean
+environment and descriptors, no plugins/config/cache, and a private process
+group. It must not daemonize or escape the group. This is not an egress
+sandbox. The 20 MiB capture and 240 s deadline are checked cooperatively.
+A confirmed failure advances one tab, not a fabricated empty success.
+Loss of authority, interrupted capture or uncertain cleanup abandons the
+claim. Mode is checked again on writes including RSS fallback and intake.
+Only the self-exec synthetic fixture exercises this provider so far; no
+external service, installation or worker startup is qualified.
 
 ## What the private executable proves
 
@@ -49,8 +67,9 @@ namespace support, use a fresh build directory:
 ```sh
 build=$(mktemp -d)
 cmake -S backend/c -B "$build" -G Ninja -DVR_WITH_BACKEND_LIBRARIES=ON -DVR_WITH_EGRESS_FETCH_CONTRACT_TEST=ON
-cmake --build "$build" --target videoroll-c vr_youtube_subscription_worker_test vr_youtube_direct_rss_worker_test vr_youtube_direct_rss_wire_test
+cmake --build "$build" --target videoroll-c vr_youtube_subscription_worker_test vr_youtube_direct_rss_worker_test vr_youtube_direct_rss_wire_test vr_youtube_direct_flat_worker_test
 parent_net=$(readlink /proc/self/ns/net)
+unshare -n -- python3 -B backend/c/tests/youtube_direct_flat_worker.py --parent-netns "$parent_net" --build "$build" || exit 1
 for fixture in vr_youtube_subscription_worker_test vr_youtube_direct_rss_worker_test; do
   unshare -n -- python3 -B backend/c/tests/youtube_direct_rss_worker.py --parent-net "$parent_net" --fixture "$build/$fixture" || exit 1
 done

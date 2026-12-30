@@ -808,17 +808,17 @@ done:
     return succeeded;
 }
 
+static const char source_default_user_agent[] =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 static bool add_transport_args(vr_source_args *arguments, vr_error *error) {
-    static const char default_user_agent[] =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
     const char *user_agent = getenv("YOUTUBE_USER_AGENT");
     const char *raw_timeout = getenv("YTDLP_SOCKET_TIMEOUT_SECONDS");
     double timeout_value = 20.0;
     bool include_timeout = true;
     char timeout_text[64];
     char *end = NULL;
-    if (user_agent == NULL) user_agent = default_user_agent;
+    if (user_agent == NULL) user_agent = source_default_user_agent;
     if (!source_args_add_cstr(arguments, "--retries", error) ||
         !source_args_add_cstr(arguments, "3", error) ||
         !source_args_add_cstr(arguments, "--fragment-retries", error) ||
@@ -908,12 +908,37 @@ static bool metadata_process_active(metadata_process_control *control,vr_error *
     return true;
 }
 
+typedef struct {
+    const vr_subscription_worker *worker;
+    vr_youtube_subscription_due *claim;
+    double probe_at,heartbeat_at;
+    bool failed; /* confirmed timeout/overflow only, after exact cleanup */
+} flat_process_control;
+static bool flat_process_active(flat_process_control *flat,vr_error *error);
+
+/* Require exclusive child ownership. Keep the leader unreaped (and its
+ * group id pinned) while draining stdout, including inherited writers. */
+static int flat_child_exited(pid_t child){
+    siginfo_t info={0};
+    int rc;
+    do rc=waitid(P_PID,(id_t)child,&info,WEXITED|WNOHANG|WNOWAIT);while(rc<0&&errno==EINTR);
+    return rc<0?-1:info.si_pid==child;
+}
+static bool flat_child_cleanup(pid_t child,int *status){
+    if(flat_child_exited(child)<0)return false; /* never signal an unowned id */
+    bool ok=kill(-child,SIGKILL)==0||errno==ESRCH;
+    if(kill(child,SIGKILL)!=0&&errno!=ESRCH)ok=false;
+    pid_t waited;
+    do waited=waitpid(child,status,0);while(waited<0&&errno==EINTR);
+    return waited==child&&ok;
+}
+
 static bool run_source_process_controlled(vr_source_args *arguments, size_t output_limit,
                                double timeout_seconds, const char *timeout_message,
                                vr_error_code size_code, const char *size_message,
                                char **output,
                                size_t *output_length, int *exit_code,
-                               metadata_process_control *control, vr_error *error) {
+                               metadata_process_control *control, flat_process_control *flat, vr_error *error) {
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attr;
     int output_pipe[2] = {-1, -1};
@@ -930,17 +955,19 @@ static bool run_source_process_controlled(vr_source_args *arguments, size_t outp
     bool interrupted = false;
     bool attr_initialized = false;
     vr_source_buffer captured = {0};
-    double deadline = monotonic_seconds() + timeout_seconds;
+    double start = monotonic_seconds();
+    double deadline = start + timeout_seconds;
     *output = NULL;
     *output_length = 0U;
     *exit_code = -1;
     if (!metadata_process_active(control,error)) return false;
-    if (pipe(output_pipe) != 0) {
+    if ((flat&&start<=0) || (flat?pipe2(output_pipe,O_CLOEXEC):pipe(output_pipe)) != 0) {
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to start YouTube source resolver");
         return false;
     }
     flags = fcntl(output_pipe[0], F_GETFL, 0);
-    if (flags < 0 || fcntl(output_pipe[0], F_SETFL, flags | O_NONBLOCK) < 0 ||
+    if ((flat && (output_pipe[0]<3 || output_pipe[1]<3)) || flags < 0 ||
+        fcntl(output_pipe[0], F_SETFL, flags | O_NONBLOCK) < 0 ||
         posix_spawn_file_actions_init(&actions) != 0) {
         close(output_pipe[0]);
         close(output_pipe[1]);
@@ -966,7 +993,7 @@ static bool run_source_process_controlled(vr_source_args *arguments, size_t outp
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to start YouTube source resolver");
         return false;
     }
-    if (control!=NULL) {
+    if (control||flat) {
         spawn_error=posix_spawnattr_init(&attr);
         if (spawn_error==0) {
             attr_initialized=true;
@@ -974,20 +1001,30 @@ static bool run_source_process_controlled(vr_source_args *arguments, size_t outp
             if (spawn_error==0) spawn_error=posix_spawnattr_setflags(&attr,POSIX_SPAWN_SETPGROUP);
         }
     }
-    if (spawn_error==0)
+    if (flat) {
+        /* No inherited DB sockets, caller cwd, proxy, HOME configuration,
+         * Python overrides or credentials. Never search PATH for the binary. */
+        char *const env[]={"PATH=/usr/bin:/bin","HOME=/nonexistent","LC_ALL=C.UTF-8",
+                           "PYTHONNOUSERSITE=1",NULL};
+        if (!spawn_error)spawn_error=posix_spawn_file_actions_addchdir_np(&actions,"/");
+        if (!spawn_error)spawn_error=posix_spawn_file_actions_addclosefrom_np(&actions,3);
+        if (!spawn_error&&!flat_process_active(flat,error))spawn_error=ECANCELED;
+        if (!spawn_error)spawn_error=posix_spawn(&child,arguments->items[0],&actions,&attr,arguments->items,env);
+    } else if (spawn_error==0)
         spawn_error = posix_spawnp(&child, arguments->items[0], &actions,
                                    control!=NULL?&attr:NULL,arguments->items,environ);
     if (attr_initialized) posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     actions_initialized = false;
-    close(output_pipe[1]);
+    if (close(output_pipe[1])!=0&&flat)capture_failed=true;
     output_pipe[1] = -1;
     if (spawn_error != 0) {
         close(output_pipe[0]);
-        vr_error_set(error, VR_ERROR_INTERNAL, "unable to start YouTube source resolver");
+        if (!flat||error->code==VR_ERROR_NONE)
+            vr_error_set(error, VR_ERROR_INTERNAL, "unable to start YouTube source resolver");
         return false;
     }
-    while (!(child_done && pipe_done)) {
+    while (!capture_failed && !(child_done && pipe_done)) {
         char chunk[8192];
         ssize_t bytes_read;
         /* Bound each drain turn so continuous stdout cannot starve pause/lease checks. */
@@ -1012,8 +1049,17 @@ static bool run_source_process_controlled(vr_source_args *arguments, size_t outp
             }
         }
         if (too_large || capture_failed) break;
-        if (!metadata_process_active(control,error)) { interrupted=true; break; }
-        if (!child_done) {
+        if (!metadata_process_active(control,error)||(flat&&!flat_process_active(flat,error))) {
+            interrupted=true;break;
+        }
+        if (flat) {
+            if (monotonic_seconds()>=deadline) {timed_out=true;break;}
+            if (pipe_done) {
+                int exited=flat_child_exited(child);
+                if (exited<0) {capture_failed=true;break;}
+                child_done=exited!=0;
+            }
+        } else if (!child_done) {
             pid_t waited = waitpid(child, &child_status, WNOHANG);
             if (waited == child) child_done = true;
             else if (waited < 0 && errno != EINTR) {
@@ -1037,7 +1083,9 @@ static bool run_source_process_controlled(vr_source_args *arguments, size_t outp
             }
         }
     }
-    if (timed_out || too_large || capture_failed || interrupted) {
+    if (flat) {
+        if (!flat_child_cleanup(child,&child_status))capture_failed=true;
+    } else if (timed_out || too_large || capture_failed || interrupted) {
         /* The scoped metadata child owns its process group; descendants may
          * have inherited stdout, even when the leader has already exited. */
         if (control!=NULL) (void)kill(-child,SIGKILL);
@@ -1050,9 +1098,17 @@ static bool run_source_process_controlled(vr_source_args *arguments, size_t outp
         while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
         child_done = true;
     }
-    close(output_pipe[0]);
+    if (close(output_pipe[0])!=0&&flat)capture_failed=true;
     if (actions_initialized) posix_spawn_file_actions_destroy(&actions);
     if (interrupted) { source_buffer_clear(&captured); return false; }
+    if (flat) {
+        if (capture_failed) {
+            source_buffer_clear(&captured);
+            vr_error_set(error,VR_ERROR_INTERNAL,"YouTube flat process capture or cleanup uncertain");
+            return false;
+        }
+        flat->failed=timed_out||too_large;
+    }
     if (timed_out) {
         source_buffer_clear(&captured);
         vr_error_set(error, VR_ERROR_UNAVAILABLE, "%s", control!=NULL && pipe_done?"yt-dlp metadata process did not exit":timeout_message);
@@ -1088,7 +1144,7 @@ static bool run_source_process(vr_source_args *arguments,size_t output_limit,dou
         const char *timeout_message,vr_error_code size_code,const char *size_message,
         char **output,size_t *output_length,int *exit_code,vr_error *error) {
     return run_source_process_controlled(arguments,output_limit,timeout_seconds,timeout_message,
-        size_code,size_message,output,output_length,exit_code,NULL,error);
+        size_code,size_message,output,output_length,exit_code,NULL,NULL,error);
 }
 
 static bool ensure_private_cookie_directory(const vr_config *config,
@@ -2478,7 +2534,7 @@ static bool extract_metadata_json(vr_db_pool *database,const vr_config *config,
                             "yt-dlp metadata extraction timed out",
                             VR_ERROR_INVALID_ARGUMENT,
                             "yt-dlp metadata is too large",
-                            &output, &output_length, &exit_code, control,error)) {
+                            &output, &output_length, &exit_code, control,NULL,error)) {
         source_args_clear(&arguments);
         goto done;
     }
@@ -4000,7 +4056,10 @@ static bool subscription_timeout(vr_db_transaction *tx,vr_error *error){
 typedef struct {
     const atomic_bool *stop;
     bool default_direct;
+    const vr_subscription_worker *flat;
+    bool compatibility;
 } subscription_direct_guard;
+static bool flat_environment(const vr_subscription_worker *w);
 
 static bool subscription_active(const atomic_bool *c){return !c||!atomic_load(c);}
 
@@ -4019,14 +4078,29 @@ static bool subscription_write_setup(vr_db_transaction *tx,const subscription_di
  * takes RowExclusiveLock: SHARE protects even the absent/default settings
  * row through a short write, with no lock retained across provider I/O. */
 static vr_subscription_scope_result subscription_scope_read(vr_db_transaction *tx,
-    const subscription_direct_guard *guard,bool check_pause,bool lock,vr_error *e){
+    const subscription_direct_guard *guard,bool check_pause,bool lock,bool *initial_compatibility,vr_error *e){
     static const char sql[]="SELECT COALESCE((SELECT CASE"
         " WHEN jsonb_typeof(value_json)<>'object' OR NOT (value_json ? 'proxy') THEN 'fallback'"
         " WHEN jsonb_typeof(value_json->'proxy')<>'string' THEN 'direct'"
         " WHEN btrim(value_json->>'proxy',U&'\\0009\\000A\\000B\\000C\\000D\\0020\\0085\\00A0\\1680\\2000\\2001\\2002\\2003\\2004\\2005\\2006\\2007\\2008\\2009\\200A\\2028\\2029\\202F\\205F\\3000')='' THEN 'direct'"
         " ELSE 'proxy' END FROM app_settings WHERE key='youtube.settings'),'fallback'),"
         " $1::boolean AND COALESCE((SELECT value_json->'paused'='true'::jsonb"
-        " FROM app_settings WHERE key='workflow.global_pause'),false)";
+        " FROM app_settings WHERE key='workflow.global_pause'),false),"
+        /* A single snapshot for proxy and flat mode. No secret or custom
+         * extractor value leaves PG, even when cookies are disabled. */
+        " CASE WHEN $2::boolean THEN COALESCE((SELECT CASE WHEN"
+        " jsonb_typeof(value_json) IS DISTINCT FROM 'object' THEN 'held'"
+        " WHEN (value_json - ARRAY['proxy','cookies_enabled',"
+        " 'compatibility_mode_enabled','parallel_download_enabled','parallel_download_connections',"
+        " 'home_scan_enabled','home_scan_interval_minutes','home_scan_limit','home_scan_long_videos_only',"
+        " 'home_scan_min_duration_seconds'])='{}'::jsonb"
+        " AND COALESCE(jsonb_typeof(value_json->'proxy'),'null') IN ('string','null')"
+        " AND COALESCE(value_json->'cookies_enabled','false'::jsonb)='false'::jsonb"
+        " AND COALESCE(jsonb_typeof(value_json->'parallel_download_enabled'),'boolean')='boolean'"
+        " AND COALESCE((value_json->'parallel_download_connections')::text,'8') ~ '^([1-9]|1[0-6])$'"
+        " AND COALESCE(jsonb_typeof(value_json->'compatibility_mode_enabled'),'boolean')='boolean'"
+        " THEN COALESCE(value_json->>'compatibility_mode_enabled','false') ELSE 'held' END"
+        " FROM app_settings WHERE key='youtube.settings'),'false') END";
     vr_db_result *r=NULL;
     vr_subscription_scope_result status=VR_SUB_SCOPE_ERROR;
     if(!subscription_active(guard->stop))return VR_SUB_SCOPE_HELD;
@@ -4034,7 +4108,7 @@ static vr_subscription_scope_result subscription_scope_read(vr_db_transaction *t
         if(!source_tx_query(tx,"LOCK TABLE app_settings IN SHARE MODE",0,NULL,&r,e))goto done;
         vr_db_result_free(r);r=NULL;
     }
-    if(!source_tx_query(tx,sql,1,(const char *const[]){check_pause?"true":"false"},&r,e)||
+    if(!source_tx_query(tx,sql,2,(const char *const[]){check_pause?"true":"false",guard->flat?"true":"false"},&r,e)||
        vr_db_result_rows(r)!=1U)goto done;
     if(!subscription_active(guard->stop)){status=VR_SUB_SCOPE_HELD;goto done;}
     const char *mode=vr_db_result_value(r,0U,0U,NULL),*paused=vr_db_result_value(r,0U,1U,NULL);
@@ -4043,6 +4117,16 @@ static vr_subscription_scope_result subscription_scope_read(vr_db_transaction *t
     else if(!strcmp(mode,"direct"))status=VR_SUB_SCOPE_READY;
     else if(!strcmp(mode,"proxy"))status=VR_SUB_SCOPE_PROXY;
     else if(!strcmp(mode,"fallback"))status=guard->default_direct?VR_SUB_SCOPE_READY:VR_SUB_SCOPE_PROXY;
+    if(status==VR_SUB_SCOPE_READY&&guard->flat){
+        const char *compatibility=vr_db_result_value(r,0U,2U,NULL);
+        if(!compatibility||(strcmp(compatibility,"true")&&strcmp(compatibility,"false"))||
+           !flat_environment(guard->flat))status=VR_SUB_SCOPE_HELD;
+        else {
+            bool enabled=!strcmp(compatibility,"true");
+            if(initial_compatibility)*initial_compatibility=enabled;
+            else if(guard->compatibility!=enabled)status=VR_SUB_SCOPE_HELD;
+        }
+    }
 done:
     vr_db_result_free(r);
     if(status==VR_SUB_SCOPE_ERROR&&e->code==VR_ERROR_NONE)
@@ -4052,7 +4136,7 @@ done:
 
 static bool subscription_effect_scope(vr_db_transaction *tx,const subscription_direct_guard *guard,vr_error *e){
     if(!guard)return true;
-    if(subscription_scope_read(tx,guard,false,true,e)==VR_SUB_SCOPE_READY)return true;
+    if(subscription_scope_read(tx,guard,false,true,NULL,e)==VR_SUB_SCOPE_READY)return true;
     if(e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube subscription write scope held");
     return false;
 }
@@ -5845,6 +5929,8 @@ struct vr_subscription_worker {
     const atomic_bool *stop;
     bool default_direct;
     char *user_agent;
+    char *flat_binary;
+    char flat_timeout[4];
 };
 struct vr_youtube_subscription_due {
     vr_db_pool *database;
@@ -5948,7 +6034,7 @@ static bool subscription_url(const char *s,vr_error *e){
 static vr_youtube_subscription_result subscription_claim(vr_db_pool *db,
     const vr_subscription_worker *w,const char *source_uuid,int64_t configured_ttl,
     const atomic_bool *cancel,vr_youtube_subscription_due **out,
-    vr_subscription_scope_result *direct,vr_error *e){
+    vr_subscription_scope_result *direct,bool flat,vr_error *e){
     if(!out||*out||!e||!subscription_active(cancel)||!subscription_uuid(source_uuid))return VR_SUB_DUE_HELD;
     vr_error_clear(e);if(!db)return VR_SUB_DUE_ERROR;
     if(!direct){
@@ -5961,13 +6047,15 @@ static vr_youtube_subscription_result subscription_claim(vr_db_pool *db,
     if(ttl>3600){vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube due scan TTL outside qualified bounds");return VR_SUB_DUE_HELD;}
     vr_youtube_subscription_due *d=calloc(1,sizeof(*d));if(!d)return VR_SUB_DUE_ERROR;
     d->database=db;d->worker=w;d->ttl=ttl;d->phase=VR_SUB_PRIMARY;memcpy(d->uuid,source_uuid,37U);
-    if(direct)d->direct_scope=(subscription_direct_guard){w->stop,w->default_direct};
+    if(direct)d->direct_scope=(subscription_direct_guard){.stop=w->stop,.default_direct=w->default_direct,
+        .flat=flat?w:NULL};
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;vr_youtube_subscription_result status=VR_SUB_DUE_ERROR;
     char ttl_text[16];(void)snprintf(ttl_text,sizeof(ttl_text),"%lld",(long long)ttl);
     if(!make_uuid(d->token,e)||!vr_db_transaction_begin(db,&tx,e)||
        !subscription_write_setup(tx,direct?&d->direct_scope:NULL,e))goto done;
     if(direct){
-        vr_subscription_scope_result scope=subscription_scope_read(tx,&d->direct_scope,true,true,e);
+        vr_subscription_scope_result scope=subscription_scope_read(tx,&d->direct_scope,true,true,
+            &d->direct_scope.compatibility,e);
         if(scope!=VR_SUB_SCOPE_READY){
             *direct=scope;
             status=scope==VR_SUB_SCOPE_HELD?VR_SUB_DUE_HELD:
@@ -6016,11 +6104,11 @@ done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);vr_youtube_subscr
 vr_youtube_subscription_result vr_youtube_subscription_due_claim(vr_db_pool *db,
     const vr_youtube_subscription_gate *gate,const char *source_uuid,int64_t ttl,
     const atomic_bool *cancel,vr_youtube_subscription_due **out,vr_error *e){
-    return subscription_gate(gate)?subscription_claim(db,NULL,source_uuid,ttl,cancel,out,NULL,e):VR_SUB_DUE_HELD;
+    return subscription_gate(gate)?subscription_claim(db,NULL,source_uuid,ttl,cancel,out,NULL,false,e):VR_SUB_DUE_HELD;
 }
 vr_youtube_subscription_result vr_subscription_worker_claim(const vr_subscription_worker *w,
     const char *uuid,int64_t ttl,vr_youtube_subscription_due **out,vr_error *e){
-    return worker_active(w)?subscription_claim(w->database,w,uuid,ttl,w->stop,out,NULL,e):VR_SUB_DUE_HELD;
+    return worker_active(w)?subscription_claim(w->database,w,uuid,ttl,w->stop,out,NULL,false,e):VR_SUB_DUE_HELD;
 }
 static vr_subscription_scope_result subscription_scope_result(vr_youtube_subscription_result result){
     switch(result){
@@ -6030,12 +6118,20 @@ static vr_subscription_scope_result subscription_scope_result(vr_youtube_subscri
     default:return VR_SUB_SCOPE_HELD;
     }
 }
-vr_subscription_scope_result vr_subscription_worker_claim_direct(const vr_subscription_worker *w,
-    const char *uuid,int64_t ttl,vr_youtube_subscription_due **out,vr_error *e){
+static vr_subscription_scope_result worker_claim_direct(const vr_subscription_worker *w,
+    const char *uuid,int64_t ttl,vr_youtube_subscription_due **out,bool flat,vr_error *e){
     if(!e||!worker_active(w))return VR_SUB_SCOPE_HELD;
     vr_subscription_scope_result scope=VR_SUB_SCOPE_READY;
-    vr_youtube_subscription_result result=subscription_claim(w->database,w,uuid,ttl,w->stop,out,&scope,e);
+    vr_youtube_subscription_result result=subscription_claim(w->database,w,uuid,ttl,w->stop,out,&scope,flat,e);
     return scope==VR_SUB_SCOPE_READY?subscription_scope_result(result):scope;
+}
+vr_subscription_scope_result vr_subscription_worker_claim_direct(const vr_subscription_worker *w,
+    const char *uuid,int64_t ttl,vr_youtube_subscription_due **out,vr_error *e){
+    return worker_claim_direct(w,uuid,ttl,out,false,e);
+}
+vr_subscription_scope_result vr_subscription_worker_claim_direct_flat(const vr_subscription_worker *w,
+    const char *uuid,int64_t ttl,vr_youtube_subscription_due **out,vr_error *e){
+    return worker_claim_direct(w,uuid,ttl,out,true,e);
 }
 /* B240 force claim reuses this private continuation only. */
 #include "v2_youtube_manual_scan_draft.inc"
@@ -6166,9 +6262,33 @@ bool vr_youtube_subscription_attempt(vr_youtube_subscription_due *d,vr_youtube_s
 }
 bool vr_subscription_worker_flat_attempt(const vr_subscription_worker *w,vr_youtube_subscription_due *d,
     vr_youtube_subscription_phase phase,bool success,const vr_youtube_subscription_item *items,size_t n,vr_error *e){
-    return e&&worker_claim(w,d)&&phase<=VR_SUB_SHORTS&&d->phase==phase&&
+    return e&&worker_claim(w,d)&&!d->direct_scope.flat&&phase<=VR_SUB_SHORTS&&d->phase==phase&&
         (!d->direct_scope.stop||vr_subscription_worker_direct_claim_valid(w,d,e))&&
         subscription_attempt(d,phase,success,items,n,w->stop,e);
+}
+/* Only canonical whole-second timeouts in this profile. Never forward
+ * arbitrary extractor values (which can contain credentials or URLs). */
+static const char *flat_socket_timeout(void){
+    const char *s=getenv("YTDLP_SOCKET_TIMEOUT_SECONDS");
+    if(!s||!*s)return "20";
+    size_t n=strnlen(s,4);
+    return n<=3&&s[0]!='0'&&strspn(s,"0123456789")==n&&atoi(s)<=240?s:NULL;
+}
+static bool flat_environment(const vr_subscription_worker *w){
+    static const char *const unsupported[]={"YOUTUBE_COOKIE_FILE","YOUTUBE_PROXY",
+        "http_proxy","https_proxy","all_proxy","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY"};
+    for(size_t i=0;i<sizeof(unsupported)/sizeof(unsupported[0]);i++){
+        const char *v=getenv(unsupported[i]);
+        if(v&&*v)return false;
+    }
+    const char *extra=getenv("YOUTUBE_EXTRACTOR_ARGS_JSON"),*ua=getenv("YOUTUBE_USER_AGENT");
+    const char *timeout=flat_socket_timeout();
+    struct sigaction disposition;
+    return w->flat_binary&&w->default_direct&&timeout&&!strcmp(timeout,w->flat_timeout)&&
+        (!extra||!*extra||!strcmp(extra,"{}"))&&
+        ((!ua&&!w->user_agent)||(ua&&w->user_agent&&!strcmp(ua,w->user_agent)&&*ua&&*ua!='-'))&&
+        !sigaction(SIGCHLD,NULL,&disposition)&&disposition.sa_handler==SIG_DFL&&
+        !(disposition.sa_flags&SA_NOCLDWAIT);
 }
 vr_subscription_worker *vr_subscription_worker_create(vr_db_pool *db,const vr_config *config,
     const atomic_bool *stop,vr_error *e){
@@ -6199,20 +6319,35 @@ vr_subscription_worker *vr_subscription_worker_create(vr_db_pool *db,const vr_co
         free(w);vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate YouTube subscription owner");return NULL;
     }
     w->database=db;w->stop=stop;w->default_direct=direct;
+    const char *binary=config->download_binary,*timeout=flat_socket_timeout();
+    if(binary&&binary[0]=='/'&&strnlen(binary,PATH_MAX)<PATH_MAX&&timeout&&
+       (!config->youtube_cookie_file||!*config->youtube_cookie_file)){
+        w->flat_binary=strdup(binary);
+        if(!w->flat_binary){
+            vr_subscription_worker_destroy(w);
+            vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate YouTube flat owner");return NULL;
+        }
+        memcpy(w->flat_timeout,timeout,strlen(timeout)+1U);
+    }
     return w;
 }
 void vr_subscription_worker_destroy(vr_subscription_worker *w){
-    if(w){free(w->user_agent);free(w);}
+    if(w){free(w->flat_binary);free(w->user_agent);free(w);}
 }
-static vr_subscription_scope_result worker_direct_settings(const vr_subscription_worker *w,bool pause,vr_error *e){
+static vr_subscription_scope_result worker_scope_settings(const vr_subscription_worker *w,
+    const subscription_direct_guard *guard,bool pause,vr_error *e){
     if(!e||!worker_active(w))return VR_SUB_SCOPE_HELD;
     vr_error_clear(e);
-    const subscription_direct_guard guard={w->stop,w->default_direct};
     vr_db_transaction *tx=NULL;vr_subscription_scope_result status=VR_SUB_SCOPE_ERROR;
     if(vr_db_transaction_begin(w->database,&tx,e)&&subscription_timeout(tx,e))
-        status=subscription_scope_read(tx,&guard,pause,false,e);
+        status=subscription_scope_read(tx,guard,pause,false,NULL,e);
     if(tx)vr_db_transaction_rollback(tx);
     return status;
+}
+static vr_subscription_scope_result worker_direct_settings(const vr_subscription_worker *w,bool pause,vr_error *e){
+    if(!w)return VR_SUB_SCOPE_HELD;
+    const subscription_direct_guard guard={.stop=w->stop,.default_direct=w->default_direct};
+    return worker_scope_settings(w,&guard,pause,e);
 }
 vr_subscription_scope_result vr_subscription_worker_list_direct(const vr_subscription_worker *w,
     vr_youtube_subscription_ids *out,vr_error *e){
@@ -6222,10 +6357,73 @@ vr_subscription_scope_result vr_subscription_worker_list_direct(const vr_subscri
 }
 bool vr_subscription_worker_direct_claim_valid(const vr_subscription_worker *w,vr_youtube_subscription_due *d,vr_error *e){
     if(!e||!worker_claim(w,d)||!d->direct_scope.stop)return false;
-    if(worker_direct_settings(w,false,e)==VR_SUB_SCOPE_READY&&subscription_owns(d,e)&&worker_active(w))return true;
+    if(worker_scope_settings(w,&d->direct_scope,false,e)==VR_SUB_SCOPE_READY&&
+       subscription_owns(d,e)&&worker_active(w))return true;
     d->worker_held=true;
     if(e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube subscription direct claim held");
     return false;
+}
+
+static bool flat_process_active(flat_process_control *flat,vr_error *e){
+    const vr_subscription_worker *w=flat->worker;
+    vr_youtube_subscription_due *d=flat->claim;
+    double now=monotonic_seconds();
+    if(now<=0||!worker_claim(w,d))return false;
+    if(now>=flat->heartbeat_at){
+        if(!vr_subscription_worker_renew(w,d,e))return false;
+        flat->heartbeat_at=now+(double)(d->ttl/3>60?60:d->ttl/3);
+    }
+    if(now>=flat->probe_at){
+        if(!vr_subscription_worker_direct_claim_valid(w,d,e))return false;
+        flat->probe_at=now+1.0;
+    }
+    return worker_active(w);
+}
+
+vr_source_provider_outcome vr_subscription_worker_execute_direct_flat(const vr_subscription_worker *w,
+    vr_youtube_subscription_due *d,vr_error *e){
+    if(!e||!worker_claim(w,d)||d->direct_scope.flat!=w||
+       (d->phase!=VR_SUB_PRIMARY&&d->phase!=VR_SUB_SHORTS))return VR_SOURCE_PROVIDER_HELD;
+    vr_error_clear(e);
+    vr_source_provider_outcome result=VR_SOURCE_PROVIDER_HELD;
+    vr_youtube_subscription_intent intent={0};
+    vr_source_provider_feed feed={0};
+    vr_source_provider_delivery delivery={.kind=VR_SOURCE_PROVIDER_FLAT};
+    char *output=NULL;
+    flat_process_control flat={.worker=w,.claim=d};
+    if(!subscription_view(d,&intent))goto done;
+    /* Fixed argv, not a shell. Ignore local config, plugins and cache. No
+     * playlist limit: dedupe and apply the intake limit only after both tabs. */
+    char *argv[]={w->flat_binary,"--ignore-config","--flat-playlist","--dump-json",
+        "--no-warnings","--no-playlist-reverse","--no-plugin-dirs","--no-cache-dir",
+        "--retries","3","--fragment-retries","3","--user-agent",
+        w->user_agent?w->user_agent:(char *)source_default_user_agent,
+        "--socket-timeout",(char *)w->flat_timeout,NULL,NULL,NULL,NULL,NULL};
+    size_t n=sizeof(argv)/sizeof(*argv)-5U; /* optional pair, --, URL, terminator */
+    if(d->direct_scope.compatibility){
+        argv[n++]="--extractor-args";
+        argv[n++]="youtube:player_client=default,web_embedded";
+    }
+    argv[n++]="--";argv[n++]=intent.derived_url;
+    vr_source_args args={.items=argv,.count=n}; /* borrowed for this call */
+    delivery.transfer_completed=run_source_process_controlled(&args,VR_YOUTUBE_SCAN_OUTPUT_LIMIT,
+        VR_YOUTUBE_SCAN_TIMEOUT_SECONDS,"yt-dlp source scan exceeded 4 minutes",VR_ERROR_UNAVAILABLE,
+        "YouTube feed exceeded size budget",&output,&delivery.body_length,&delivery.process_exit_code,NULL,&flat,e);
+    if(!delivery.transfer_completed&&!flat.failed)goto done;
+    if(!vr_subscription_worker_direct_claim_valid(w,d,e))goto done;
+    delivery.body=(const unsigned char *)output;
+    result=vr_source_provider_decode(&delivery,NULL,w->stop,&feed,NULL);
+    if((result==VR_SOURCE_PROVIDER_OK||result==VR_SOURCE_PROVIDER_FAILED)&&
+       (!vr_subscription_worker_direct_claim_valid(w,d,e)||
+        !subscription_attempt(d,intent.phase,result==VR_SOURCE_PROVIDER_OK,feed.items,feed.count,w->stop,e)))
+        result=VR_SOURCE_PROVIDER_HELD;
+done:
+    vr_source_provider_feed_clear(&feed);free(output);
+    if(result!=VR_SOURCE_PROVIDER_OK&&result!=VR_SOURCE_PROVIDER_FAILED){
+        d->worker_held=true;
+        if(e->code==VR_ERROR_NONE)vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouTube direct flat enumeration held");
+    }
+    return result;
 }
 typedef struct {
     const vr_subscription_worker *w;

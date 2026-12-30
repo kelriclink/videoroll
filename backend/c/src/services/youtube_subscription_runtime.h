@@ -23,6 +23,16 @@ vr_subscription_scope_result vr_subscription_worker_list_direct(const vr_subscri
     vr_youtube_subscription_ids *,vr_error *);
 vr_subscription_scope_result vr_subscription_worker_claim_direct(const vr_subscription_worker *,
     const char *uuid,int64_t ttl,vr_youtube_subscription_due **,vr_error *);
+/* This stronger claim is required for the real flat provider. It pins the
+ * supported cookie-free settings through RSS, intake and settlement. The
+ * trusted startup binary must be absolute and the worker exclusively reaps
+ * its children (default SIGCHLD). No process-global environment mutation. */
+vr_subscription_scope_result vr_subscription_worker_claim_direct_flat(const vr_subscription_worker *,
+    const char *uuid,int64_t ttl,vr_youtube_subscription_due **,vr_error *);
+/* Consume the current PRIMARY or SHORTS tab. Only OK/FAILED advance; abandon
+ * the claim on HELD/INTERNAL. Never submit flat_attempt on this claim. */
+vr_source_provider_outcome vr_subscription_worker_execute_direct_flat(const vr_subscription_worker *,
+    vr_youtube_subscription_due *,vr_error *);
 bool vr_subscription_worker_direct_claim_valid(const vr_subscription_worker *,
     vr_youtube_subscription_due *,vr_error *);
 bool vr_subscription_worker_view(const vr_subscription_worker *,const vr_youtube_subscription_due *,
