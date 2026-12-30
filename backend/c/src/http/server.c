@@ -3310,47 +3310,105 @@ static bool dictionary_query_text(struct lws *wsi, const char *name,
     return true;
 }
 
+/* SourceQuery is a subset of EntryQuery. Decode known fields in request
+ * order: an invalid first value wins over a later duplicate, but a duplicate
+ * wins over its own value. Preserve the SQL parameter order below. */
+enum { DICT_ID, DICT_Q, DICT_FROM, DICT_TO, DICT_DOMAIN, DICT_ENABLED,
+       DICT_LIMIT, DICT_OFFSET, DICT_FIELDS, DICT_ERROR_SIZE = 224 };
+typedef struct {
+    char source_id[37], text[4][2048], limit[32], offset[32];
+    const char *values[DICT_FIELDS];
+} dictionary_filters;
+
+static bool dictionary_parse_filters(struct lws *wsi, bool entries, dictionary_filters *filters,
+                                     char error[DICT_ERROR_SIZE]) {
+    static const char *const names[DICT_FIELDS] = {
+        "source_id", "q", "source_lang", "target_lang", "domain", "enabled", "limit", "offset"
+    };
+    bool seen[DICT_FIELDS] = {false};
+    int64_t limit = 100, offset = 0;
+    for (int index = 0;; ++index) {
+        char fragment[VR_HTTP_HEADER_CAPACITY];
+        int len = lws_hdr_copy_fragment(wsi, fragment, (int)sizeof(fragment), WSI_TOKEN_HTTP_URI_ARGS, index);
+        if (len < 0) {
+            if (lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index) > 0) return false;
+            break;
+        }
+        const char *eq = memchr(fragment, '=', (size_t)len);
+        size_t key_len = eq ? (size_t)(eq - fragment) : (size_t)len;
+        size_t k = 0;
+        while (k < DICT_FIELDS && (strlen(names[k]) != key_len || memcmp(names[k], fragment, key_len))) ++k;
+        if (k == DICT_FIELDS || (!entries && k != DICT_Q && k != DICT_ENABLED && k != DICT_LIMIT)) continue;
+        if (seen[k]) {
+            (void)snprintf(error, DICT_ERROR_SIZE, "Failed to deserialize query string: duplicate field `%s`", names[k]);
+            return false;
+        }
+        seen[k] = true;
+        const char *value = eq ? eq + 1 : fragment + len;
+        size_t n = (size_t)(fragment + len - value);
+        if (k == DICT_ID) {
+            char reason[128];
+            if (!read_task_uuid(value, n, filters->source_id, reason)) {
+                (void)snprintf(error, DICT_ERROR_SIZE,
+                    "Failed to deserialize query string: source_id: UUID parsing failed: %s", reason);
+                return false;
+            }
+            filters->values[k] = filters->source_id;
+        } else if (k == DICT_LIMIT || k == DICT_OFFSET) {
+            const char *why = agent_video_integer(value, n, k == DICT_LIMIT ? &limit : &offset);
+            if (why) {
+                (void)snprintf(error, DICT_ERROR_SIZE, "Failed to deserialize query string: %s: %s", names[k], why);
+                return false;
+            }
+        } else if (k == DICT_ENABLED) {
+            if (n == 4 && !memcmp(value, "true", 4)) filters->values[k] = "true";
+            else if (n == 5 && !memcmp(value, "false", 5)) filters->values[k] = "false";
+            else {
+                (void)snprintf(error, DICT_ERROR_SIZE,
+                    "Failed to deserialize query string: enabled: provided string was not `true` or `false`");
+                return false;
+            }
+        } else if (n) {
+            /* Rust filters out the empty value before trimming Unicode whitespace. */
+            size_t start, width;
+            char *text = filters->text[k - DICT_Q];
+            if (n >= sizeof(filters->text[0]) - 1U || memchr(value, 0, n) ||
+                !vr_management_trim_unicode_space(value, n, &start, &width)) return false;
+            memcpy(text, value + start, width);
+            text[width] = '\0';
+            filters->values[k] = text;
+        }
+    }
+    limit = limit < 1 ? 1 : limit > 500 ? 500 : limit;
+    (void)snprintf(filters->limit, sizeof(filters->limit), "%lld", (long long)limit);
+    (void)snprintf(filters->offset, sizeof(filters->offset), "%lld", (long long)(offset < 0 ? 0 : offset));
+    filters->values[DICT_LIMIT] = filters->limit;
+    filters->values[DICT_OFFSET] = filters->offset;
+    return true;
+}
+
 static int subtitle_dictionary_handler(struct lws *wsi, vr_http_session *session,
                                        const vr_http_context *context,const char *handler) {
     if (strcmp(handler,"list_dictionary_import_presets_view")==0)
         return queue_response(wsi,session,200,vr_dictionary_presets());
     const bool entries=strcmp(handler,"list_dictionary_entries_view")==0;
-    char enabled_raw[16], query[2048], source_lang[2048], target_lang[2048], domain[2048],
-         source_id[64], limit_buf[32], offset_buf[32];
-    const char *filters[8]={NULL};
-    int64_t limit=100,offset=0;
-    int len=lws_get_urlarg_by_name_safe(wsi,"enabled",enabled_raw,sizeof(enabled_raw));
-    const char *enabled=NULL;
-    if (len>=0) {
-        if (strcmp(enabled_raw,"true")==0) enabled="true";
-        else if (strcmp(enabled_raw,"false")==0) enabled="false";
-        else goto invalid;
+    dictionary_filters filters = {0};
+    char message[DICT_ERROR_SIZE] = {0};
+    if (!dictionary_parse_filters(wsi, entries, &filters, message)) {
+        if (message[0])
+            return queue_response_with_type(wsi, session, 400U, message, "text/plain; charset=utf-8", NULL, NULL);
+        return queue_response(wsi, session, 400, "{\"detail\":\"invalid dictionary query\"}");
     }
-    if (!query_execution_limit(wsi,&limit) ||
-        !dictionary_query_text(wsi,"q",query,&filters[1])) goto invalid;
-    (void)snprintf(limit_buf,sizeof(limit_buf),"%lld",(long long)limit);
-    char *payload=NULL;
+    char *payload = NULL;
     vr_error error;
-    bool okay;
-    if (entries) {
-        if (!query_optional_uuid(wsi,"source_id",source_id,&filters[0]) ||
-            !dictionary_query_text(wsi,"source_lang",source_lang,&filters[2]) ||
-            !dictionary_query_text(wsi,"target_lang",target_lang,&filters[3]) ||
-            !dictionary_query_text(wsi,"domain",domain,&filters[4]) ||
-            !query_bounded_i64(wsi,"offset",0,INT64_MIN,INT64_MAX,&offset)) goto invalid;
-        if (offset<0) offset=0;
-        (void)snprintf(offset_buf,sizeof(offset_buf),"%lld",(long long)offset);
-        filters[5]=enabled; filters[6]=limit_buf; filters[7]=offset_buf;
-        okay=vr_dictionary_entries(context->database,filters,&payload,&error);
-    } else {
-        okay=vr_dictionary_sources(context->database,enabled,filters[1],limit_buf,&payload,&error);
-    }
+    bool okay = entries
+        ? vr_dictionary_entries(context->database, filters.values, &payload, &error)
+        : vr_dictionary_sources(context->database, filters.values[DICT_ENABLED], filters.values[DICT_Q],
+                                filters.limit, &payload, &error);
     if (!okay) return queue_response(wsi,session,500,"{\"detail\":\"internal server error\"}");
     int result=queue_response(wsi,session,200,payload);
     free(payload);
     return result;
-invalid:
-    return queue_response(wsi,session,400,"{\"detail\":\"invalid dictionary query\"}");
 }
 
 static bool subtitle_dictionary_read_route(const vr_route_contract *route) {
