@@ -494,7 +494,10 @@ static bool open_upload_paths(vr_task_upload *upload) {
         O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0666);
     if (upload->file_descriptor < 0) return false;
     upload->temporary_exists = true;
-    if (flock(upload->file_descriptor, LOCK_EX | LOCK_NB) != 0) return false;
+    if (flock(upload->file_descriptor, LOCK_EX | LOCK_NB) != 0) {
+        if (upload->kind == TASK_UPLOAD_VIDEO) upload->temporary_exists = false;
+        return false;
+    }
     upload->digest = EVP_MD_CTX_new();
     if (upload->digest == NULL || EVP_DigestInit_ex(upload->digest, EVP_sha256(), NULL) != 1)
         return false;
@@ -1119,6 +1122,21 @@ done:
     return status;
 }
 
+static bool close_upload_file(vr_task_upload *upload) {
+    int fd = upload->file_descriptor;
+    upload->file_descriptor = -1;
+    return close(fd) == 0;
+}
+
+/* The collector recognizes only this flock-protected temporary namespace. */
+static bool same_video_partial(const vr_task_upload *upload) {
+    struct stat held, named;
+    return upload->file_descriptor >= 0 && fstat(upload->file_descriptor, &held) == 0 &&
+        S_ISREG(held.st_mode) && held.st_nlink == 1 &&
+        fstatat(upload->task_directory, upload->temporary_name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        held.st_dev == named.st_dev && held.st_ino == named.st_ino;
+}
+
 int vr_task_upload_finish(vr_task_upload *upload, char **response,
                           size_t *response_length, const char **detail) {
     int status = 500;
@@ -1140,22 +1158,21 @@ int vr_task_upload_finish(vr_task_upload *upload, char **response,
             ? "invalid input: empty local video" : "invalid input: cover image is empty");
         return 400;
     }
-    const int sync_result = fsync(upload->file_descriptor);
-    const int close_result = close(upload->file_descriptor);
-    upload->file_descriptor = -1;
-    if (sync_result != 0 || close_result != 0) {
-        return 500;
-    }
+    if (fsync(upload->file_descriptor) != 0) return 500;
+    if (upload->kind == TASK_UPLOAD_COVER && !close_upload_file(upload)) return 500;
     if (EVP_DigestFinal_ex(upload->digest, upload->final_digest,
                            &upload->final_digest_length) != 1 ||
         upload->final_digest_length != 32U) return 500;
     if (upload->kind == TASK_UPLOAD_VIDEO) {
         status = probe_video(upload, detail);
         if (status != 200) return status;
+        /* Preserve the original exclusive flock through probe and rename. */
+        if (!same_video_partial(upload)) return 500;
         if (renameat(upload->task_directory, upload->temporary_name,
                      upload->task_directory, upload->output_name) != 0) return 500;
         upload->temporary_exists = false;
         upload->output_exists = true;
+        if (!close_upload_file(upload)) return 500;
         hex_digest(upload->final_digest, upload->digest_hex);
         char key[VR_TASK_UPLOAD_KEY_MAX + 1U];
         const int key_length = snprintf(key, sizeof(key), "v2/artifacts/%s/%s",
@@ -1209,9 +1226,8 @@ int vr_task_upload_finish(vr_task_upload *upload, char **response,
 
 void vr_task_upload_abort(vr_task_upload *upload) {
     if (upload == NULL) return;
-    if (upload->file_descriptor >= 0) (void)close(upload->file_descriptor);
     if (upload->task_directory >= 0) {
-        if (upload->temporary_exists)
+        if (upload->temporary_exists && (upload->kind == TASK_UPLOAD_COVER || same_video_partial(upload)))
             (void)unlinkat(upload->task_directory, upload->temporary_name, 0);
         if (upload->staging_exists)
             (void)unlinkat(upload->task_directory, upload->staging_name, 0);
@@ -1219,6 +1235,7 @@ void vr_task_upload_abort(vr_task_upload *upload) {
             (void)unlinkat(upload->task_directory, upload->output_name, 0);
         (void)close(upload->task_directory);
     }
+    if (upload->file_descriptor >= 0) (void)close_upload_file(upload);
     if (upload->root_directory >= 0) (void)close(upload->root_directory);
     EVP_MD_CTX_free(upload->digest);
     vr_crypto_clear(upload->final_digest, sizeof(upload->final_digest));
