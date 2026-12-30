@@ -137,19 +137,10 @@ static bool stop_all(worker *group, int count, int signo, int seconds,
     return true;
 }
 
-int vr_worker_group_main(int count, char **roles) {
-    worker group[ROLE_COUNT] = {0};
-    if (!enabled("VIDEOROLL_C_ENABLE_WORKER_GROUP")) {
-        fprintf(stderr, "worker-group requires VIDEOROLL_C_ENABLE_WORKER_GROUP=true\n");
-        return 2;
-    }
-    if (!select_roles(count, roles, group)) {
-        fprintf(stderr, "worker-group: expected explicit, enabled, non-overlapping resident roles\n");
-        return 2;
-    }
+static int supervise(worker *group, int count, const char *name) {
     sigset_t signals;
     if (!prepare_signals(&signals)) {
-        perror("worker-group signal setup");
+        fprintf(stderr, "%s: signal setup failed\n", name);
         return 1;
     }
     const pid_t supervisor = getpid();
@@ -180,14 +171,47 @@ int vr_worker_group_main(int count, char **roles) {
     /* Do not block on diagnostics while other residents may still be live. */
     if (!stop_all(group, started, SIGTERM, STOP_SECONDS, &signals, &failure)) {
         bool reaped = stop_all(group, started, SIGKILL, KILL_SECONDS, &signals, &failure);
-        fprintf(stderr, "worker-group: forced shutdown%s; reconcile before restart\n",
+        fprintf(stderr, "%s: forced shutdown%s; reconcile before restart\n", name,
                 reaped ? "" : ", reaping incomplete");
         return 1;
     }
-    if (failure) fprintf(stderr, "worker-group: %s failed or exited; reconcile before restart\n", failure);
+    if (failure) fprintf(stderr, "%s: %s failed or exited; reconcile before restart\n", name, failure);
     return failure ? 1 : 0;
 }
+
+int vr_worker_group_main(int count, char **roles) {
+    worker group[ROLE_COUNT] = {0};
+    if (!enabled("VIDEOROLL_C_ENABLE_WORKER_GROUP")) {
+        fprintf(stderr, "worker-group requires VIDEOROLL_C_ENABLE_WORKER_GROUP=true\n");
+        return 2;
+    }
+    if (!select_roles(count, roles, group)) {
+        fprintf(stderr, "worker-group: expected explicit, enabled, non-overlapping resident roles\n");
+        return 2;
+    }
+    return supervise(group, count, "worker-group");
+}
+
+/* A separate, fixed homogeneous pool. Never admit media roles, duplicates
+ * or user-provided process names through the worker-group allow-list. */
+int vr_download_local_pool_main(unsigned int count) {
+    static const role local = {"download-ordinary-local-worker", "VIDEOROLL_C_ENABLE_ORDINARY_LOCAL_WORKER", false};
+    worker group[32] = {0};
+    if (!enabled("VIDEOROLL_C_ENABLE_ORDINARY_LOCAL_POOL") || !enabled(local.required_flag) ||
+        count < 1 || count > sizeof(group) / sizeof(group[0])) {
+        fprintf(stderr, "local pool requires VIDEOROLL_C_ENABLE_ORDINARY_LOCAL_POOL=true, "
+                        "VIDEOROLL_C_ENABLE_ORDINARY_LOCAL_WORKER=true and 1..32 workers\n");
+        return 2;
+    }
+    for (unsigned int i = 0; i < count; ++i) group[i].selected = &local;
+    return supervise(group, (int)count, "download-ordinary-local-pool");
+}
 #else
+int vr_download_local_pool_main(unsigned int count) {
+    (void)count;
+    fprintf(stderr, "local pool requires Linux parent-death supervision\n");
+    return 2;
+}
 int vr_worker_group_main(int count, char **roles) {
     (void)count;
     (void)roles;

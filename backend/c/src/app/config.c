@@ -239,6 +239,8 @@ static uint32_t worker_count(void) {
     char *end = NULL;
     unsigned long parsed;
 
+    /* Match Rust usize::from_str: one optional plus, no spaces or minus. */
+    if (raw && raw[0] == '+') ++raw;
     if (raw == NULL || raw[0] == '\0') {
         return 2U;
     }

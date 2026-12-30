@@ -21,6 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -214,9 +217,20 @@ static bool probe_duration_impl(const char *binary, int file, verification_guard
         if (spawn_error[1]>=0) close(spawn_error[1]);
         return false;
     }
+#ifdef __linux__
+    const pid_t parent=getpid();
+#endif
     pid_t child = fork();
     if (child == 0) {
         if (spawn_error[0]>=0) close(spawn_error[0]);
+#ifdef __linux__
+        /* Only the dedicated local worker supplies a stop pointer. Its
+         * one trusted FFprobe must not outlive a killed worker. */
+        if (guard && guard->stop) {
+            if (prctl(PR_SET_PDEATHSIG,SIGKILL,0L,0L,0L)) probe_child_io_exit(spawn_error[1],errno);
+            if (getppid()!=parent) _exit(127);
+        }
+#endif
         if (guard && setpgid(0,0) != 0) probe_child_io_exit(spawn_error[1],errno);
         close(output[0]);
         int sink = open("/dev/null", O_WRONLY);

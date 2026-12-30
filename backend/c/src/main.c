@@ -70,6 +70,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s download-ordinary-run TASK_ID WORKFLOW_ID\n", program);
     (void)printf("  %s download-ordinary-tick\n", program);
     (void)printf("  %s download-ordinary-local-worker\n", program);
+    (void)printf("  %s download-ordinary-local-pool\n", program);
     (void)printf("  %s worker-group ROLE [ROLE...]\n", program);
     (void)printf("  %s worker-maintenance\n", program);
     (void)printf("  %s worker-maintenance-with-reboot-recovery\n", program);
@@ -568,7 +569,7 @@ static void run_historical_p2_resident_tick(vr_db_pool *database, const vr_confi
 
 /* Unlike fixed-period maintenance, a completed attempt drains immediately.
  * Retry only connection setup, never a failed or ambiguous transaction. */
-static int download_local_worker(void) {
+static int download_local_worker(bool pool) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
     vr_config config;
     vr_error error={0};
@@ -582,6 +583,7 @@ static int download_local_worker(void) {
         (void)fprintf(stderr,"ordinary local worker: disabled or unsupported configuration\n");
         return 2;
     }
+    if (pool) return vr_download_local_pool_main(config.worker_count);
     config.ffprobe_binary="/usr/bin/ffprobe";
     sigset_t signals;
     if (!worker_signals(&signals)) {perror("ordinary local worker signals");return 1;}
@@ -608,7 +610,8 @@ static int download_local_worker(void) {
     }
     return 0;
 #else
-    (void)fprintf(stderr,"download-ordinary-local-worker requires a build with backend libraries\n");
+    (void)pool;
+    (void)fprintf(stderr,"ordinary local downloads require a build with backend libraries\n");
     return 2;
 #endif
 }
@@ -1153,8 +1156,9 @@ int main(int argc, char **argv) {
         return 2;
 #endif
     }
-    if (strcmp(argv[1], "download-ordinary-local-worker") == 0 && argc == 2) {
-        return download_local_worker();
+    if (argc == 2 && (!strcmp(argv[1], "download-ordinary-local-worker") ||
+                      !strcmp(argv[1], "download-ordinary-local-pool"))) {
+        return download_local_worker(!strcmp(argv[1], "download-ordinary-local-pool"));
     }
     if (strcmp(argv[1], "download-ordinary-tick") == 0 && argc == 2) {
         return download_ordinary_tick();

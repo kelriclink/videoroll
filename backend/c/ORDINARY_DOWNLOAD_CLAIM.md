@@ -10,6 +10,21 @@
 
 隔离验证（仓库根目录）：`VIDEOROLL_C_TEST_BINARY=/absolute/path/to/videoroll-c python3 backend/c/tests/download_ordinary_local_worker.py`。Linux 本地 `pgvector/pgvector:pg18` 镜像 `--pull=never --network=none`、临时 Unix socket、原 bootstrap 和全部迁移、真实 FFmpeg MP4 与 FFprobe；逐个运行 C one-shot 和常驻进程。覆盖暂停和遗留配额下的轮询、优先级连续处理、原片 ID 在 claim 事务内替换、校验拒绝、真实 probe 中断/暂停/失权/取消、精确 receipt 与下一业务键。测试进程专用 libpq 故障注入丢弃真实 COMMIT 成功回执，验证领取、成功及延期均停止且不领下一条。
 
+## 独立的本地原片复用池（仅隔离验证）
+
+`download-ordinary-local-pool` 是 Linux 专用的显式入口，同时要求 `VIDEOROLL_C_ENABLE_ORDINARY_LOCAL_POOL=true` 和 `VIDEOROLL_C_ENABLE_ORDINARY_LOCAL_WORKER=true`，且通过上述本地角色的配置检查。不是 `worker-group` 的可选角色，不能与单槽命令、其它消费池或 Rust 消费者同时运行。未接入默认启动或部署。
+
+- 监督进程只通过 `/proc/self/exe` 启动固定的 `download-ordinary-local-worker`。`VIDEOROLL_V2_WORKERS` 决定进程数，默认 2，范围 1–32；按 Rust 无符号十进制规则接受单个前导 `+`，无效值回退 2。各进程独立连接，实际并发仍受数据库动态限额和存量租约约束。配置数量不是就绪证明；没有全池启动屏障，竞争跳过后等待下一次轮询。
+- 收到停止信号或发现任一进程退出后，监督进程向存活槽位发送 SIGTERM，沿用共享 5s 停止、1s 强制回收预算。异常退出、部分启动失败或强制停止会报告失败，不会自动重启。各槽和本地 FFprobe 都设置 Linux 父进程死亡信号；只允许系统可信、非提权、不派生后台进程的探测器。
+- 在检测到失败前，其它槽位可能已经领取、处理或提交。进程崩溃或被强制结束不保证退款、释放租约或撤销提交。重启前检查原 operation key、lease、事件和资源登记，不能直接重放。只处理已有原片，不提供真实下载、混合阶段调度或生产切换授权。
+
+使用合成 MP4、真实 FFprobe 和独立无网络 PG18 验证：
+
+```sh
+parent=$(readlink /proc/self/ns/net)
+unshare -mn --propagation private python3 -B backend/c/tests/download_ordinary_local_pool.py --parent-netns "$parent" --c /absolute/full/videoroll-c --minimal /absolute/minimal/videoroll-c
+```
+
 ## 下载槽位准入（所有 `download_claim_scoped` 调用）
 
 - 领取和队列设置快照共用 `max_concurrent` 解析。JSON 整数或可选正负号的十进制 i64 文本有效，允许前导零，不跳过空格；缺失、浮点、越界或无效值默认 2，范围 1–16。设置 JSON 限 4 MiB；读取失败不领取。
