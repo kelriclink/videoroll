@@ -4735,7 +4735,8 @@ static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *sess
         session->response_pending = false;
         return -1;
     }
-    if((session->egress_request&&!session->egress_body_complete)||
+    if(session->dictionary_early_response||
+       (session->egress_request&&!session->egress_body_complete)||
        (session->bili_json_request&&!session->bili_json_body_complete)||
        session->sau_delete_request||
        (session->dictionary_request&&!session->dictionary_body_complete)||
@@ -5381,9 +5382,12 @@ static int start_worker_output_upload(struct lws *wsi, vr_http_session *session,
     char content_type[VR_HTTP_HEADER_CAPACITY];
     const char *detail = NULL;
     int status;
-    if (!worker_output_route_execution_id(path, execution_id)) {
-        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                              "{\"detail\":\"invalid UUID\"}");
+    char message[VR_HTTP_PATH_CAPACITY + 256U];
+    if (!read_uuid_from_path(path, "/render-workers/v1/executions/", "id", "/output", execution_id, message)) {
+        /* Reject before upload setup; never reinterpret unread multipart bytes. */
+        session->dictionary_early_response = true;
+        return queue_response_with_type(wsi, session, 400U, message,
+                                        "text/plain; charset=utf-8", NULL, NULL);
     }
     if (!worker_copy_authorization(wsi,authorization)) {
         return queue_response(wsi,session,HTTP_STATUS_UNAUTHORIZED,
@@ -7421,6 +7425,12 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return bilibili_json_handler(wsi,session,context);
     }
 
+    /* Exact publisher routes outrank the browser wildcard above. Both
+     * must enter the same bounded JSON reader after gateway auth. */
+    if (session->bili_json_request && !strcmp(route->service,"bilibili_publisher") &&
+        (!strcmp(route->handler,"recommend_archive_type") || !strcmp(route->handler,"publish")))
+        return bilibili_json_handler(wsi,session,context);
+
     if(route==&social_list_route||route==&social_detail_route){
         char task_id[37],job_id[37],reason[128],error[VR_HTTP_PATH_CAPACITY+256U];
         if(route==&social_list_route){
@@ -7827,20 +7837,27 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         strcmp(route->handler, "list_social_publish_accounts") == 0) {
         return social_accounts_handler(wsi, session, context);
     }
-#ifdef VR_WITH_SAU_CHECK_PROXY
     if (!strcmp(route->service, "orchestrator_api") && !strcmp(session->method, "POST") &&
         !strcmp(route->handler, "check_social_publish_account")) {
+#ifdef VR_WITH_SAU_CHECK_PROXY
         char id[37], message[VR_HTTP_PATH_CAPACITY + 256U];
         if (!read_uuid_from_path(path, "/settings/publish/social/accounts/", "id", "/check", id, message))
             return queue_response_with_type(wsi, session, 400U, message,
                                             "text/plain; charset=utf-8", NULL, NULL);
         return start_deferred_job_impl(wsi, session, context, true, NULL, id, false, false,
                                        false, false, false, false, VR_FS_SOCIAL_ACCOUNT_CHECK, NULL, NULL);
-    }
+#else
+        return queue_response(wsi,session,501U,
+            "{\"detail\":\"C SAU account check proxy not enabled (VR_WITH_SAU_CHECK_PROXY)\"}");
 #endif
+    }
     if (strcmp(route->service,"orchestrator_api")==0 && !strcmp(session->method,"DELETE") &&
-        !strcmp(route->handler,"delete_social_publish_account") && sau_account_delete_ingress_qualified(wsi,session,context->config,false))
+        !strcmp(route->handler,"delete_social_publish_account")) {
+        if (!sau_account_delete_ingress_qualified(wsi,session,context->config,false))
+            return queue_response(wsi,session,501U,
+                "{\"detail\":\"C SAU account deletion requires a trusted Unix ingress\"}");
         return sau_account_delete_handler(wsi,session,context,path,false);
+    }
     if(!strcmp(route->service,"orchestrator_api")&&!strcmp(session->method,"POST")&&
        !strcmp(route->handler,"import_social_publish_account"))
         return sau_body_request_handler(wsi,session,context,path,false);
@@ -8308,8 +8325,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if (strcmp(session->method, "POST") == 0 &&
             strcmp(context->service_role, "orchestrator_api") == 0) {
             const char *normalized = contract_path(session->path);
-            char execution_id[37];
-            if (worker_output_route_execution_id(normalized, execution_id)) {
+            if (normalized && vr_route_path_matches("/render-workers/v1/executions/{id}/output", normalized)) {
                 return start_worker_output_upload(wsi, session, context, normalized);
             }
             const vr_route_contract *route = normalized == NULL ? NULL :
