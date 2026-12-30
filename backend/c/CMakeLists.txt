@@ -404,6 +404,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         COMPILE_DEFINITIONS "VR_BUILTIN_SKILLS_SOURCE_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/../../rust/resources/agent-skills\"")
     target_sources(vr_services PRIVATE src/services/agent_tools.c
         src/services/agent_tools_retrieval.c src/services/agent_provider_cache.c
+        src/services/agent_parallel.c
         src/services/agent_gate_fixture.c src/services/agent_terms_fixture.c
         src/services/wiki_response_fixture.c src/services/specialist_action_fixture.c)
     target_sources(vr_services PRIVATE src/services/egress_fetch_lifecycle.c
@@ -421,7 +422,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
-    add_executable(vr_agent_tools_test tests/agent_tools_test.c)
+    add_executable(vr_agent_tools_test tests/agent_tools_test.c tests/agent_tools_parallel.c)
     target_link_libraries(vr_agent_tools_test PRIVATE vr_services)
     target_compile_options(vr_agent_tools_test PRIVATE -Wall -Wextra -Wpedantic -UNDEBUG)
     add_test(NAME agent_tools COMMAND vr_agent_tools_test)

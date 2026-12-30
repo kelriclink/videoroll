@@ -85,6 +85,7 @@ static void *worker(void *ctx) {
     yyjson_doc_free(d);
     return NULL;
 }
+void test_parallel(PGconn *, vr_agent_tools *, vr_agent_job *);
 static void integration(const char *port, const char *endpoint) {
     assert(strspn(port, "0123456789") == strlen(port) && strlen(port) < 6);
     char uri[256];
@@ -128,6 +129,7 @@ static void integration(const char *port, const char *endpoint) {
     assert(d && yyjson_arr_size(ROOT(d)) == 1);
     yyjson_doc_free(d);
     yyjson_doc_free(terms);
+    test_parallel(db, &t, &job);
     pthread_t p[2];
     for (int i = 0; i < 2; i++)
         assert(!pthread_create(&p[i], NULL, worker, &t));
