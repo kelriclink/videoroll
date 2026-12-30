@@ -22,7 +22,9 @@ typedef yyjson_doc *(*vr_agent_lookup)(void *, const vr_agent_job *, const char 
                                        uint64_t, vr_error *);
 typedef struct {
     bool enabled, web_enabled, wiki_enabled, page_enabled;
-    unsigned max_web;
+    bool original_enabled;
+    unsigned max_web, top_k;
+    const char *target_lang, *domain;
     const char *conninfo, *endpoint, *api_key;
     /* Read-only search adapters, in original then native order. NULL disables that source. */
     vr_agent_lookup original, native;
@@ -30,6 +32,7 @@ typedef struct {
 } vr_agent_tools;
 yyjson_doc *vr_agent_retrieve(void *ctx, const vr_agent_job *job, const char *action, const char *query,
                               uint64_t remaining_ms, vr_error *error);
+yyjson_doc *vr_agent_reviewed(void *ctx, yyjson_val *terms, vr_error *error);
 #define VR_AGENT_TOOL_CALLBACKS                                                                        \
     .research_source = vr_agent_research_source, .response_json = vr_agent_response_json,              \
     .gate_candidates = vr_agent_gate_candidates, .terms_from_result = vr_agent_terms_from_result,      \
