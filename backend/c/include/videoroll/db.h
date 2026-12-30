@@ -28,6 +28,11 @@ void vr_db_pool_close(vr_db_pool *pool);
 bool vr_db_query_params(vr_db_pool *pool, const char *sql,
                         int parameter_count, const char *const values[],
                         vr_db_result **result, vr_error *error);
+/* Opt in for stable, repeatable reads only. Same text bindings and ownership;
+ * cache misses may use PQexecParams. Reserve vr_read_* statement names. */
+bool vr_db_query_prepared(vr_db_pool *pool, const char *sql,
+                          int parameter_count, const char *const values[],
+                          vr_db_result **result, vr_error *error);
 bool vr_db_transaction_begin(vr_db_pool *pool, vr_db_transaction **transaction,
                              vr_error *error);
 bool vr_db_transaction_begin_read_only(vr_db_pool *pool, vr_db_transaction **transaction,
@@ -35,9 +40,18 @@ bool vr_db_transaction_begin_read_only(vr_db_pool *pool, vr_db_transaction **tra
 bool vr_db_transaction_query(vr_db_transaction *transaction, const char *sql,
                              int parameter_count, const char *const values[],
                              vr_db_result **result, vr_error *error);
+/* Opt in for stable, repeatable reads only. Same text bindings and ownership;
+ * cache misses may use PQexecParams. Reserve vr_read_* statement names. */
+bool vr_db_transaction_query_prepared(vr_db_transaction *transaction, const char *sql,
+                                      int parameter_count, const char *const values[],
+                                      vr_db_result **result, vr_error *error);
 bool vr_db_transaction_commit(vr_db_transaction *transaction, vr_error *error);
 bool vr_db_transaction_rollback_checked(vr_db_transaction *transaction);
 void vr_db_transaction_rollback(vr_db_transaction *transaction);
+/* Consumes the transaction like commit. On failure, unknown=true means the
+ * caller must reconcile rather than replay. A NULL unknown ignores detail. */
+bool vr_db_transaction_commit_checked(vr_db_transaction *transaction, bool *unknown,
+                                      vr_error *error);
 void vr_db_result_free(vr_db_result *result);
 vr_db_result_kind vr_db_result_type(const vr_db_result *result);
 size_t vr_db_result_rows(const vr_db_result *result);
