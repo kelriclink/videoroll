@@ -23,6 +23,7 @@
 #include "app/bili_p2_reconcile.h"
 #include "app/bili_subtitle_reconcile.h"
 #include "app/outbox_adopt.h"
+#include "app/standalone_preflight.h"
 #include "app/render_receipt_worker.h"
 #include "app/task_ownership_audit.h"
 #include "app/worker_group.h"
@@ -90,6 +91,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s social-reconcile-worker\n", program);
     (void)printf("  %s social-reconcile-tick\n", program);
     (void)printf("  %s outbox-audit [--require-ready]\n", program);
+    (void)printf("  %s standalone-preflight [--startup]\n", program);
     (void)printf("  %s outbox-adopt --quiesced [--sau-ready]\n", program);
     (void)printf("  %s task-ownership-audit [--after <UUID>] [--limit <LIMIT>]\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
@@ -982,6 +984,22 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "contract-audit") == 0) {
         return print_contract_audit();
+    }
+    if (strcmp(argv[1], "standalone-preflight") == 0) {
+        if (argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"))) {
+            (void)printf("Usage: %s standalone-preflight [--startup]\n", argv[0]);
+            return 0;
+        }
+        if (argc != 2 && !(argc == 3 && !strcmp(argv[2], "--startup"))) {
+            (void)fprintf(stderr, "Usage: %s standalone-preflight [--startup]\n", argv[0]);
+            return 2;
+        }
+#ifdef VR_HAVE_SQLX_MANIFEST
+        return vr_standalone_preflight(argc == 3);
+#else
+        (void)fprintf(stderr, "standalone-preflight requires a full CMake build\n");
+        return 2;
+#endif
     }
     if (strcmp(argv[1], "outbox-adopt") == 0) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES

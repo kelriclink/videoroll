@@ -73,6 +73,14 @@ competing owners before selecting a role; these are not a Rust Worker replacemen
 
 With the disposable database setup below, run `videoroll-c service subtitle-service` on `127.0.0.1:18081` alongside the API. Set `INTERNAL_API_SECRET` for the service, then run `python3 backend/c/tests/subtitle_jobs.py` with that secret, the test storage root and the API test token.
 
+## Read-only standalone admission
+
+`standalone-preflight [--startup]` checks the Rust standalone deployment contract, not whether this C binary can replace every role. It requires a full CMake build, normal configuration, `VIDEOROLL_V2_STANDALONE=true` and `VIDEOROLL_V2_NATIVE_OUTBOX_ONLY=true`. No legacy forwarding, gateway or browser outbox is permitted. It neither migrates the schema nor starts a service. CMake embeds SQLx migration versions and SHA-384 checksums from the repository SQL sources. Missing, unsuccessful, changed or unknown migrations block admission before querying business tables. An unreadable or oversized ledger (>4096 rows) fails without a verdict.
+
+The default cutover check includes uncertain publications and every unresolved delivery. `--startup` instead allows quarantined native deliveries and uncertain publications during steady-state boot. Both check historical owners, workflows, operations, render executions, database collation, the absolute storage directory, internal service secret and required SAU configuration. A single repeatable-read, read-only transaction covers all database evidence. A negative report exits 1. `ready` is not a substitute for historical clone testing, exclusive queue ownership, shutdown confirmation, runtime qualification or rollback rehearsal.
+
+For synthetic PG18 validation use the same command as the offline outbox fixture below, substituting `standalone_preflight_isolated.py` for `outbox_adopt_isolated.py`.
+
 ## Offline outbox transition
 
 `outbox-audit [--require-ready]` is read-only and only needs `DATABASE_URL`. It reports delivery state, **not** safe cutover or platform success. `outbox-adopt --quiesced [--sau-ready]` is a separate **write** command; never invoked on startup. Use the full CMake build and normal backend configuration with exactly `VIDEOROLL_V2_NATIVE_OUTBOX_ONLY=true`. Disable legacy forwarding, publishing and browser outbox. Before considering adoption, rehearse on an authorized clone, back up the ledger, drain all queues, stop all old and new producers and consumers and prevent automatic restart. The flag is an operator assertion; NOWAIT locks cannot prove quiescence.

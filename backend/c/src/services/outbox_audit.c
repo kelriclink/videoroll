@@ -118,6 +118,17 @@ done:
     return success;
 }
 
+bool vr_outbox_audit_snapshot(vr_db_transaction *tx, char **json, bool *ready, vr_error *error) {
+    vr_db_result *rows = NULL;
+    if (!tx || !json || !ready) return false;
+    *json = NULL;
+    *ready = false;
+    bool ok = vr_db_transaction_query(tx, audit_sql, LEGACY_HANDLER_COUNT, legacy_handlers, &rows, error) &&
+              encode_report(rows, json, ready, error);
+    vr_db_result_free(rows);
+    return ok;
+}
+
 bool vr_outbox_audit(vr_db_pool *db, char **json, bool *ready, vr_error *error) {
     if (json) *json = NULL;
     if (ready) *ready = false;
@@ -127,17 +138,19 @@ bool vr_outbox_audit(vr_db_pool *db, char **json, bool *ready, vr_error *error) 
     }
 
     vr_db_transaction *tx = NULL;
-    vr_db_result *settings = NULL, *rows = NULL;
+    vr_db_result *settings = NULL;
     if (!vr_db_transaction_begin_read_only(db, &tx, error)) return false;
     const bool configured = vr_db_transaction_query(tx,
-        "SELECT set_config('statement_timeout','3s',true),set_config('lock_timeout','500ms',true)",
+        "SELECT set_config('row_security','off',true),set_config('statement_timeout','3s',true),set_config('lock_timeout','500ms',true)",
         0, NULL, &settings, error);
     vr_db_result_free(settings);
-    const bool queried = configured && vr_db_transaction_query(tx, audit_sql, LEGACY_HANDLER_COUNT,
-                                                               legacy_handlers, &rows, error);
-    const bool closed = vr_db_transaction_rollback_checked(tx);
-    if (queried && !closed) vr_error_set(error, VR_ERROR_INTERNAL, "unable to end read-only outbox audit transaction");
-    const bool success = queried && closed && encode_report(rows, json, ready, error);
-    vr_db_result_free(rows);
-    return success;
+    const bool queried = configured && vr_outbox_audit_snapshot(tx, json, ready, error);
+    if (!vr_db_transaction_rollback_checked(tx)) {
+        free(*json);
+        *json = NULL;
+        *ready = false;
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to end read-only outbox audit transaction");
+        return false;
+    }
+    return queried;
 }
