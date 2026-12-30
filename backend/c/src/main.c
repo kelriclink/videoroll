@@ -18,6 +18,7 @@
 #include "videoroll/storage_retention.h"
 #include "videoroll/youtube_sources.h"
 #include "app/abandoned_upload_gc.h"
+#include "app/bili_p2_reconcile.h"
 #include "app/render_receipt_worker.h"
 #include "app/youtube_home_worker.h"
 #endif
@@ -48,6 +49,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s api\n", program);
     (void)printf("  %s render-tick\n", program);
     (void)printf("  %s render-receipt-worker\n", program);
+    (void)printf("  %s bili-p2-reconcile-tick\n", program);
     (void)printf("  %s historical-p2-tick\n", program);
     (void)printf("  %s historical-p2-worker\n", program);
     (void)printf("  %s download-reuse TASK_ID WORKFLOW_ID\n", program);
@@ -961,6 +963,14 @@ int main(int argc, char **argv) {
         return vr_run_render_receipt_worker();
 #else
         (void)fprintf(stderr, "render-receipt-worker requires a build with backend libraries\n");
+        return 2;
+#endif
+    }
+    if (strcmp(argv[1], "bili-p2-reconcile-tick") == 0 && argc == 2) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_bili_p2_reconcile_tick();
+#else
+        (void)fprintf(stderr, "bili-p2-reconcile-tick requires a build with backend libraries\n");
         return 2;
 #endif
     }
