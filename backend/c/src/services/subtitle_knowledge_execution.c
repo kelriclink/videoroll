@@ -217,7 +217,7 @@ int vr_knowledge_rebuild_execute(vr_db_pool *db,const char *item_type,const char
     static const char sql[]=
         "WITH selected AS MATERIALIZED (SELECT id,item_type,term,translation,domain,aliases,title,content,description,"
         "last_verified_at,created_at,xmin::text AS revision FROM translation_knowledge_items "
-        "WHERE ($1::text IS NULL OR item_type=$1) AND ($2::text IS NULL OR status=$2) "
+        "WHERE native_scope IS NULL AND ($1::text IS NULL OR item_type=$1) AND ($2::text IS NULL OR status=$2) "
         "ORDER BY CASE WHEN last_verified_at IS NULL THEN 0 ELSE 1 END,last_verified_at ASC,created_at ASC,id ASC LIMIT $3::integer),"
         "proof AS (SELECT coalesce(sum(octet_length(row_to_json(selected)::text)),0)<=33554432 "
         "AND coalesce(bool_and((" PROOF("aliases") ")='ok'),true) AS ok FROM selected)"
