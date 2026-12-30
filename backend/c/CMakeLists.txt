@@ -184,6 +184,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/dubbing_status.c
         src/services/dubbing_engine_control_draft.c
         src/services/rag_subtitle.c
+        src/services/knowledge_native_embedding.c
         src/services/rag_context_fixture.c
         src/services/rag_lexical_score.c
         src/services/rag_synthetic_rank.c

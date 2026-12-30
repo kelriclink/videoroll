@@ -3,10 +3,12 @@
 #include "videoroll/rag_lexical_score.h"
 #include "videoroll/rag_synthetic_rank.h"
 
+#include "videoroll/knowledge_native_embedding.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Admission and execution use the same snapshot. No embedding, tools, original
+/* Admission and execution use the same snapshot. No tools, original
  * corpus, Index or unrecognized switches may silently degrade to lexical. */
 bool vr_rag_subtitle_supported(yyjson_val *settings,yyjson_val *rag,bool openai){
     yyjson_val *legacy=yyjson_obj_get(settings,"rag_enabled"),*enabled=yyjson_obj_get(rag,"enabled");
@@ -27,9 +29,9 @@ bool vr_rag_subtitle_supported(yyjson_val *settings,yyjson_val *rag,bool openai)
         }else if(!strcmp(k,"research_provider_id")||!strcmp(k,"research_model_id")||
                  !strcmp(k,"web_search_endpoint")||!strcmp(k,"web_search_api_key")){
             if(!yyjson_is_null(v)&&!yyjson_is_str(v))return false;
-        }else if(!strcmp(k,"research_blocking")){
+        }else if(!strcmp(k,"research_blocking")||!strcmp(k,"use_embedding")){
             if(!yyjson_is_bool(v))return false;
-        }else if(!strcmp(k,"use_embedding")||!strcmp(k,"research_enabled")||
+        }else if(!strcmp(k,"research_enabled")||
                  !strcmp(k,"wiki_enabled")||!strcmp(k,"page_text_enabled")||!strcmp(k,"learn_pending")){
             if(!yyjson_is_false(v))return false;
         }else return false;
@@ -45,7 +47,8 @@ static const char search_sql[]=
     " CASE WHEN octet_length(source_ref)<=2048 THEN source_ref END,"
     " CASE WHEN octet_length(content) BETWEEN 1 AND 20000 THEN content END,"
     " CASE WHEN octet_length(title)<=500 THEN title END,"
-    " CASE WHEN octet_length(keywords::text)<=20000 THEN keywords::text END,confidence::text"
+    " CASE WHEN octet_length(keywords::text)<=20000 THEN keywords::text END,confidence::text,"
+    " CASE WHEN embedding_model=$3 AND octet_length(embedding::text)<=131072 THEN embedding::text END"
     " FROM vr2_knowledge_items WHERE collection=$1 AND (scope='global' OR (scope='task' AND task_id=$2::uuid))"
     " AND (retain_until IS NULL OR retain_until>now()) ORDER BY updated_at DESC LIMIT 1500";
 
@@ -88,7 +91,26 @@ done:
 
 static vr_rag_context_span span(const char *s){return (vr_rag_context_span){s,s?strlen(s):0};}
 
-static bool retrieve(vr_subtitle_execution *s,const char *collection,const vr_rag_context_settings *options,
+static bool stored_vector(const char *raw,const vr_rag_rank_query *query,vr_rag_rank_row *row){
+    if(!raw)return true;
+    yyjson_doc *doc=yyjson_read(raw,strlen(raw),0);
+    yyjson_val *arr=yyjson_doc_get_root(doc),*value;
+    bool ok=true;
+    if(yyjson_arr_size(arr)==query->count){
+        double *values=malloc(query->count*sizeof(*values));
+        if(!values){ok=false;goto done;}
+        size_t i,n;
+        yyjson_arr_foreach(arr,i,n,value){
+            if(!yyjson_is_num(value)){free(values);goto done;}
+            values[i]=yyjson_get_num(value);
+        }
+        row->vector=values;row->count=query->count;row->model=query->model;
+    }
+done:
+    yyjson_doc_free(doc);return ok;
+}
+
+static bool retrieve(vr_subtitle_execution *s,yyjson_val *rag,const char *collection,const vr_rag_context_settings *options,
     const vr_rag_context_span *cues,size_t count,vr_rag_score_span query,vr_rag_context_result *out,vr_error *error){
     vr_db_result *r=NULL;
     vr_rag_rank_row *rows=NULL;
@@ -97,13 +119,30 @@ static bool retrieve(vr_subtitle_execution *s,const char *collection,const vr_ra
     vr_rag_context_hit hits[VR_RAG_RANK_MAX_RESULTS]={0};
     bool ok=false;
     if(!vr_subtitle_guard(s,error))goto done;
-    if(!vr_db_query_params(s->db,search_sql,2,(const char *const[]){collection,s->lease.task_id},&r,error)){
+    float vector[VR_RAG_RANK_MAX_DIMENSIONS];
+    if(yyjson_is_true(yyjson_obj_get(rag,"use_embedding"))){
+        const char *endpoint=getenv("VIDEOROLL_V2_EMBEDDING_ENDPOINT");
+        if(!endpoint||!*endpoint){
+            fprintf(stderr,"native RAG embedding endpoint unset; retaining lexical results task=%s\n",s->lease.task_id);
+        }else if(!vr_knowledge_native_embedding(query.data,vector,&request,vr_subtitle_guard,s,error)){
+            if(s->db_failed||s->stale||s->paused||!vr_subtitle_guard(s,error))goto done;
+            if(yyjson_is_true(yyjson_obj_get(rag,"research_blocking"))){
+                if(error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_UNAVAILABLE,"native RAG embedding unavailable");
+                goto done;
+            }
+            fprintf(stderr,"native RAG embedding unavailable; retaining lexical results task=%s\n",s->lease.task_id);
+            vr_error_clear(error);
+        }
+    }
+    if(!vr_subtitle_guard(s,error))goto done;
+    if(!vr_db_query_params(s->db,search_sql,3,(const char *const[]){collection,s->lease.task_id,request.model.data},&r,error)){
         s->db_failed=true;goto done;
     }
     size_t n=vr_db_result_rows(r);
     if(n>VR_RAG_RANK_MAX_ROWS||(n&&!(rows=calloc(n,sizeof(*rows)))))goto done;
     for(size_t i=0;i<n;i++){
-        if((i%32==0&&!vr_subtitle_guard(s,error))||!score(r,i,query,&rows[i]))goto done;
+        if((i%32==0&&!vr_subtitle_guard(s,error))||!score(r,i,query,&rows[i])||
+           (request.has_vector&&!stored_vector(vr_db_result_value(r,i,7,NULL),&request,&rows[i])))goto done;
     }
     if(vr_rag_synthetic_rank(&request,rows,n,&ranked)!=VR_RAG_RANK_OK)goto done;
     for(size_t j=0;j<ranked.count;j++){
@@ -117,6 +156,7 @@ static bool retrieve(vr_subtitle_execution *s,const char *collection,const vr_ra
     ok=vr_subtitle_guard(s,error)&&vr_rag_context_prepare(options,cues,count,(vr_rag_context_hits){0},
         (vr_rag_context_hits){0},(vr_rag_context_hits){hits,ranked.count},out);
 done:
+    if(rows)for(size_t i=0;i<vr_db_result_rows(r);++i)free((void *)rows[i].vector);
     free(rows);vr_db_result_free(r);return ok;
 }
 
@@ -152,7 +192,7 @@ bool vr_rag_subtitle_prepare(vr_subtitle_execution *s,const vr_asr_overlap_cue *
         else ok=true;
         goto done;
     }
-    ok=!len||retrieve(s,collection?collection:"translation",&options,cues,count,(vr_rag_score_span){sample,len},out,error);
+    ok=!len||retrieve(s,rag,collection?collection:"translation",&options,cues,count,(vr_rag_score_span){sample,len},out,error);
 done:
     free(sample);free(cues);yyjson_doc_free(doc);
     if(!ok&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_UNAVAILABLE,"cannot prepare native subtitle RAG evidence");
