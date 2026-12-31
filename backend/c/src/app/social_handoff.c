@@ -2,6 +2,7 @@
  * intents; neither mixed-batch dispatch nor stale/late receipt reconciliation. */
 #define _XOPEN_SOURCE 700
 #include "social_handoff.h"
+#include "../maintenance_cursor.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
@@ -44,7 +45,7 @@ static const char candidate_sql[] =
     " jsonb_build_object('platform',i.sau_platform,'task_id',i.task_id,'batch_id',NULL,"
     " 'account_id',i.sau_account_id,'video',jsonb_build_object('type','storage','key',i.sau_video_key),"
     " 'cover',CASE WHEN i.sau_cover_key IS NOT NULL THEN jsonb_build_object('type','storage','key',i.sau_cover_key) END,"
-    " 'meta',i.request_json,'platform_options',i.sau_platform_options,'force_retry',false)"
+    " 'meta',i.request_json,'platform_options',i.sau_platform_options,'force_retry',false),i.created_at::text"
     " FROM operation_inbox i JOIN app_settings s ON " ENABLED ELIGIBLE
     " WHERE " OWNER " AND " UNPAUSED " AND " SINGLE
     " AND i.status='queued' AND i.sau_job_id IS NULL AND i.sau_dispatched_at IS NULL"
@@ -59,7 +60,8 @@ static const char candidate_sql[] =
     " AND isfinite(i.created_at) AND isfinite(i.updated_at)"
     " AND extract(year FROM i.created_at AT TIME ZONE 'UTC') BETWEEN 1 AND 9999"
     " AND extract(year FROM i.updated_at AT TIME ZONE 'UTC') BETWEEN 1 AND 9999"
-    " ORDER BY i.created_at,i.id LIMIT 8 FOR UPDATE OF i SKIP LOCKED";
+    " AND ($1::timestamptz IS NULL OR (i.created_at,i.id)>($1::timestamptz,$2::uuid))"
+    " ORDER BY i.created_at,i.id LIMIT 9 FOR UPDATE OF i SKIP LOCKED";
 
 /* Acquire the scheduler fence only after hashing. Check pause in a separate
  * statement (fresh snapshot) while owning the fence, as in queue_paused_tx. */
@@ -292,19 +294,26 @@ vr_social_handoff_result vr_social_handoff_tick(vr_db_pool *pool, const vr_confi
     vr_social_handoff_result result=VR_HANDOFF_HELD;
     vr_db_transaction *tx=NULL;
     vr_db_result *row=NULL,*claim=NULL,*lock=NULL;
+    vr_scan_cursor cursor={.key="maintenance.cursor.sau_handoff"};
+    size_t checked=0;
+    bool scanned=false;
     vr_error error={0};
     char *reply=NULL;
     yyjson_doc *doc=NULL;
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC,&now) || !begin(pool,&tx,&error)) goto done;
-    if (!vr_db_transaction_query(tx,candidate_sql,0,NULL,&row,&error)) goto done;
+    const char *scan_args[2]={0};
+    if (!vr_scan_page(tx,&cursor,candidate_sql,0,scan_args,&row,&error)) goto done;
+    scanned=true;
     if (!vr_db_result_rows(row)) { result=VR_HANDOFF_IDLE; goto done; }
     const char *intent=NULL,*task=NULL,*account=NULL,*platform=NULL,*body=NULL,*path=NULL;
     media video={0},cover={0};
-    /* Bounded lookahead lets a corrupt digest or missing file stay queued
-     * without permanently blocking the very next eligible job. */
+    /* Persist discovery across ticks and one-shot processes. The ninth row is
+     * lookahead only. Advance over each attempted row, even when its hash uses
+     * the entire budget; otherwise one slow file can pin every later page. */
     time_t deadline=now.tv_sec+30;
-    for (size_t i=0; i<vr_db_result_rows(row) && within_budget(&deadline,&error); ++i) {
+    for (size_t i=0; i<vr_db_result_rows(row) && i<8 && within_budget(&deadline,&error); ++i) {
+        checked=i+1;
         intent=vr_db_result_value(row,i,0,NULL);
         task=vr_db_result_value(row,i,1,NULL);
         account=vr_db_result_value(row,i,2,NULL);
@@ -344,7 +353,16 @@ vr_social_handoff_result vr_social_handoff_tick(vr_db_pool *pool, const vr_confi
         value=(receipt){.state="unknown"};
     result=finish(pool,intent,version,value,&error);
 done:
-    if (tx && !vr_db_transaction_rollback_checked(tx)) result=VR_HANDOFF_UNRESOLVED;
+    if (tx && !vr_db_transaction_rollback_checked(tx)) {
+        result=VR_HANDOFF_UNRESOLVED;
+        scanned=false;
+    }
+    /* Release all media/intent locks before the hint's short CAS transaction.
+     * The hint is never admission evidence: candidate/claim fences still run
+     * under row locks on every visit, including after wraparound. */
+    if (scanned && (checked || !vr_db_result_rows(row)))
+        (void)vr_scan_advance(&cursor,pool,row,checked,9,0,&error);
+    vr_db_result_free(cursor.prior);
     vr_db_result_free(row);
     vr_db_result_free(claim);
     vr_db_result_free(lock);

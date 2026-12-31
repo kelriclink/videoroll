@@ -87,8 +87,9 @@ def exercise(db, binary):
           ('workflow.global_pause','{"paused":false}',1)
         ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json;""")
 
-    def run(data=b"", status=200, mode="post", gate="true", code=0, failed_commit=False):
+    def run(data=b"", status=200, mode="post", gate="true", code=0, failed_commit=False, extra_env=None):
         env = dict(db.env, VR_HANDOFF_FIXTURE_MARKER=db.label)
+        env.update(extra_env or {})
         if gate is not None:
             env[GATE] = gate
         result = subprocess.run([binary, mode, str(status)], cwd=db.root, env=env, input=data,
@@ -230,6 +231,48 @@ def exercise(db, binary):
     assert snapshot(db)[0] == "published"
     assert db.sql("SELECT count(*) FROM vr2_social_publish_intents WHERE state='queued' AND dispatched_at IS NULL") == "2"
     print("PASS bounded lookahead past corrupt media and invalid fingerprint", flush=True)
+
+    # Every invocation starts a new process: an in-memory offset cannot pass.
+    db.sql("DELETE FROM operation_inbox WHERE status='queued'; DELETE FROM app_settings WHERE key='maintenance.cursor.sau_handoff'")
+    missing = []
+    for _ in range(8):
+        file, _ = seed(db, cover=False)
+        file.unlink()
+        missing.append((file, db.sql('SELECT intent FROM fixture')))
+    seed(db, cover=False)
+    healthy_id = db.sql('SELECT intent FROM fixture')
+    db.sql(f"UPDATE operation_inbox SET created_at='2000-01-01' WHERE status='queued' AND id<>'{healthy_id}';"
+           f"UPDATE operation_inbox SET created_at='2001-01-01' WHERE id='{healthy_id}'")
+    assert run() == 'held 0'
+    assert db.sql("SELECT count(*) FROM app_settings WHERE key='maintenance.cursor.sau_handoff'") == '1'
+    assert run(wire({**receipt, 'job_id': str(uuid4())}).encode()) == 'recorded 1'
+    assert snapshot(db)[0] == 'published'
+    assert db.sql("SELECT count(*) FROM app_settings WHERE key='maintenance.cursor.sau_handoff'") == '0'
+    file, recovered = missing[0]
+    file.write_bytes(b'video_final')
+    # Restore the exact wire body for the recovered intent (including its key/account).
+    db.sql(f"UPDATE fixture SET intent='{recovered}',expected=(SELECT jsonb_build_object('platform',sau_platform,'task_id',task_id,"
+           "'account_id',sau_account_id,'video',jsonb_build_object('type','storage','key',sau_video_key),"
+           "'cover',NULL,'batch_id',NULL,'meta',request_json,'platform_options',sau_platform_options,'force_retry',false)"
+           f" FROM operation_inbox WHERE id='{recovered}')")
+    assert run(wire({**receipt, 'job_id': str(uuid4())}).encode()) == 'recorded 1'
+    assert snapshot(db)[0] == 'published'
+    print('PASS eight missing files do not starve the ninth; timestamp/UUID cursor persists and wraps to recovered media', flush=True)
+
+    db.sql("DELETE FROM operation_inbox WHERE status='queued'; DELETE FROM app_settings WHERE key='maintenance.cursor.sau_handoff'")
+    slow, _ = seed(db, cover=False)
+    slow_id = db.sql('SELECT intent FROM fixture')
+    seed(db, cover=False)
+    db.sql(f"UPDATE operation_inbox SET created_at='2000-01-01' WHERE id='{slow_id}'")
+    shim = db.root / 'slow.so'
+    subprocess.run(['cc', '-shared', '-fPIC', str(Path(__file__).with_name('slow_read.c')),
+                    '-ldl', '-o', str(shim)], check=True)
+    assert run(extra_env={'LD_PRELOAD': str(shim), 'VR_SLOW_TARGET': str(slow)}) == 'held 0'
+    assert json.loads(db.sql("SELECT value_json FROM app_settings WHERE key='maintenance.cursor.sau_handoff'"))['id'] == slow_id
+    assert run(wire({**receipt, 'job_id': str(uuid4())}).encode()) == 'recorded 1'
+    assert snapshot(db)[0] == 'published'
+    assert db.sql(f"SELECT status,attempt_count,sau_dispatched_at IS NULL FROM operation_inbox WHERE id='{slow_id}'") == 'queued|1|t'
+    print('PASS first hash exhausts shared budget; only checked row advances and next process dispatches healthy media', flush=True)
 
 
 if __name__ == "__main__":
