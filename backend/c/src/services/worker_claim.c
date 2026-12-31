@@ -8,10 +8,12 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static const char empty_claim[] =
@@ -63,63 +65,6 @@ static bool copy_column(const vr_db_result *row, size_t column,
     copy[*length] = '\0';
     *output = copy;
     return true;
-}
-
-static bool copy_optional_column(const vr_db_result *row, size_t column,
-                                 char **output, size_t *length, vr_error *error) {
-    if (row == NULL || output == NULL || length == NULL ||
-        vr_db_result_rows(row) != 1U) return false;
-    if (vr_db_result_is_null(row, 0U, column)) {
-        *output = NULL;
-        *length = 0U;
-        return true;
-    }
-    return copy_column(row, column, output, length, error);
-}
-
-static bool asset_digest_matches(vr_db_transaction *tx, const char *storage_root,
-                                 const char *task_id, const char *kind,
-                                 const char *storage_key, vr_error *error) {
-    static const char query[] =
-        "SELECT sha256,size_bytes::text FROM assets WHERE task_id=$1::uuid "
-        "AND kind::text=$2 AND storage_key=$3 ORDER BY created_at DESC,id DESC LIMIT 1";
-    vr_db_result *row = NULL;
-    const char *recorded_sha;
-    const char *recorded_size;
-    size_t sha_length, size_length;
-    char actual_sha[65];
-    uint64_t actual_size;
-    char *end = NULL;
-    unsigned long long parsed_size;
-    bool okay = false;
-    if (!vr_db_transaction_query(tx, query, 3,
-            (const char *const[]){task_id, kind, storage_key}, &row, error)) goto done;
-    if (vr_db_result_rows(row) != 1U || vr_db_result_is_null(row, 0U, 0U) ||
-        vr_db_result_is_null(row, 0U, 1U)) {
-        vr_error_set(error, VR_ERROR_CONFLICT,
-                     "render subtitle receipt has no recorded digest");
-        goto done;
-    }
-    recorded_sha = vr_db_result_value(row, 0U, 0U, &sha_length);
-    recorded_size = vr_db_result_value(row, 0U, 1U, &size_length);
-    if (recorded_sha == NULL || sha_length != 64U || recorded_size == NULL) {
-        vr_error_set(error, VR_ERROR_CONFLICT,
-                     "render subtitle receipt digest is invalid");
-        goto done;
-    }
-    errno = 0;
-    parsed_size = strtoull(recorded_size, &end, 10);
-    if (errno != 0 || end != recorded_size + size_length || parsed_size == 0ULL ||
-        !vr_storage_file_sha256(storage_root, storage_key, actual_sha, &actual_size, error) ||
-        actual_size != (uint64_t)parsed_size || memcmp(recorded_sha, actual_sha, 64U) != 0) {
-        vr_error_set(error, VR_ERROR_CONFLICT,
-                     "render subtitle receipt differs from its recorded digest or size");
-        goto done;
-    }
-    okay = true;
-done:
-    vr_db_result_free(row);
-    return okay;
 }
 
 static bool uuid_text(const char *value, size_t length) {
@@ -724,9 +669,148 @@ done:
     return okay;
 }
 
-int vr_worker_claim(vr_db_pool *db, const char *storage_root,
-                    const char *worker_id, const char *authorization,
-                    const char *body, size_t body_length, char **response) {
+/* A spec snapshot contains one row per required digest (or a single row
+ * with NULL proof fields). Keep the DB result, not a connection or any
+ * scheduler lock, while validating the files. */
+enum { SPEC_JSON, SPEC_MODE, SPEC_JOB, PROOF_KEY, PROOF_SHA, PROOF_SIZE, PROOF_ID, SPEC_COLS };
+
+static bool same_result(const vr_db_result *a, const vr_db_result *b, size_t columns) {
+    if (vr_db_result_rows(a) != vr_db_result_rows(b)) return false;
+    for (size_t i = 0; i < vr_db_result_rows(a); ++i) {
+        for (size_t j = 0; j < columns; ++j) {
+            const char *x = vr_db_result_value(a, i, j, NULL);
+            const char *y = vr_db_result_value(b, i, j, NULL);
+            if (x != y && (!x || !y || strcmp(x, y))) return false;
+        }
+    }
+    return true;
+}
+
+/* Missing/invalid input consumes a bounded preparation attempt. A genuine
+ * I/O failure (including EMFILE) must not consume a remote attempt. */
+static int inspect_file(const char *root, const char *key, bool hash,
+                        uint64_t *size, char digest[65], vr_error *error) {
+    int fd = vr_storage_open_file(root, key, size, error);
+    if (fd < 0) return error->code == VR_ERROR_NOT_FOUND || error->code == VR_ERROR_INVALID_ARGUMENT ||
+                       (error->code == VR_ERROR_INTERNAL && !error->system_errno) ? 409 : 500;
+    int code = 200;
+    if (hash) {
+        struct stat before, after;
+        uint64_t hashed;
+        if (fstat(fd, &before) || !vr_storage_fd_sha256(fd, digest, &hashed, error)) {
+            code = 500;
+        } else {
+            /* Catch replacement or in-place edits during a long read. */
+            uint64_t current;
+            int check = vr_storage_open_file(root, key, &current, error);
+            if (check < 0 || fstat(check, &after) || current != *size || hashed != *size ||
+                before.st_dev != after.st_dev || before.st_ino != after.st_ino ||
+                before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
+                before.st_ctim.tv_nsec != after.st_ctim.tv_nsec) code = 500;
+            if (check >= 0) (void)close(check);
+        }
+    }
+    (void)close(fd);
+    return code;
+}
+
+static int prepare_spec(const vr_db_result *snapshot, const char *root, bool p2,
+                        char **prepared, vr_error *error) {
+    size_t length = 0;
+    const char *raw = vr_db_result_value(snapshot, 0, SPEC_JSON, &length);
+    vr_json_document *doc = NULL;
+    int code = 409;
+    if (!raw || !vr_json_parse(raw, length, 4U * 1024U * 1024U, &doc, error))
+        return error->code == VR_ERROR_OUT_OF_MEMORY ? 500 : 409;
+    if (p2) {
+        const char *job = vr_db_result_value(snapshot, 0, SPEC_JOB, &length);
+        if (uuid_text(job, length) && pinned_spec_valid(doc, job, length)) code = 200;
+        goto done;
+    }
+    size_t count;
+    if (!normal_spec_valid(doc) || !vr_json_object_array_size(doc, "artifacts", &count) ||
+        count == 0 || count > 3) goto done;
+    for (size_t i = 0; i < vr_db_result_rows(snapshot); ++i) {
+        const char *key = vr_db_result_value(snapshot, i, PROOF_KEY, NULL);
+        if (!key) continue;
+        const char *sha = vr_db_result_value(snapshot, i, PROOF_SHA, NULL);
+        const char *size = vr_db_result_value(snapshot, i, PROOF_SIZE, NULL);
+        if (!sha || strlen(sha) != 64 || !size) goto done;
+        char *end, actual[65];
+        errno = 0;
+        unsigned long long expected = strtoull(size, &end, 10);
+        if (errno || *end || !expected || expected > INT64_MAX) goto done;
+        uint64_t bytes;
+        int rc = inspect_file(root, key, true, &bytes, actual, error);
+        if (rc != 200) { code = rc; goto done; }
+        if (bytes != expected || strcmp(sha, actual)) goto done;
+    }
+    vr_json_value artifacts = vr_json_object_get_value(doc, vr_json_root_value(doc), "artifacts");
+    uint64_t sizes[3];
+    char hashes[3][65];
+    for (size_t i = 0; i < count; ++i) {
+        vr_json_value artifact = vr_json_array_get_value(doc, artifacts, i);
+        const char *key, *sha;
+        size_t n;
+        if (!vr_json_value_is_string(doc, vr_json_object_get_value(doc, artifact, "storage_key"),
+                                     &key, &n) || memchr(key, '\0', n)) goto done;
+        bool saved = vr_json_value_is_string(doc, vr_json_object_get_value(doc, artifact, "sha256"),
+                                             &sha, &n) && n == 64;
+        int rc = inspect_file(root, key, !saved, &sizes[i], hashes[i], error);
+        if (rc != 200) { code = rc; goto done; }
+        if (sizes[i] > INT64_MAX) goto done;
+        if (saved) memcpy(hashes[i], sha, 64);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!vr_json_object_array_object_set_i64(doc, "artifacts", i, "size_bytes", (int64_t)sizes[i], error) ||
+            !vr_json_object_array_object_set_string(doc, "artifacts", i, "sha256", hashes[i], 64, error)) {
+            code = 500; goto done;
+        }
+    }
+    code = vr_json_write(doc, prepared, &length, error) ? 200 : 500;
+done:
+    vr_json_document_free(doc);
+    return code;
+}
+
+/* Avoid filling the local executor with redundant reads of a single slow
+ * video. This short list only hints which IDs to skip; the DB recheck is
+ * authoritative even when another API process inspects the same row. */
+struct inspection {
+    vr_db_pool *db;
+    const char *id;
+    struct inspection *next;
+};
+static pthread_mutex_t inspections_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct inspection *inspections;
+
+static bool start_inspection(struct inspection *item) {
+    pthread_mutex_lock(&inspections_lock);
+    for (struct inspection *p = inspections; p; p = p->next) {
+        if (p->db == item->db && !strcmp(p->id, item->id)) {
+            pthread_mutex_unlock(&inspections_lock);
+            return false;
+        }
+    }
+    item->next = inspections;
+    inspections = item;
+    pthread_mutex_unlock(&inspections_lock);
+    return true;
+}
+
+static void end_inspection(struct inspection *item) {
+    pthread_mutex_lock(&inspections_lock);
+    struct inspection **p = &inspections;
+    while (*p && *p != item) p = &(*p)->next;
+    if (*p) *p = item->next;
+    pthread_mutex_unlock(&inspections_lock);
+}
+
+/* Both passes take locks in the same order. Check the worker, pause,
+ * capacity and current candidate again before committing either outcome. */
+static int pick(vr_db_pool *db, vr_db_transaction **tx, const char *worker_id,
+                const char *auth_hash, const vr_json_document *request,
+                const char *skip, vr_db_result **selection, vr_error *error) {
     static const char lock_query[] =
         "SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))";
     static const char worker_query[] =
@@ -735,30 +819,68 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         "FROM vr2_render_workers WHERE id=$1::uuid AND enabled AND credential_hash=$2 "
         "AND runtime_engine='rust-v2' FOR UPDATE";
     static const char picker[] =
-        "SELECT r.id::text,r.mode FROM vr2_render_executions r "
+        "SELECT r.id::text,r.mode,r.xmin::text FROM render_executions r "
         "JOIN vr2_jobs j ON j.id=r.job_id JOIN vr2_workflows w ON w.id=r.workflow_id "
         "JOIN tasks t ON t.id=r.task_id WHERE w.state='running' AND j.state='awaiting' "
         "AND j.external_ticket=r.id::text AND j.task_id=r.task_id "
         "AND j.workflow_id=r.workflow_id AND w.task_id=r.task_id "
         "AND w.current_stage=j.stage AND t.runtime_owner='rust' "
         "AND upper(t.status::text) NOT IN ('CANCELED','FAILED') "
+        "AND r.runtime_engine='rust-v2' AND r.id<>ALL($2::uuid[]) "
         "AND r.attempt<5 AND r.uploaded_asset_id IS NULL "
-        "AND (r.state='queued' OR (r.state IN ('running','uploading') AND r.lease_until<now())) "
+        "AND ((r.state='queued' AND (r.lease_until IS NULL OR r.lease_until<now())) "
+        "OR (r.state IN ('running','uploading') AND r.lease_until<now())) "
         "AND ((j.stage='render' AND r.mode<>'dub_burn_in') "
         "OR (j.stage='dubbing' AND r.mode='dub_burn_in' AND $1::bool)) "
-        "ORDER BY t.priority DESC,r.created_at FOR UPDATE OF r SKIP LOCKED LIMIT 1";
+        "ORDER BY t.priority DESC,r.created_at,r.id FOR UPDATE OF r SKIP LOCKED LIMIT 1";
+    vr_db_result *row = NULL;
+    int code = 500;
+    if (!vr_db_transaction_begin(db, tx, error) ||
+        !vr_db_transaction_query(*tx, lock_query, 0, NULL, &row, error)) goto done;
+    vr_db_result_free(row); row = NULL;
+    if (!vr_db_transaction_query(*tx, worker_query, 2,
+            (const char *const[]){worker_id, auth_hash}, &row, error)) goto done;
+    if (vr_db_result_rows(row) != 1U) { code = 401; goto done; }
+    bool draining = strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") == 0;
+    const char *status = vr_db_result_value(row, 0U, 1U, NULL);
+    bool stale = strcmp(vr_db_result_value(row, 0U, 2U, NULL), "t") == 0;
+    int max_concurrency = atoi(vr_db_result_value(row, 0U, 3U, NULL));
+    bool dub_capability = strcmp(vr_db_result_value(row, 0U, 4U, NULL), "t") == 0;
+    int validation = check_request(request);
+    if (validation == 204) { code = 204; goto done; }
+    if (validation != 200) { code = validation; goto done; }
+    if (draining || stale || strcmp(status, "paused") == 0 || strcmp(status, "draining") == 0)
+        { code = 204; goto done; }
+    vr_db_result_free(row); row = NULL;
+    if (!vr_db_transaction_query(*tx,
+            "SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb FROM app_settings "
+            "WHERE key='workflow.global_pause'),false),"
+            "(SELECT count(*) FROM vr2_render_executions WHERE worker_id=$1::uuid "
+            "AND state IN ('running','uploading','canceled','paused') AND lease_until>now())::text",
+            1, (const char *const[]){worker_id}, &row, error)) goto done;
+    if (strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") == 0 ||
+        atoi(vr_db_result_value(row, 0U, 1U, NULL)) >= max_concurrency) { code = 204; goto done; }
+    vr_db_result_free(row); row = NULL;
+    if (!vr_db_transaction_query(*tx, picker, 2,
+            (const char *const[]){dub_capability ? "true" : "false", skip}, selection, error)) goto done;
+    code = vr_db_result_rows(*selection) ? 200 : 204;
+done:
+    vr_db_result_free(row);
+    return code;
+}
+
+int vr_worker_claim(vr_db_pool *db, const char *storage_root,
+                    const char *worker_id, const char *authorization,
+                    const char *body, size_t body_length, char **response) {
     static const char claim_p2[] =
-        "UPDATE vr2_render_executions SET worker_id=$1::uuid,fence_token=$2,"
-        "attempt=attempt+1,state='running',progress=0,lease_until=now()+interval '240 seconds',"
-        "updated_at=now() WHERE id=$3::uuid AND attempt<5 AND (state='queued' OR "
-        "(state IN ('running','uploading') AND lease_until<now())) "
-        "RETURNING id::text,worker_id::text,job_id::text,attempt,fence_token,state,progress,lease_until::text,render_spec::text,task_id::text";
+        "SELECT render_spec::text,mode,job_id::text,NULL,NULL,NULL,NULL "
+        "FROM vr2_render_executions WHERE id=$1::uuid";
     static const char claim_normal_prefix[] =
         "WITH c AS (SELECT e.*,w.configuration AS cfg,COALESCE(a.value_json,'{}'::jsonb) AS saved,"
         "COALESCE((w.configuration->'standalone_subtitle_runtime_profile'='true'::jsonb "
         "OR w.configuration->'legacy_auto_runtime_profile'='true'::jsonb),false) AS runtime_profile "
         "FROM vr2_render_executions e JOIN vr2_workflows w ON w.id=e.workflow_id "
-        "LEFT JOIN app_settings a ON a.key='subtitle.auto_profile' WHERE e.id=$3::uuid), "
+        "LEFT JOIN app_settings a ON a.key='subtitle.auto_profile' WHERE e.id=$1::uuid), "
         "p0 AS (SELECT c.*,COALESCE((jsonb_typeof(saved->'video_crf')='number' AND "
         "((saved->>'video_crf') !~ '^-?[0-9]+$' OR (saved->>'video_crf')::numeric < -9223372036854775808 "
         "OR (saved->>'video_crf')::numeric > 9223372036854775807)) OR "
@@ -853,12 +975,16 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         "'download_url','/render-workers/v1/executions/'||chosen.id::text||'/artifacts/'||v.role) ORDER BY v.ordinality),'[]'::jsonb) "
         "FROM (VALUES (1,'input',source_key),(2,'ass',CASE WHEN render_mode='burn_in' THEN ass_key END),(3,'srt',CASE WHEN render_mode='soft_sub' THEN srt_key END)) v(ordinality,role,key) "
         "LEFT JOIN LATERAL (SELECT size_bytes,sha256 FROM assets WHERE task_id=chosen.task_id AND storage_key=v.key ORDER BY created_at DESC,id DESC LIMIT 1) a ON true WHERE v.key IS NOT NULL)) AS spec "
-        "FROM chosen), ";
-    static const char claim_normal_lease[] =
-        "leased AS (UPDATE vr2_render_executions e SET worker_id=$1::uuid,fence_token=$2,attempt=e.attempt+1,"
-        "state='running',progress=0,lease_until=now()+interval '240 seconds',"
-        "mode=specs.render_mode,render_spec=specs.spec,updated_at=now() FROM specs "
-        "WHERE e.id=specs.id AND specs.source_key IS NOT NULL AND specs.receipt_valid "
+        "FROM chosen) ";
+    static const char claim_normal_proofs[] =
+        "SELECT specs.spec::text,specs.render_mode,specs.job_id::text,k.key,a.sha256,a.size_bytes::text,a.id::text "
+        "FROM specs LEFT JOIN LATERAL (VALUES "
+        "(1,'video_raw',CASE WHEN specs.cfg ? 'subtitle_resume_plan' OR specs.cfg ? 'after_render_publish' THEN specs.source_key END),"
+        "(2,'subtitle_ass',specs.receipt_ass),(3,'subtitle_srt',specs.receipt_srt),"
+        "(4,'subtitle_ass',COALESCE(specs.prepared_ass,specs.old_prepared_ass))) k(ord,kind,key) ON k.key IS NOT NULL "
+        "LEFT JOIN LATERAL (SELECT id,sha256,size_bytes FROM assets WHERE task_id=specs.task_id "
+        "AND kind::text=k.kind AND storage_key=k.key ORDER BY created_at DESC,id DESC LIMIT 1) a ON true "
+        "WHERE specs.source_key IS NOT NULL AND specs.receipt_valid "
         "AND jsonb_typeof(specs.render_profile->'burn_in')='boolean' AND jsonb_typeof(specs.render_profile->'soft_sub')='boolean' "
         "AND jsonb_typeof(specs.render_profile->'video_codec')='string' AND jsonb_typeof(specs.render_profile->'use_intel_gpu')='boolean' "
         "AND jsonb_typeof(specs.render_profile->'ass_style')='string' "
@@ -886,24 +1012,32 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         "specs.cfg->'subtitle_resume_plan'->'video'->>'sha256' ELSE true END "
         "AND (specs.ass_key IS NULL OR EXISTS(SELECT 1 FROM assets WHERE task_id=specs.task_id AND storage_key=specs.ass_key)) "
         "AND (specs.srt_key IS NULL OR EXISTS(SELECT 1 FROM assets WHERE task_id=specs.task_id AND storage_key=specs.srt_key)) "
-        "RETURNING e.id::text,e.worker_id::text,e.job_id::text,e.attempt,e.fence_token,e.state,e.progress,e.lease_until::text,e.render_spec::text,specs.receipt_ass,specs.receipt_srt,(specs.cfg ? 'subtitle_resume_plan' OR specs.cfg ? 'after_render_publish')) "
-        "SELECT * FROM leased";
-    static const char update_spec[] =
-        "UPDATE vr2_render_executions SET render_spec=$1::jsonb,updated_at=now() "
-        "WHERE id=$2::uuid AND worker_id=$3::uuid AND fence_token=$4 AND state='running' "
-        "AND lease_until>clock_timestamp()";
+        "ORDER BY k.ord";
+    static const char lease[] =
+        "UPDATE vr2_render_executions SET worker_id=$1::uuid,fence_token=$2,attempt=attempt+1,"
+        "state='running',progress=0,lease_until=clock_timestamp()+interval '240 seconds',"
+        "mode=$4,render_spec=COALESCE($5::jsonb,render_spec),last_error=NULL,updated_at=clock_timestamp() "
+        "WHERE id=$3::uuid";
+    /* A queued delay has no worker or live fence and consumes no slot. After
+     * five bad preparations render_recovery owns the terminal transition. */
+    static const char defer_invalid[] =
+        "UPDATE vr2_render_executions SET worker_id=NULL,fence_token=NULL,attempt=attempt+1,"
+        "state='queued',progress=0,lease_until=clock_timestamp()+interval '30 seconds',"
+        "last_error='invalid remote render specification or input',updated_at=clock_timestamp() "
+        "WHERE id=$1::uuid";
     vr_json_document *request = NULL;
     vr_db_transaction *tx = NULL;
     vr_db_result *row = NULL;
     vr_error error;
     char auth_hash[65] = {0}, fence[65] = {0};
-    char *receipt_ass_key = NULL, *receipt_srt_key = NULL;
+    vr_db_result *candidate = NULL, *snapshot = NULL, *confirmed = NULL;
+    char *prepared = NULL;
     unsigned char digest[32] = {0};
     size_t response_length = 0U;
     int code = 500;
     char claim_normal[sizeof(claim_normal_prefix) + sizeof(claim_normal_profile) +
                       sizeof(claim_normal_resume) + sizeof(claim_normal_keys) +
-                      sizeof(claim_normal_suffix) + sizeof(claim_normal_lease) - 5U];
+                      sizeof(claim_normal_suffix) + sizeof(claim_normal_proofs) - 5U];
     size_t claim_normal_offset = 0U;
     memcpy(claim_normal, claim_normal_prefix, sizeof(claim_normal_prefix) - 1U);
     claim_normal_offset = sizeof(claim_normal_prefix) - 1U;
@@ -919,8 +1053,8 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
     memcpy(claim_normal + claim_normal_offset, claim_normal_suffix,
            sizeof(claim_normal_suffix) - 1U);
     claim_normal_offset += sizeof(claim_normal_suffix) - 1U;
-    memcpy(claim_normal + claim_normal_offset, claim_normal_lease,
-           sizeof(claim_normal_lease));
+    memcpy(claim_normal + claim_normal_offset, claim_normal_proofs,
+           sizeof(claim_normal_proofs));
     vr_error_clear(&error);
     if (response == NULL) return 422;
     *response = NULL;
@@ -941,225 +1075,87 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
     if (!vr_crypto_sha256((const unsigned char *)authorization + 7U, 64U, digest)) goto done;
     hex_bytes(digest, sizeof(digest), auth_hash);
     vr_crypto_clear(digest, sizeof(digest));
-    if (!vr_db_transaction_begin(db, &tx, &error) ||
-        !vr_db_transaction_query(tx, lock_query, 0, NULL, &row, &error)) goto done;
-    vr_db_result_free(row); row = NULL;
-    if (!vr_db_transaction_query(tx, worker_query, 2,
-            (const char *const[]){worker_id, auth_hash}, &row, &error)) goto done;
-    if (vr_db_result_rows(row) != 1U) { code = 401; goto done; }
-    bool draining = strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") == 0;
-    const char *status = vr_db_result_value(row, 0U, 1U, NULL);
-    bool stale = strcmp(vr_db_result_value(row, 0U, 2U, NULL), "t") == 0;
-    int max_concurrency = atoi(vr_db_result_value(row, 0U, 3U, NULL));
-    bool dub_capability = strcmp(vr_db_result_value(row, 0U, 4U, NULL), "t") == 0;
-    int validation = check_request(request);
-    if (validation == 204) goto no_work;
-    if (validation != 200) { code = validation; goto done; }
-    if (draining || stale || strcmp(status, "paused") == 0 || strcmp(status, "draining") == 0)
-        goto no_work;
-    vr_db_result_free(row); row = NULL;
-    if (!vr_db_transaction_query(tx,
-            "SELECT COALESCE((SELECT value_json->'paused'='true'::jsonb FROM app_settings "
-            "WHERE key='workflow.global_pause'),false),"
-            "(SELECT count(*) FROM vr2_render_executions WHERE worker_id=$1::uuid "
-            "AND state IN ('running','uploading','canceled','paused') AND lease_until>now())::text",
-            1, (const char *const[]){worker_id}, &row, &error)) goto done;
-    if (strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") == 0 ||
-        atoi(vr_db_result_value(row, 0U, 1U, NULL)) >= max_concurrency) goto no_work;
-    vr_db_result_free(row); row = NULL;
-    if (!vr_db_transaction_query(tx, picker, 1,
-            (const char *const[]){dub_capability ? "true" : "false"}, &row, &error))
-        goto done;
-    if (vr_db_result_rows(row) == 0U) goto no_work;
-    size_t id_length = 0U;
-    const char *chosen_id = vr_db_result_value(row, 0U, 0U, &id_length);
-    const char *mode = vr_db_result_value(row, 0U, 1U, NULL);
-    if (chosen_id == NULL || id_length != 36U || mode == NULL) { code = 409; goto done; }
-    char execution_id[37];
-    memcpy(execution_id, chosen_id, 36U);
-    execution_id[36] = '\0';
-    bool p2 = strcmp(mode, "dub_burn_in") == 0;
-    vr_db_result_free(row); row = NULL;
-    code = 500;
-    if (!make_fence(fence)) goto done;
-    const char *parameters[] = {worker_id, fence, execution_id};
-    if (!vr_db_transaction_query(tx, p2 ? claim_p2 : claim_normal, 3,
-                                  parameters, &row, &error)) goto done;
-    if (vr_db_result_rows(row) != 1U) { code = 409; goto done; }
-    size_t spec_length = 0U;
-    char *spec_json = NULL;
-    if (!copy_column(row, 8U, &spec_json, &spec_length, &error)) goto done;
-    if (p2) {
-        size_t job_id_length = 0U;
-        const char *job_id = vr_db_result_value(row, 0U, 2U, &job_id_length);
-        vr_json_document *pinned = NULL;
-        bool valid = job_id != NULL && uuid_text(job_id, job_id_length) &&
-            vr_json_parse(spec_json, spec_length, 4U * 1024U * 1024U, &pinned, &error) &&
-            pinned_spec_valid(pinned, job_id, job_id_length);
-        free(spec_json);
-        vr_json_document_free(pinned);
+    enum { MAX_PICKS = 8 };
+    char skip[3 + MAX_PICKS * 37] = "{}";
+    int rejected = 0;
+    for (int pass = 0; pass < MAX_PICKS; ++pass) {
+        vr_db_result_free(candidate); candidate = NULL;
+        vr_db_result_free(snapshot); snapshot = NULL;
+        vr_db_result_free(confirmed); confirmed = NULL;
         vr_db_result_free(row); row = NULL;
-        if (!valid) { code = 409; goto done; }
-        if (!response_json(tx, execution_id, worker_id, fence, response,
-                           &response_length, &error)) {
-            code = 409; goto done;
+        free(prepared); prepared = NULL;
+        vr_error_clear(&error);
+        int status = pick(db, &tx, worker_id, auth_hash, request, skip, &candidate, &error);
+        if (status == 204) goto no_work;
+        if (status != 200) { code = status; goto done; }
+        const char *id = vr_db_result_value(candidate, 0, 0, NULL);
+        const char *mode = vr_db_result_value(candidate, 0, 1, NULL);
+        if (!id || !uuid_text(id, strlen(id)) || !mode) goto done;
+        bool p2 = !strcmp(mode, "dub_burn_in");
+        const char *query = p2 ? claim_p2 : claim_normal;
+        if (!vr_db_transaction_query(tx, query, 1, &id, &snapshot, &error)) goto done;
+        struct inspection item = {.db = db, .id = id};
+        bool inspecting = start_inspection(&item);
+        vr_db_transaction_rollback(tx); tx = NULL;
+
+        int validation = 204;
+        if (inspecting) {
+            validation = prepare_spec(snapshot, storage_root, p2, &prepared, &error);
+            end_inspection(&item);
         }
-        if (!vr_db_transaction_commit(tx, &error)) {
-            tx = NULL; free(*response); *response = NULL; code = 500; goto done;
+        if (!inspecting || validation == 500) {
+            if (validation == 500 && !error.system_errno) goto done;
+            /* Skip busy IDs and transient file failures only for this poll. */
+            size_t offset = strlen(skip) - 1;
+            snprintf(skip + offset, sizeof(skip) - offset, "%s%s}", offset == 1 ? "" : ",", id);
+            if (validation == 500) rejected = 500;
+            continue;
         }
+        status = pick(db, &tx, worker_id, auth_hash, request, skip, &confirmed, &error);
+        if (status == 204) goto no_work;
+        if (status != 200) { code = status; goto done; }
+        /* The second picker holds the execution row lock through commit.
+         * Never apply stale bytes (or a stale failure) to a changed row. */
+        if (!same_result(candidate, confirmed, 3)) {
+            vr_db_transaction_rollback(tx); tx = NULL;
+            continue;
+        }
+        if (!vr_db_transaction_query(tx, query, 1, &id, &row, &error)) goto done;
+        if (!same_result(snapshot, row, SPEC_COLS)) {
+            vr_db_transaction_rollback(tx); tx = NULL;
+            continue;
+        }
+        vr_db_result_free(row); row = NULL;
+        if (validation == 409) {
+            if (!vr_db_transaction_query(tx, defer_invalid, 1, &id, &row, &error)) goto done;
+        } else {
+            const char *args[] = {worker_id, fence, id,
+                vr_db_result_value(snapshot, 0, SPEC_MODE, NULL), prepared};
+            if (!make_fence(fence) || !vr_db_transaction_query(tx, lease, 5, args, &row, &error)) goto done;
+        }
+        unsigned long affected = 0;
+        if (!vr_db_result_affected_rows(row, &affected) || affected != 1) goto done;
+        if (validation == 200 && !response_json(tx, id, worker_id, fence, response,
+                                                &response_length, &error)) goto done;
+        bool committed = vr_db_transaction_commit(tx, &error);
         tx = NULL;
-        code = 200;
-        goto done;
+        if (!committed) { free(*response); *response = NULL; goto done; }
+        if (validation == 200) { code = 200; goto done; }
+        if (!rejected) rejected = 409;
     }
-    const char *resume_text = vr_db_result_value(row, 0U, 11U, NULL);
-    bool pinned_input_claim = resume_text != NULL && strcmp(resume_text, "t") == 0;
-    size_t receipt_ass_length = 0U, receipt_srt_length = 0U;
-    if (!copy_optional_column(row, 9U, &receipt_ass_key, &receipt_ass_length, &error) ||
-        !copy_optional_column(row, 10U, &receipt_srt_key, &receipt_srt_length, &error)) {
-        free(spec_json); code = 500; goto done;
-    }
-    vr_db_result_free(row); row = NULL;
-    vr_json_document *spec_doc = NULL;
-    size_t artifact_count = 0U;
-    uint64_t file_sizes[3] = {0U, 0U, 0U};
-    char artifact_hashes[3][65] = {{0}};
-    if (!vr_json_parse(spec_json, spec_length, 4U * 1024U * 1024U, &spec_doc, &error) ||
-        !vr_json_root_is_object(spec_doc) ||
-        !normal_spec_valid(spec_doc) ||
-        !vr_json_object_array_size(spec_doc, "artifacts", &artifact_count) ||
-        artifact_count > 3U) {
-        free(spec_json); vr_json_document_free(spec_doc); code = 409; goto done;
-    }
-    vr_json_value spec_root = vr_json_root_value(spec_doc);
-    vr_json_value spec_request = vr_json_object_get_value(spec_doc, spec_root, "request");
-    const char *task_id_text, *job_id_text;
-    size_t task_id_length, job_id_length;
-    const char *resume_input_key = NULL;
-    size_t resume_input_key_length = 0U;
-    if (!vr_json_object_string(spec_doc, "task_id", &task_id_text, &task_id_length) ||
-        !vr_json_object_string(spec_doc, "render_job_id", &job_id_text, &job_id_length) ||
-        !uuid_text(task_id_text, task_id_length) || !uuid_text(job_id_text, job_id_length) ||
-        (pinned_input_claim &&
-         (!vr_json_value_is_string(spec_doc,
-                                   vr_json_object_get_value(spec_doc, spec_request, "input_key"),
-                                   &resume_input_key, &resume_input_key_length) ||
-          resume_input_key_length == 0U ||
-          memchr(resume_input_key, '\0', resume_input_key_length) != NULL ||
-          !asset_digest_matches(tx, storage_root, task_id_text, "video_raw",
-                                resume_input_key, &error))) ||
-        (receipt_ass_key != NULL && !asset_digest_matches(
-            tx, storage_root, task_id_text, "subtitle_ass", receipt_ass_key, &error)) ||
-        (receipt_srt_key != NULL && !asset_digest_matches(
-            tx, storage_root, task_id_text, "subtitle_srt", receipt_srt_key, &error))) {
-        free(spec_json); vr_json_document_free(spec_doc); code = 409; goto done;
-    }
-    char prepared_ass_key[160], legacy_ass_key[160];
-    int prepared_length = snprintf(prepared_ass_key, sizeof(prepared_ass_key),
-        "v2/render/%s/%s/subtitle-layout-v2.ass", task_id_text, job_id_text);
-    int legacy_length = snprintf(legacy_ass_key, sizeof(legacy_ass_key),
-        "v2/render/%s/%s/subtitle.ass", task_id_text, job_id_text);
-    vr_json_value spec_ass = vr_json_object_get_value(spec_doc, spec_request, "ass_key");
-    const char *spec_ass_text = NULL;
-    size_t spec_ass_length = 0U;
-    bool prepared_ok = prepared_length > 0 && legacy_length > 0 &&
-        (size_t)prepared_length < sizeof(prepared_ass_key) &&
-        (size_t)legacy_length < sizeof(legacy_ass_key);
-    if (prepared_ok && vr_json_value_is_string(
-            spec_doc, spec_ass, &spec_ass_text, &spec_ass_length)) {
-        if ((spec_ass_length == (size_t)prepared_length &&
-             memcmp(spec_ass_text, prepared_ass_key, spec_ass_length) == 0) ||
-            (spec_ass_length == (size_t)legacy_length &&
-             memcmp(spec_ass_text, legacy_ass_key, spec_ass_length) == 0)) {
-            prepared_ok = asset_digest_matches(
-                tx, storage_root, task_id_text, "subtitle_ass", spec_ass_text, &error);
-        }
-    }
-    if (!prepared_ok) {
-        free(spec_json); vr_json_document_free(spec_doc); code = 409; goto done;
-    }
-    for (size_t i = 0U; i < artifact_count; ++i) {
-        const char *key;
-        const char *sha = NULL;
-        size_t key_length, sha_length = 0U;
-        uint64_t file_size = 0U;
-        char computed_sha[65];
-        vr_json_value artifacts = vr_json_object_get_value(spec_doc, spec_root, "artifacts");
-        vr_json_value artifact = vr_json_array_get_value(spec_doc, artifacts, i);
-        vr_json_value key_value = vr_json_object_get_value(spec_doc, artifact, "storage_key");
-        if (!vr_json_value_is_string(spec_doc, key_value, &key, &key_length)) {
-            free(spec_json); vr_json_document_free(spec_doc); code = 409; goto done;
-        }
-        vr_json_value sha_value = vr_json_object_get_value(spec_doc, artifact, "sha256");
-        if (!vr_json_value_is_string(spec_doc, sha_value, &sha, &sha_length) ||
-            sha_length != 64U) sha = NULL;
-        char *key_copy = malloc(key_length + 1U);
-        if (key_copy == NULL) {
-            free(spec_json); vr_json_document_free(spec_doc); code = 500; goto done;
-        }
-        memcpy(key_copy, key, key_length);
-        key_copy[key_length] = '\0';
-        int descriptor = vr_storage_open_file(storage_root, key_copy, &file_size, &error);
-        if (descriptor < 0 || file_size > INT64_MAX) {
-            if (descriptor >= 0) (void)close(descriptor);
-            free(key_copy); free(spec_json); vr_json_document_free(spec_doc);
-            code = 409; goto done;
-        }
-        (void)close(descriptor);
-        if (sha == NULL) {
-            if (!vr_storage_file_sha256(storage_root, key_copy, computed_sha, &file_size, &error)) {
-                free(key_copy); free(spec_json); vr_json_document_free(spec_doc);
-                code = 409; goto done;
-            }
-            sha = computed_sha;
-        }
-        free(key_copy);
-        file_sizes[i] = file_size;
-        memcpy(artifact_hashes[i], sha, 64U);
-        artifact_hashes[i][64] = '\0';
-    }
-    for (size_t i = 0U; i < artifact_count; ++i) {
-        if (!vr_json_object_array_object_set_i64(spec_doc, "artifacts", i,
-                                                  "size_bytes", (int64_t)file_sizes[i], &error) ||
-            !vr_json_object_array_object_set_string(spec_doc, "artifacts", i,
-                                                     "sha256", artifact_hashes[i], 64U, &error)) {
-            free(spec_json); vr_json_document_free(spec_doc); code = 500; goto done;
-        }
-    }
-    free(spec_json); spec_json = NULL;
-    if (!vr_json_write(spec_doc, &spec_json, &spec_length, &error)) {
-        vr_json_document_free(spec_doc); code = 500; goto done;
-    }
-    vr_json_document_free(spec_doc);
-    if (!vr_db_transaction_query(tx, update_spec, 4,
-            (const char *const[]){spec_json, execution_id, worker_id, fence}, &row, &error)) {
-        free(spec_json); goto done;
-    }
-    unsigned long affected = 0UL;
-    if (!vr_db_result_affected_rows(row, &affected) || affected != 1UL) {
-        free(spec_json); goto done;
-    }
-    vr_db_result_free(row); row = NULL;
-    free(spec_json);
-    if (!response_json(tx, execution_id, worker_id, fence, response, &response_length, &error)) {
-        code = 409; goto done;
-    }
-    if (!vr_db_transaction_commit(tx, &error)) {
-        tx = NULL; free(*response); *response = NULL; code = 500; goto done;
-    }
-    tx = NULL;
-    code = 200;
+    code = rejected ? rejected : 409;
     goto done;
 no_work:
-    vr_db_result_free(row); row = NULL;
-    char *empty_copy = malloc(sizeof(empty_claim));
-    if (empty_copy != NULL) memcpy(empty_copy, empty_claim, sizeof(empty_claim));
-    *response = empty_copy;
+    if (rejected) { code = rejected; goto done; }
+    *response = strdup(empty_claim);
     code = *response == NULL ? 500 : 200;
 done:
     if (tx != NULL) vr_db_transaction_rollback(tx);
+    vr_db_result_free(candidate);
+    vr_db_result_free(snapshot);
+    vr_db_result_free(confirmed);
     vr_db_result_free(row);
-    free(receipt_ass_key);
-    free(receipt_srt_key);
+    free(prepared);
     vr_json_document_free(request);
     if (code == 200 && *response == NULL) code = 500;
     vr_crypto_clear(auth_hash, sizeof(auth_hash));
