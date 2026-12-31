@@ -63,6 +63,12 @@ void vr_db_transaction_rollback(vr_db_transaction *transaction);
  * caller must reconcile rather than replay. A NULL unknown ignores detail. */
 bool vr_db_transaction_commit_checked(vr_db_transaction *transaction, bool *unknown,
                                       vr_error *error);
+/* Transfer the caller's transaction ownership and clear its pointer before
+ * issuing COMMIT or ROLLBACK, even when the command fails. Cleanup may call
+ * rollback_owned on an empty slot; it is a no-op. Prefer these to the raw
+ * consuming APIs above when a common cleanup path may run after COMMIT. */
+bool vr_db_transaction_commit_owned(vr_db_transaction **transaction, vr_error *error);
+void vr_db_transaction_rollback_owned(vr_db_transaction **transaction);
 void vr_db_result_free(vr_db_result *result);
 vr_db_result_kind vr_db_result_type(const vr_db_result *result);
 size_t vr_db_result_rows(const vr_db_result *result);

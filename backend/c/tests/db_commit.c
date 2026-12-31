@@ -15,15 +15,19 @@ int main(int argc,char **argv) {
     vr_db_result_free(rows);rows=NULL;
     if (!vr_db_transaction_query(tx,"INSERT INTO commit_tag_test VALUES(1)",0,NULL,&rows,&error)) goto done;
     vr_db_result_free(rows);rows=NULL;
-    if (!vr_db_transaction_commit(tx,&error)) {tx=NULL;goto done;}
-    tx=NULL;
+    if (!vr_db_transaction_commit_owned(&tx,&error) || tx!=NULL) goto done;
     if (!vr_db_transaction_begin(db,&tx,&error) ||
         !vr_db_transaction_query(tx,"INSERT INTO commit_tag_test VALUES(2)",0,NULL,&rows,&error)) goto done;
     vr_db_result_free(rows);rows=NULL;
     if (vr_db_transaction_query(tx,"SELECT 1/0",0,NULL,&rows,&error)) goto done;
     /* Real PostgreSQL emits PGRES_COMMAND_OK with ROLLBACK tag here. */
-    bool committed=vr_db_transaction_commit(tx,&error);tx=NULL;
-    if (committed) goto done;
+    if (vr_db_transaction_commit_owned(&tx,&error) || tx!=NULL) goto done;
+    vr_db_transaction_rollback_owned(&tx); /* Shared cleanup after failed COMMIT. */
+    if (!vr_db_transaction_begin(db,&tx,&error) ||
+        !vr_db_transaction_query(tx,"INSERT INTO commit_tag_test VALUES(3)",0,NULL,&rows,&error)) goto done;
+    vr_db_result_free(rows);rows=NULL;
+    vr_db_transaction_rollback_owned(&tx);
+    if (tx!=NULL) goto done;
     if (!vr_db_query_params(db,"SELECT count(*)::text FROM commit_tag_test",0,NULL,&rows,&error)) goto done;
     size_t n;
     const char *value=vr_db_result_value(rows,0U,0U,&n);
@@ -31,8 +35,8 @@ int main(int argc,char **argv) {
     rc=0;
 done:
     vr_db_result_free(rows);
-    if (tx!=NULL) vr_db_transaction_rollback(tx);
+    vr_db_transaction_rollback_owned(&tx);
     if (db!=NULL) vr_db_pool_close(db);
-    if (rc==0) puts("PASS successful COMMIT and aborted COMMIT ROLLBACK tag rejection");
+    if (rc==0) puts("PASS owned COMMIT success/rejection and ROLLBACK clear the caller's slot");
     return rc;
 }

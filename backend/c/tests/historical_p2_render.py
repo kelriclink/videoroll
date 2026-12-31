@@ -25,6 +25,7 @@ DATABASE_URL = os.environ.get(
 )
 TOKEN = "isolated-" + uuid.uuid4().hex + uuid.uuid4().hex
 CONTAINER = os.environ.get("VIDEOROLL_C_TEST_POSTGRES", "videoroll-worker-test")
+DATABASE = os.environ.get("VIDEOROLL_C_TEST_DATABASE", "postgres")
 DOCKER = ["docker", "--host=unix:///var/run/docker.sock", "exec", CONTAINER]
 BINARY = Path(
     os.environ.get(
@@ -41,6 +42,8 @@ def sql(statement):
             "psql",
             "-U",
             "postgres",
+            "-d",
+            DATABASE,
             "-Atq",
             "-v",
             "ON_ERROR_STOP=1",
@@ -250,6 +253,27 @@ def run_resident_fixture(base, environment, video, audio, srt):
         path.chmod(0o700)
         return str(path)
 
+    @contextmanager
+    def fail_commit(table, event, predicate, *, disconnect=False):
+        # A deferred constraint trigger runs in COMMIT, not in the UPDATE/INSERT.
+        body = ("PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(1); RETURN NULL;"
+                if disconnect else "RAISE EXCEPTION 'synthetic historical P2 commit rejection';")
+        sql(f"""CREATE FUNCTION p2_fixture_fail_commit() RETURNS trigger LANGUAGE plpgsql AS $fixture$
+            BEGIN {body} END; $fixture$;
+            CREATE CONSTRAINT TRIGGER p2_fixture_fail_commit AFTER {event} ON {table}
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN ({predicate})
+            EXECUTE FUNCTION p2_fixture_fail_commit();""")
+        try:
+            yield
+        finally:
+            sql(f"DROP TRIGGER p2_fixture_fail_commit ON {table}; DROP FUNCTION p2_fixture_fail_commit()")
+
+    def await_commit_failure(proc, log_path, timeout=8):
+        def logged():
+            assert proc.poll() is None, f"worker exited with {proc.returncode}"
+            return "unable to commit PostgreSQL transaction" in log_path.read_text()
+        eventually(logged, timeout=timeout)
+
     first = enqueue()
     for denied in ({"VIDEOROLL_V2_NATIVE_OUTBOX_ONLY": "1"},
                    {"VIDEOROLL_V2_RENDER_MANAGEMENT_NATIVE": "false"},
@@ -275,7 +299,8 @@ def run_resident_fixture(base, environment, video, audio, srt):
     held = enqueue()
     holder_id = "p2-fixture-lock-" + uuid.uuid4().hex
     with subprocess.Popen(DOCKER + ["env", f"PGAPPNAME={holder_id}", "psql", "-U", "postgres",
-                                    "-Atqc", "SELECT pg_advisory_lock(hashtext('videoroll:v2:job-claim')); "
+                                    "-d", DATABASE, "-Atqc",
+                                    "SELECT pg_advisory_lock(hashtext('videoroll:v2:job-claim')); "
                                     "SELECT pg_sleep(60)"], stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as holder:
         holder_where = f"application_name={literal(holder_id)}"
@@ -354,29 +379,84 @@ def run_resident_fixture(base, environment, video, audio, srt):
     with worker() as (proc, _):
         eventually(lambda: operation(queued) == "completed:1")
         stop(proc, timeout=3)
+
+    def no_output(item):
+        assert not list((ROOT / f"v2/dubbing/{item[0]}").glob("historical-*.mp4"))
+        assert sql(f"SELECT count(*) FROM assets WHERE task_id='{item[0]}' AND kind='video_dubbed'") == "0"
+
+    # Disconnect the backend while it is executing COMMIT of the claim.
+    # No lease or output is published; a later worker claims just one attempt.
+    unclaimed = enqueue()
+    _, render, dubbing, _ = unclaimed
+    with fail_commit("operation_inbox", "UPDATE",
+                     f"NEW.operation_key='rust-historical-p2-render:{render}' AND "
+                     "OLD.status='pending' AND NEW.status='running'", disconnect=True):
+        with worker() as (proc, log_path):
+            await_commit_failure(proc, log_path)
+            assert operation(unclaimed) == "pending:0"
+            assert operation(unclaimed, "(lease_owner IS NULL AND lease_token IS NULL AND lease_until IS NULL)::text") == "true"
+            assert sql(f"SELECT status::text FROM render_jobs WHERE id='{render}' AND lease_owner IS NULL AND lease_until IS NULL") == "queued"
+            assert sql(f"SELECT status FROM dubbing_jobs WHERE id='{dubbing}' AND lease_owner IS NULL AND lease_until IS NULL") == "rendering"
+            no_output(unclaimed)
+            stop(proc, timeout=3)
+    with worker() as (proc, _):
+        eventually(lambda: operation(unclaimed) == "completed:1")
+        stop(proc, timeout=3)
+    verify(unclaimed, "completed")
+
+    # Fail only the renewal COMMIT while an encoder is still running. All
+    # three leases stay unchanged and the worker abandons, rather than settles.
+    unrenewed = enqueue()
+    _, render, dubbing, _ = unrenewed
+    marker = ROOT / f"renewal-encoder-{uuid.uuid4().hex}.pid"
+    hanging = wrapper(marker, [f'printf "%s\\n" "$$" > {shlex.quote(str(marker))}', "exec sleep 120"])
+    lease_sql = f"""SELECT concat_ws('|', i.lease_owner, i.lease_token, i.lease_until, i.heartbeat_at,
+        r.lease_owner, r.lease_until, r.heartbeat_at, d.lease_owner, d.lease_until, d.heartbeat_at)
+        FROM operation_inbox i, render_jobs r, dubbing_jobs d
+        WHERE i.operation_key='rust-historical-p2-render:{render}' AND r.id='{render}' AND d.id='{dubbing}'"""
+    with fail_commit("operation_inbox", "UPDATE",
+                     f"NEW.operation_key='rust-historical-p2-render:{render}' AND "
+                     "OLD.status='running' AND NEW.status='running' AND NEW.heartbeat_at > OLD.heartbeat_at"):
+        with worker(VIDEOROLL_V2_FFMPEG=hanging) as (proc, log_path):
+            eventually(lambda: marker.exists() and marker.read_text().strip().isdigit())
+            pid = int(marker.read_text())
+            assert live_process(pid)
+            before = sql(lease_sql).split("|")
+            assert len(before) == 10 and all(before), before
+            await_commit_failure(proc, log_path, timeout=37)
+            eventually(lambda: not live_process(pid))
+            assert operation(unrenewed) == "running:1"
+            assert operation(unrenewed, "(last_error IS NULL)::text") == "true"
+            assert sql(lease_sql).split("|") == before
+            no_output(unrenewed)
+            stop(proc, timeout=3)
+    sql(f"UPDATE operation_inbox SET lease_until=now()-interval '1 sec' "
+        f"WHERE operation_key='rust-historical-p2-render:{render}'")
+    with worker() as (proc, _):
+        eventually(lambda: operation(unrenewed) == "failed:1")
+        assert operation(unrenewed, "last_error") == "historical P2 worker lease expired"
+        stop(proc, timeout=3)
+    verify(unrenewed, "failed")
+
     # Fault-inject at PostgreSQL COMMIT after the output rename. A commit
     # error must not crash, settle a failure, delete the final or re-encode.
     uncertain = enqueue()
-    task = uncertain[0]
-    sql(f"""CREATE FUNCTION p2_fixture_reject_commit() RETURNS trigger LANGUAGE plpgsql AS $fixture$
-        BEGIN RAISE EXCEPTION 'synthetic historical P2 commit rejection'; END; $fixture$;
-        CREATE CONSTRAINT TRIGGER p2_fixture_reject_commit AFTER INSERT ON assets
-        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
-        WHEN (NEW.task_id='{task}' AND NEW.kind='video_dubbed')
-        EXECUTE FUNCTION p2_fixture_reject_commit();""")
-    try:
+    task, render, dubbing, _ = uncertain
+    with fail_commit("assets", "INSERT", f"NEW.task_id='{task}' AND NEW.kind='video_dubbed'"):
         with worker() as (proc, log_path):
-            eventually(lambda: "unable to commit PostgreSQL transaction" in log_path.read_text())
-            assert proc.poll() is None
+            await_commit_failure(proc, log_path)
             assert operation(uncertain) == "running:1"
             assert operation(uncertain, "(last_error IS NULL)::text") == "true"
+            assert sql(f"SELECT status::text FROM render_jobs WHERE id='{render}' AND lease_owner IS NOT NULL") == "running"
+            assert sql(f"SELECT status FROM dubbing_jobs WHERE id='{dubbing}' AND lease_owner IS NOT NULL") == "rendering"
             out = list((ROOT / f"v2/dubbing/{task}").glob("historical-*.mp4"))
             assert len(out) == 1 and not out[0].name.endswith(".partial.mp4") and out[0].stat().st_size > 0
             assert sql(f"SELECT count(*) FROM assets WHERE task_id='{task}' AND kind='video_dubbed'") == "0"
+            key = literal(out[0].relative_to(ROOT).as_posix())
+            assert sql(f"SELECT count(*) FROM storage_objects WHERE storage_key={key}") == "0"
+            assert sql(f"SELECT count(*) FROM storage_object_refs WHERE storage_key={key}") == "0"
             stop(proc, timeout=3)
-    finally:
-        sql("DROP TRIGGER p2_fixture_reject_commit ON assets; DROP FUNCTION p2_fixture_reject_commit()")
-    print("historical P2 resident gates, cadence, renewal, signal drain, expiry and commit failure PASS", flush=True)
+    print("historical P2 resident gates, cadence, renewal, signal drain, expiry and all three COMMIT failures PASS", flush=True)
 
 
 def main():

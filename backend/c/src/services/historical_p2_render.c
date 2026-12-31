@@ -601,8 +601,7 @@ bool vr_historical_p2_enqueue(vr_db_pool *database, const char *execution_id,
         result = NULL;
         if (strcmp(old_status, "pending") == 0 || strcmp(old_status, "running") == 0 ||
             strcmp(old_status, "completed") == 0) {
-            okay = vr_db_transaction_commit(transaction, error);
-            transaction = NULL;
+            okay = vr_db_transaction_commit_owned(&transaction, error);
             goto done;
         }
         historical_conflict(error, "prior historical P2 recovery failed; inspect its receipt before another attempt");
@@ -655,11 +654,10 @@ bool vr_historical_p2_enqueue(vr_db_pool *database, const char *execution_id,
     if (!command_one(transaction, render_update, 1, parameters, error)) goto done;
     parameters[0] = dubbing_id;
     if (!command_one(transaction, dubbing_update, 1, parameters, error)) goto done;
-    okay = vr_db_transaction_commit(transaction, error);
-    transaction = NULL;
+    okay = vr_db_transaction_commit_owned(&transaction, error);
 done:
     vr_db_result_free(result);
-    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    vr_db_transaction_rollback_owned(&transaction);
     vr_json_document_free(request);
     vr_json_document_free(output);
     free(render_request);
@@ -812,13 +810,6 @@ done:
     return error == NULL || error->code == VR_ERROR_NONE;
 }
 
-/* COMMIT consumes the transaction, even on an uncertain write. */
-static bool commit_transaction(vr_db_transaction **transaction, vr_error *error) {
-    vr_db_transaction *committing = *transaction;
-    *transaction = NULL;
-    return vr_db_transaction_commit(committing, error);
-}
-
 static bool set_resident_timeout(vr_db_transaction *transaction, bool resident, vr_error *error) {
     if (!resident) return true;
     vr_db_result *result = NULL;
@@ -834,7 +825,7 @@ static bool stop_requested(const volatile sig_atomic_t *stop) {
 static bool commit_claim(vr_db_transaction **transaction,
                          const volatile sig_atomic_t *stop, vr_error *error) {
     /* After the COMMIT boundary, never assume a timeout means rollback. */
-    return !stop_requested(stop) && commit_transaction(transaction, error);
+    return !stop_requested(stop) && vr_db_transaction_commit_owned(transaction, error);
 }
 
 static bool claim_historical_p2(vr_db_pool *database, historical_claim *claim,
@@ -1068,14 +1059,10 @@ static bool claim_historical_p2(vr_db_pool *database, historical_claim *claim,
     okay = true;
     goto done;
 no_claim:
-    vr_db_result_free(result);
-    result = NULL;
-    vr_db_transaction_rollback(transaction);
-    transaction = NULL;
     okay = true;
 done:
     vr_db_result_free(result);
-    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    vr_db_transaction_rollback_owned(&transaction);
     vr_json_document_free(proof_doc);
     vr_json_document_free(render_doc);
     vr_json_document_free(dubbing_doc);
@@ -1534,10 +1521,10 @@ static bool renew_claim(vr_db_pool *database, const historical_claim *claim,
             (const char *const[]){claim->render, lease}, error) ||
         !command_one(transaction, dubbing_update, 2,
             (const char *const[]){claim->dubbing, lease}, error) ||
-        !commit_transaction(&transaction, error)) goto done;
+        !vr_db_transaction_commit_owned(&transaction, error)) goto done;
     okay = true;
 done:
-    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    vr_db_transaction_rollback_owned(&transaction);
     return okay;
 }
 
@@ -1920,11 +1907,11 @@ static bool settle_claim(vr_db_pool *database, const char *root,
         !command_one(transaction, operation_success, 6,
             (const char *const[]){claim->id, asset_id, destination_key, output_sha, size_text, claim->dubbing}, error) ||
         !drain_progress(attempt, error) ||
-        !commit_transaction(&transaction, error)) goto done;
+        !vr_db_transaction_commit_owned(&transaction, error)) goto done;
     okay = true;
 done:
     vr_db_result_free(result);
-    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    vr_db_transaction_rollback_owned(&transaction);
     return okay;
 }
 
