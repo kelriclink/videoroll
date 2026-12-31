@@ -1,0 +1,30 @@
+[Unit]
+Description=VideoRoll C subtitle queue consumer
+Wants=network-online.target
+After=network-online.target docker.service videoroll-c-api.service videoroll-c-subtitle-service.service
+RequiresMountsFor=/opt/videoroll /DATA/videoroll/data/storage/objects
+
+[Service]
+Type=exec
+User=videoroll
+Group=videoroll
+SupplementaryGroups=video render
+WorkingDirectory=/opt/videoroll
+EnvironmentFile=/opt/videoroll/config/rust.env
+EnvironmentFile=-/opt/videoroll/config/subtitle-worker.env
+ExecStartPre=/usr/bin/python3 /opt/videoroll/bin/preflight.py
+RuntimeDirectory=%N
+RuntimeDirectoryMode=0750
+ExecStart=/opt/videoroll/bin/videoroll-c subtitle-worker
+ExecStartPost=:/bin/sh -ec 'echo "${MAINPID:?}" > /run/%N/pid'
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=10s
+KillMode=mixed
+TimeoutStopSec=15min
+NoNewPrivileges=yes
+UMask=0027
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

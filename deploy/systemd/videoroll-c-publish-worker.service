@@ -1,0 +1,32 @@
+[Unit]
+Description=VideoRoll C publish queue consumer
+Wants=network-online.target
+After=network-online.target docker.service videoroll-c-api.service videoroll-c-bilibili-publisher.service videoroll-c-social-publisher.service videoroll-c-egress.service
+RequiresMountsFor=/opt/videoroll /DATA/videoroll/data/storage/objects
+
+[Service]
+Type=exec
+User=videoroll
+Group=videoroll
+SupplementaryGroups=video render
+WorkingDirectory=/opt/videoroll
+EnvironmentFile=/opt/videoroll/config/rust.env
+EnvironmentFile=-/opt/videoroll/config/publish-worker.env
+Environment=VIDEOROLL_V2_C_PUBLISH_SKIP_WORKER=true
+# Drop even flags inherited from shared EnvironmentFiles. Live posting requires a reviewed drop-in.
+UnsetEnvironment=VIDEOROLL_V2_C_BILIBILI_WORKER VIDEOROLL_V2_C_BILIBILI_SUBTITLE_WORKER VIDEOROLL_V2_C_BILIBILI_P2_WORKER
+RuntimeDirectory=%N
+RuntimeDirectoryMode=0750
+ExecStart=/opt/videoroll/bin/videoroll-c publish-worker
+ExecStartPost=:/bin/sh -ec 'echo "${MAINPID:?}" > /run/%N/pid'
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=10s
+KillMode=mixed
+TimeoutStopSec=15min
+NoNewPrivileges=yes
+UMask=0027
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

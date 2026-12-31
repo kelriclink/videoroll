@@ -1,0 +1,29 @@
+[Unit]
+Description=VideoRoll C download queue consumer
+Wants=network-online.target
+After=network-online.target docker.service videoroll-c-api.service videoroll-c-youtube-ingest.service videoroll-c-egress.service
+RequiresMountsFor=/opt/videoroll /DATA/videoroll/data/storage/objects
+
+[Service]
+Type=exec
+User=videoroll
+Group=videoroll
+SupplementaryGroups=video render
+WorkingDirectory=/opt/videoroll
+EnvironmentFile=/opt/videoroll/config/rust.env
+EnvironmentFile=-/opt/videoroll/config/download-worker.env
+RuntimeDirectory=%N
+RuntimeDirectoryMode=0750
+ExecStart=/opt/videoroll/bin/videoroll-c download-worker
+ExecStartPost=:/bin/sh -ec 'echo "${MAINPID:?}" > /run/%N/pid'
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=10s
+KillMode=mixed
+TimeoutStopSec=15min
+NoNewPrivileges=yes
+UMask=0027
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
