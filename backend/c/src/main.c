@@ -38,6 +38,7 @@
 #include "app/standalone_preflight.h"
 #include "app/render_receipt_worker.h"
 #include "app/task_ownership_audit.h"
+#include "app/vr_workflow_audit.h"
 #include "app/worker_group.h"
 #include "app/youtube_home_worker.h"
 #include "app/youtube_subscription_worker.h"
@@ -122,6 +123,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s publish-timeout-tick\n", program);
     (void)printf("  %s social-reconcile-worker\n", program);
     (void)printf("  %s social-reconcile-tick\n", program);
+    (void)printf("  %s workflow-audit [--consumers STAGE,...]\n", program);
     (void)printf("  %s outbox-audit [--require-ready]\n", program);
     (void)printf("  %s standalone-preflight [--startup]\n", program);
     (void)printf("  %s outbox-adopt --quiesced [--sau-ready]\n", program);
@@ -1225,6 +1227,14 @@ int main(int argc, char **argv) {
         return vr_task_ownership_main(argc, argv);
 #else
         fputs("task ownership cutover requires a full CMake build\n", stderr);
+        return 2;
+#endif
+    }
+    if (strcmp(argv[1], "workflow-audit") == 0) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+        return vr_workflow_audit_main(argc, argv);
+#else
+        (void)fprintf(stderr, "workflow-audit requires a build with backend libraries\n");
         return 2;
 #endif
     }
