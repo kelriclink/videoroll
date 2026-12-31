@@ -2,6 +2,7 @@
 #include "local_render.h"
 #include "render_admission.h"
 #include "render_event_cache_plan.h"
+#include "render_cache_storage.h"
 #include "videoroll/crypto.h"
 #include "videoroll/download_reuse.h"
 #include "videoroll/json.h"
@@ -200,6 +201,7 @@ typedef struct {
     uint64_t bitrate;
     double wait,estimate,preflight;
     uint32_t overlay_height;
+    const char *subtitle_fallback;
     size_t cache_states,cache_textures;
     uint64_t cache_bytes;
     double cache_build_seconds,cache_ratio;
@@ -328,7 +330,8 @@ static bool vaapi_preflight(const vr_config *config,int raw,int drm,bool ten_bit
 
 typedef struct {
     int band_fd,cache_fd;
-    char directory[sizeof("/tmp/videoroll-ass-XXXXXX")];
+    vr_cache_lease lease;
+    const char *cache_reason;
     uint32_t height;
     bool cached;
     size_t states,textures;
@@ -338,18 +341,7 @@ typedef struct {
 
 static void overlay_close(subtitle_overlay *overlay) {
     if (overlay->band_fd>=0) close(overlay->band_fd);
-    if (overlay->cache_fd>=0) {
-        DIR *dir=fdopendir(overlay->cache_fd);
-        if (dir) {
-            struct dirent *entry;
-            while ((entry=readdir(dir))) {
-                if (strcmp(entry->d_name,".")&&strcmp(entry->d_name,".."))
-                    (void)unlinkat(dirfd(dir),entry->d_name,0);
-            }
-            closedir(dir);
-        } else close(overlay->cache_fd);
-    }
-    if (*overlay->directory) (void)rmdir(overlay->directory);
+    if (overlay->cache_fd>=0) cache_release(&overlay->lease,overlay->cache_fd);
 }
 
 static char *read_ass(int fd,size_t *size) {
@@ -416,14 +408,15 @@ static bool build_event_cache(const vr_config *config,int sub,const vr_video_pro
     const vr_render_cache_plan *plan,subtitle_overlay *overlay,vr_storage_digest_guard guard,
     void *context,vr_error *error) {
     const double start=monotonic();
-    strcpy(overlay->directory,"/tmp/videoroll-ass-XXXXXX");
-    if (!mkdtemp(overlay->directory)) {overlay->directory[0]='\0';return false;}
-    int dir=overlay->cache_fd=open(overlay->directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    const uint64_t budget=cache_budget();
+    size_t reserved_batch=vr_render_cache_batch(media->width,overlay->height,budget);
+    if (reserved_batch>plan->count) reserved_batch=plan->count;
+    int dir=overlay->cache_fd=cache_acquire(&overlay->lease,budget,media->width,overlay->height,
+        reserved_batch,plan->count,&overlay->cache_reason);
     if (dir<0) return false;
     cache_frame *frames=calloc(plan->count,sizeof(*frames));
     if (!frames) return false;
     bool okay=false;
-    const uint64_t budget=cache_budget();
     vr_local_render_progress progress={.operation="ASS event cache blank frame"};
     char canvas[96];
     snprintf(canvas,sizeof(canvas),"color=c=black@0.0:s=%ux%u:r=1,format=rgba",media->width,overlay->height);
@@ -655,6 +648,9 @@ static bool try_vaapi(const vr_config *config,int raw,int sub,int output,int drm
         metrics->rate_fallback=original&&!adaptive;
     }
  done:
+    if (okay&&!metrics->cache_states)
+        metrics->subtitle_fallback=!can_overlay?"overlay unavailable":overlay.cached?"event overlay failed":
+            overlay.cache_reason?overlay.cache_reason:"subtitle not eligible for event cache";
     overlay_close(&overlay);
     return okay;
 }
@@ -824,7 +820,9 @@ bool vr_local_render_run(const vr_config *config,const vr_native_stage_lease *le
         if (metrics.overlay_height&&used<sizeof(timing))
             snprintf(timing+used,sizeof(timing)-used,",\"subtitle_overlay_height\":%u",metrics.overlay_height);
         used=strlen(timing);
-        if (metrics.cache_states&&used<sizeof(timing))
+        if (metrics.subtitle_fallback&&used<sizeof(timing))
+            snprintf(timing+used,sizeof(timing)-used,",\"subtitle_fallback_reason\":\"%s\"",metrics.subtitle_fallback);
+        else if (metrics.cache_states&&used<sizeof(timing))
             snprintf(timing+used,sizeof(timing)-used,
                 ",\"subtitle_event_cache_states\":%zu,\"subtitle_event_cache_unique_textures\":%zu,"
                 "\"subtitle_event_cache_bytes\":%" PRIu64 ",\"subtitle_event_cache_build_seconds\":%.6f,"
