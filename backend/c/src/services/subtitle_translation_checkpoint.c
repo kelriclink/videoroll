@@ -473,6 +473,7 @@ typedef struct {
     const char *domain;
     char key[160],partial_key[160],hash[65];
     bool openai,is_index,mock,auto_shrink,auto_recover,ok,first_failure;
+    bool reused;
     vr_error error;
 } translation_batch;
 
@@ -519,6 +520,7 @@ static void *translate_batch(void *arg){
     yyjson_val *context=yyjson_doc_get_root(b->context);
     if(!vr_subtitle_guard(s,error)||!read_checkpoint(s,b->key,b->hash,source.count,p,&checkpoint,error))goto done;
     yyjson_mut_val *saved=yyjson_mut_obj_get(yyjson_mut_doc_get_root(checkpoint),"translated");
+    b->reused=saved!=NULL;
     bool machine=b->openai||b->is_index;
     if(!saved&&b->is_index){
         if(!vr_subtitle_index_batch(s,b->index,b->source,b->count,b->span.start,b->span.end,p->style,context,&values,error))goto done;
@@ -638,7 +640,7 @@ static bool existing_serial_checkpoint(vr_subtitle_execution *s){
 bool vr_subtitle_translate_rows(vr_subtitle_execution *s,const vr_asr_overlap_cue *source,
     size_t count,vr_asr_overlap_cue **translated,yyjson_doc **metadata,vr_error *error){
     *translated=NULL;*metadata=NULL;
-    if(!count||!s->profile.translate)return true;
+    if(!count||!s->profile.translate)return vr_subtitle_report_progress(s,94,NULL,error);
     const vr_external_subtitle_profile *p=&s->profile;
     yyjson_val *profile=yyjson_doc_get_root(p->profile),*settings=yyjson_doc_get_root(p->translation_settings);
     yyjson_val *width=yyjson_obj_get(profile,"translate_batch_size"),*summary=yyjson_obj_get(profile,"translate_enable_summary");
@@ -685,7 +687,10 @@ bool vr_subtitle_translate_rows(vr_subtitle_execution *s,const vr_asr_overlap_cu
        !vr_subtitle_scene_plan_build(source,count,stride,options.parallelism>1&&pack,&plan,error)||
        !source_hash(source,count,options.source_hash,error)||
        !vr_rag_subtitle_prepare(s,source,count,openai,&rag,error))goto done;
+    vr_translation_progress stats={.batches=plan.batch_count,.rows=count,.parallelism=options.parallelism};
+    if(options.parallelism>1&&options.summary&&!vr_subtitle_report_progress(s,55,NULL,error))goto done;
     if(options.parallelism>1&&options.summary&&!video_overview(s,&options,settings,source,count,auto_shrink,error))goto done;
+    if(!vr_subtitle_report_progress(s,60,&stats,error))goto done;
     for(size_t i=0,scene=0;i<plan.batch_count;){
         if(!vr_subtitle_guard(s,error))goto done;
         translation_batch batch[TRANSLATION_PARALLEL_LIMIT]={0};
@@ -707,6 +712,10 @@ bool vr_subtitle_translate_rows(vr_subtitle_execution *s,const vr_asr_overlap_cu
         }
         if(!ready)goto done;
         i+=wave;
+        for(size_t j=0;j<wave;j++)stats.reused+=batch[j].reused;
+        stats.completed=i;
+        stats.translated=plan.batches[i-1].end;
+        if(!vr_subtitle_report_progress(s,60U+(unsigned)(28*i/plan.batch_count),&stats,error))goto done;
     }
     if(!root||!vr_rag_subtitle_metadata(meta,root,&rag)||
        !yyjson_mut_obj_add_val(meta,root,"translation_scenes",vr_subtitle_scene_json(meta,&plan,settings,options.parallelism))||
@@ -716,6 +725,7 @@ bool vr_subtitle_translate_rows(vr_subtitle_execution *s,const vr_asr_overlap_cu
         if(error->code==VR_ERROR_CONFLICT||s->db_failed||s->commit_uncertain)goto done;
         vr_error_clear(error);
     }
+    if(!vr_subtitle_report_progress(s,94,NULL,error))goto done;
     if(!(*metadata=yyjson_mut_val_imut_copy(root,NULL)))goto done;
     *translated=out;out=NULL;ok=true;
 done:
