@@ -3,6 +3,7 @@
 #include "videoroll/crypto.h"
 #include "videoroll/secret_compat.h"
 #include "videoroll/json.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -146,11 +147,17 @@ void vr_model_translation_free(vr_model_translation *t){
 bool vr_model_translation_retry_delay(unsigned configured,unsigned attempt,const vr_model_result *r,
                                       bool malformed_single,uint64_t *delay_ms){
     if(!r||!delay_ms)return false;
-    unsigned attempts=configured<1U?1U:configured>5U?5U:configured;
+    unsigned attempts=configured<1U?1U:configured>11U?11U:configured;
     if(attempt>=attempts-1U)return false;
     if(r->outcome==VR_MODEL_SUCCESS&&malformed_single){*delay_ms=2000U;return true;}
     bool retry=r->outcome==VR_MODEL_TRANSPORT_ERROR||r->outcome==VR_MODEL_READ_ERROR||
         (r->outcome==VR_MODEL_HTTP_ERROR&&(r->status==429||r->status==500||r->status==502||r->status==503||r->status==504));
-    if(retry)*delay_ms=1000U*(1U<<attempt);
+    if(retry){
+        *delay_ms=1000U*(1U<<(attempt>3U?3U:attempt));
+        if(r->has_retry_after&&isfinite(r->retry_after)&&r->retry_after>0){
+            uint64_t upstream=(uint64_t)ceil(fmin(86400.0,r->retry_after)*1000.0);
+            if(upstream>*delay_ms)*delay_ms=upstream;
+        }
+    }
     return retry;
 }

@@ -369,7 +369,7 @@ done:
 
 /* Native media stages share the retry budget and the global error circuit. */
 static bool native_stage_fail(vr_db_pool *database,const vr_native_stage_lease *lease,
-                             const char *stage,const char *message,vr_error *error) {
+                             const char *stage,const char *message,bool scoped,vr_error *error) {
     vr_db_transaction *tx=NULL;
     vr_db_result *row=NULL;
     bool okay=false,triggered=false;
@@ -425,7 +425,7 @@ static bool native_stage_fail(vr_db_pool *database,const vr_native_stage_lease *
         " AND lease_until>clock_timestamp()",7,p,&row,error))goto done;
     if (vr_db_result_rows(row)!=1U)goto stale;
     vr_db_result_free(row);row=NULL;
-    if (!failure_record_queue_error(tx,task_id,stage,message,strlen(message),&triggered)) {
+    if (!scoped&&!failure_record_queue_error(tx,task_id,stage,message,strlen(message),&triggered)) {
         vr_error_set(error,VR_ERROR_INTERNAL,"unable to record stage queue failure");goto done;
     }
     const bool terminal=attempts>=max&&!triggered;
@@ -468,17 +468,22 @@ done:
 
 bool vr_native_subtitle_fail(vr_db_pool *db,const vr_native_subtitle_lease *lease,
                              const char *message,vr_error *error) {
-    return native_stage_fail(db,lease,"subtitle",message,error);
+    return native_stage_fail(db,lease,"subtitle",message,false,error);
+}
+
+bool vr_native_subtitle_scoped_fail(vr_db_pool *db,const vr_native_subtitle_lease *lease,
+                                    const char *message,vr_error *error) {
+    return native_stage_fail(db,lease,"subtitle",message,true,error);
 }
 
 bool vr_native_render_fail(vr_db_pool *db,const vr_native_stage_lease *lease,
                            const char *message,vr_error *error) {
-    return native_stage_fail(db,lease,"render",message,error);
+    return native_stage_fail(db,lease,"render",message,false,error);
 }
 
 bool vr_native_dubbing_fail(vr_db_pool *db,const vr_native_stage_lease *lease,
                             const char *message,vr_error *error) {
-    return native_stage_fail(db,lease,"dubbing",message,error);
+    return native_stage_fail(db,lease,"dubbing",message,false,error);
 }
 
 /* Rust Scheduler::defer_claim for local subtitle: no arbitrary error may
@@ -507,6 +512,13 @@ bool vr_native_subtitle_defer(vr_db_pool *database,const vr_native_subtitle_leas
         !memchr(lease->operation_key,'\0',sizeof(lease->operation_key))) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid native subtitle deferral");return false;
     }
+    char detail[sizeof(error->message)],delay[16];
+    unsigned seconds=60;
+    if(reason==VR_SUBTITLE_DEFER_PROVIDER&&error->code==VR_ERROR_RATE_LIMITED&&error->retry_after_seconds){
+        seconds=error->retry_after_seconds>86400?86400:error->retry_after_seconds;
+        snprintf(detail,sizeof(detail),"%s",error->message);message=detail;
+    }
+    snprintf(delay,sizeof(delay),"%u",seconds);
     snprintf(gen,sizeof(gen),"%d",lease->generation);
     const char *p[]={lease->task_id,lease->workflow_id,lease->job_id,lease->lease_token,gen,
                       lease->operation_key};
@@ -539,12 +551,12 @@ bool vr_native_subtitle_defer(vr_db_pool *database,const vr_native_subtitle_leas
      * UPDATE predicate is not evaluated before waiting on an unrelated Job lock. */
     if (!vr_db_transaction_query(tx,
         "UPDATE operation_inbox SET status='pending',lease_token=NULL,lease_owner=NULL,lease_until=NULL,"
-        " attempt_count=GREATEST(0,attempt_count-1),available_at=now()+CASE WHEN $7::text IS NULL"
-        " THEN interval '0 seconds' ELSE interval '60 seconds' END,last_error=COALESCE($7,last_error),updated_at=now()"
+        " attempt_count=GREATEST(0,attempt_count-1),available_at=clock_timestamp()+CASE WHEN $7::text IS NULL"
+        " THEN interval '0 seconds' ELSE $8::int*interval '1 second' END,last_error=COALESCE($7,last_error),updated_at=now()"
         " WHERE task_id=$1::uuid AND workflow_id=$2::uuid AND id=$3::uuid AND lease_token=$4::uuid"
         " AND generation=$5::integer AND stage='subtitle' AND operation_key=$6 AND status='running'"
         " AND runtime_engine='rust-v2' AND lease_until>clock_timestamp()",
-        7,(const char *const[]){p[0],p[1],p[2],p[3],p[4],p[5],message},&row,error))goto done;
+        8,(const char *const[]){p[0],p[1],p[2],p[3],p[4],p[5],message,delay},&row,error))goto done;
     unsigned long count=0;
     if (!vr_db_result_affected_rows(row,&count)||count!=1UL)goto stale;
     vr_db_result_free(row);row=NULL;
@@ -556,7 +568,7 @@ bool vr_native_subtitle_defer(vr_db_pool *database,const vr_native_subtitle_leas
         "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES(gen_random_uuid(),"
         " $1::uuid,$2::uuid,$3::text,jsonb_build_object('stage','subtitle','reason',$4::text))",4,
         (const char *const[]){lease->workflow_id,lease->job_id,message?"job.infrastructure_deferred":"job.global_paused",message},true,error))goto done;
-    if(message&&reason!=VR_SUBTITLE_DEFER_GPU&&
+    if(reason==VR_SUBTITLE_DEFER_DISK&&
        !failure_record_queue_error(tx,task_id,"subtitle",message,strlen(message),&triggered)) {
         vr_error_set(error,VR_ERROR_INTERNAL,"unable to record subtitle infrastructure deferral");goto done;
     }

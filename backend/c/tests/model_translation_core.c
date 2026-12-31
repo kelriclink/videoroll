@@ -14,23 +14,29 @@ static void observed(void *opaque,const vr_model_result *result){
 }
 static int policy(void){
     uint64_t delay=0;
-    for(unsigned limit=0;limit<=10U;limit++){
-        for(unsigned i=0;i<=6U;i++){
+    for(unsigned limit=0;limit<=12U;limit++){
+        for(unsigned i=0;i<=12U;i++){
             for(int kind=VR_MODEL_PENDING;kind<=VR_MODEL_LOCAL_ERROR;kind++){
                 for(long status=400;status<=599;status++){
                     for(unsigned malformed=0;malformed<=1U;malformed++){
                         vr_model_result r={.outcome=(vr_model_outcome)kind,.status=status};
-                        unsigned max=limit<1U?1U:limit>5U?5U:limit;
+                        unsigned max=limit<1U?1U:limit>11U?11U:limit;
                         bool format=kind==VR_MODEL_SUCCESS&&malformed;
                         bool expected=i+1U<max&&(format||kind==VR_MODEL_TRANSPORT_ERROR||kind==VR_MODEL_READ_ERROR||
                             (kind==VR_MODEL_HTTP_ERROR&&(status==429||status==500||status==502||status==503||status==504)));
                         bool actual=vr_model_translation_retry_delay(limit,i,&r,malformed!=0U,&delay);
-                        if(expected!=actual||(actual&&delay!=(format?2000U:1000U*(1U<<i))))return 1;
+                        if(expected!=actual||(actual&&delay!=(format?2000U:1000U*(1U<<(i>3U?3U:i)))))return 1;
                     }
                 }
             }
         }
     }
+    vr_model_result r={.outcome=VR_MODEL_HTTP_ERROR,.status=429,.has_retry_after=true,.retry_after=120};
+    if(!vr_model_translation_retry_delay(7,0,&r,false,&delay)||delay!=120000)return 1;
+    r.retry_after=0.2;
+    if(!vr_model_translation_retry_delay(7,2,&r,false,&delay)||delay!=4000)return 1;
+    r.retry_after=1e100;
+    if(!vr_model_translation_retry_delay(7,0,&r,false,&delay)||delay!=86400000)return 1;
     puts("PASS typed retry/backoff policy boundaries");return 0;
 }
 int main(int argc,char **argv){

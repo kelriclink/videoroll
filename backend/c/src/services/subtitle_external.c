@@ -46,18 +46,29 @@ static bool recognize(vr_subtitle_execution *s,const vr_video_probe *probe,vr_as
         vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"YouTube captions unavailable and fallback profile is not configured");return false;
     }
     int wav=-1;uint64_t size=0;
+    const vr_external_whisper *p=&s->profile.provider;
+    /* Resolve the queue before the runtime creates p->local. CUDA v1 only
+     * accepts index 0; OpenVINO defaults to GPU in local_asr_plan. */
+    const char *ov=yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(s->profile.settings),"openvino_device"));
+    const char *device=p->backend==VR_ASR_CUDA?"cuda:0":p->backend==VR_ASR_OV?(ov?ov:"GPU"):NULL;
+    if(device&&!vr_subtitle_cooldown(s->db,"local ASR device",device,NULL,0,0,error))return false;
     bool ok=audio(s,&wav,&size,error)&&vr_asr_windows(s,wav,size,probe->duration_seconds,rows,count,language,error);
+    if(!ok&&device&&error->code==VR_ERROR_UNAVAILABLE&&
+       (!strcmp(error->message,"cuda_gpu_not_ready")||!strcmp(error->message,"local ASR inference failed")))
+        (void)vr_subtitle_cooldown(s->db,"local ASR device",device,NULL,60,0,error);
     if(wav>=0)close(wav);
     return ok;
 }
 
-static bool settle_failure(vr_subtitle_execution *s,vr_error *error){
+static bool settle_failure(vr_subtitle_execution *s,bool translating,vr_error *error){
     if(s->stale){vr_error_clear(error);return true;}
     /* Leave a recoverable lease on database failure or unknown commit outcome. */
-    if(s->db_failed||s->commit_uncertain)return false;
+    if(s->db_failed||s->commit_uncertain||error->db_fault!=VR_DB_FAULT_NONE)return false;
     if(s->paused)return vr_native_subtitle_defer(s->db,&s->lease,VR_SUBTITLE_DEFER_GLOBAL_PAUSE,error);
     if(error->code==VR_ERROR_LOCK_BUSY)
         return vr_native_subtitle_defer(s->db,&s->lease,VR_SUBTITLE_DEFER_ASR_ADMISSION,error);
+    if(error->code==VR_ERROR_RATE_LIMITED&&error->retry_after_seconds)
+        return vr_native_subtitle_defer(s->db,&s->lease,VR_SUBTITLE_DEFER_PROVIDER,error);
     if(error->code==VR_ERROR_UNAVAILABLE){
         if(!strcmp(error->message,"cuda_gpu_not_ready"))
             return vr_native_subtitle_defer(s->db,&s->lease,VR_SUBTITLE_DEFER_GPU,error);
@@ -71,6 +82,9 @@ static bool settle_failure(vr_subtitle_execution *s,vr_error *error){
         return vr_native_subtitle_defer(s->db,&s->lease,VR_SUBTITLE_DEFER_DISK,error);
     vr_subtitle_log(s,VR_SUBTITLE_LOG_FAILURE);
     vr_error original=*error;
+    if((translating||!strncmp(original.message,"ASR ",4)||!strncmp(original.message,"external Whisper ",17))&&
+       (original.code==VR_ERROR_UNAVAILABLE||original.code==VR_ERROR_INVALID_CONFIGURATION||original.code==VR_ERROR_INVALID_ARGUMENT))
+        return vr_native_subtitle_scoped_fail(s->db,&s->lease,original.message,error);
     return vr_native_subtitle_fail(s->db,&s->lease,original.message[0]?original.message:"subtitle execution failed",error);
 }
 
@@ -93,22 +107,26 @@ bool vr_subtitle_external_tick(vr_db_pool *db,const vr_config *config,const char
     bool okay=vr_native_subtitle_claim_external(db,task,workflow,config->job_lease_seconds,
         vr_external_subtitle_admit,&s.profile,&s.lease,&claimed,error);
     if(okay&&claimed){
+        bool translating=false;
         *worked=true;
         okay=vr_subtitle_check(&s,true,error)&&vr_render_asset_verify(config,&s.profile.raw,s.profile.raw_size,
             true,vr_subtitle_guard,&s,error)&&vr_subtitle_mirror_start(&s,error);
         if(okay){
             vr_subtitle_log(&s,VR_SUBTITLE_LOG_START);
             okay=vr_probe_subtitle_media(config->ffprobe_binary,s.profile.raw.fd,&probe,vr_subtitle_guard,&s,error)&&
-                recognize(&s,&probe,&rows,&count,&language,error)&&
-                vr_subtitle_translate_rows(&s,rows,count,&translated,&translation,error)&&
-                vr_subtitle_output_prepare(&s.profile,&s.lease,&probe,rows,translated,count,language,
+                recognize(&s,&probe,&rows,&count,&language,error);
+            if(okay){
+                okay=vr_subtitle_translate_rows(&s,rows,count,&translated,&translation,error);
+                translating=!okay;
+            }
+            if(okay)okay=vr_subtitle_output_prepare(&s.profile,&s.lease,&probe,rows,translated,count,language,
                     yyjson_doc_get_root(translation),&out,error);
         }
         if(okay){
             vr_subtitle_log(&s,count?VR_SUBTITLE_LOG_OUTPUT:VR_SUBTITLE_LOG_NO_SPEECH);
             okay=vr_subtitle_publish_output(&s,&out,error);
         }
-        if(!okay)okay=settle_failure(&s,error);
+        if(!okay)okay=settle_failure(&s,translating,error);
     }
     yyjson_doc_free(translation);free(language);vr_asr_overlap_typed_free(rows,count);vr_asr_overlap_typed_free(translated,count);
     vr_subtitle_output_free(&out);vr_external_subtitle_profile_free(&s.profile);

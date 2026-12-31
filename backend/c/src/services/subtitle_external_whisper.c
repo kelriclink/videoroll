@@ -93,6 +93,10 @@ static size_t response_header(char *line,size_t size,size_t count,void *ctx){
         double seconds=strtod(value,&end);
         if(end!=value&&isfinite(seconds)&&seconds>=0&&end[strspn(end," \t\r\n")]==0)
             t->retry_after=seconds;
+        else if(strchr(value,',')){
+            time_t date=curl_getdate(value,NULL);
+            if(date!=(time_t)-1)t->retry_after=fmax(0,difftime(date,time(NULL)));
+        }
     }
     return n;
 }
@@ -346,6 +350,49 @@ done:
     return result;
 }
 
+/* DB time and an atomic max make the gate shared by workers/processes. Only
+ * a digest of the resource identity is persisted, never a URL or secret. */
+#define SCOPE_KEY "CASE WHEN $1::text='asr_groq' THEN 'runtime.asr.groq.cooldown' ELSE " \
+    "'runtime.subtitle.cooldown.'||md5(jsonb_build_array($1::text,$2::text,$3::text)::text) END"
+bool vr_subtitle_cooldown(vr_db_pool *db,const char *kind,const char *endpoint,const char *model,
+    unsigned seconds,long status,vr_error *error){
+    const char *read_sql="SELECT ceil((value_json->>'not_before')::numeric-extract(epoch FROM clock_timestamp()))::int,"
+        " value_json->>'status' FROM app_settings WHERE key=" SCOPE_KEY
+        " AND (value_json->>'not_before')::numeric>extract(epoch FROM clock_timestamp())";
+    const char *write_sql="INSERT INTO app_settings(key,value_json,version) VALUES (" SCOPE_KEY ","
+        " jsonb_build_object('not_before',extract(epoch FROM clock_timestamp())+$4::int,'status',$5::int),1)"
+        " ON CONFLICT(key) DO UPDATE SET value_json=CASE WHEN (app_settings.value_json->>'not_before')::numeric>"
+        " (excluded.value_json->>'not_before')::numeric THEN app_settings.value_json ELSE excluded.value_json END,"
+        " version=app_settings.version+1,updated_at=now()"
+        " RETURNING ceil((value_json->>'not_before')::numeric-extract(epoch FROM clock_timestamp()))::int,value_json->>'status'";
+    char delay[16],code[24];snprintf(delay,sizeof(delay),"%u",seconds);snprintf(code,sizeof(code),"%ld",status);
+    const char *args[]={kind,endpoint,model,delay,code};
+    vr_db_result *r=NULL;
+    vr_error query={0};
+    if(!vr_db_query_params(db,seconds?write_sql:read_sql,seconds?5:3,args,&r,&query)){
+        *error=query;return false;
+    }
+    if(!vr_db_result_rows(r)){vr_db_result_free(r);return true;}
+    long left=strtol(vr_db_result_value(r,0,0,NULL),NULL,10);
+    const char *raw=vr_db_result_value(r,0,1,NULL);
+    long http=raw?strtol(raw,NULL,10):0;
+    vr_db_result_free(r);
+    if(!seconds){
+        if(http)vr_error_set(error,VR_ERROR_UNAVAILABLE,"%s cooldown HTTP %ld",kind,http);
+        else vr_error_set(error,VR_ERROR_UNAVAILABLE,"%s cooldown",kind);
+    }
+    /* Already deferred: generic ASR/Index transport retry loops must not
+     * hold their worker slot or subdivide this task while a gate is active. */
+    error->code=VR_ERROR_RATE_LIMITED;
+    error->retry_after_seconds=left<1?1:left>86400?86400:(unsigned)left;
+    return false;
+}
+#undef SCOPE_KEY
+
+static unsigned cooldown_seconds(double after){
+    return (unsigned)ceil(fmin(86400.0,fmax(60.0,after)));
+}
+
 bool vr_external_whisper_request(const vr_config *config,vr_db_pool *db,const char *task,
     const vr_external_whisper *p,int fd,uint64_t bytes,vr_storage_digest_guard guard,
     void *ctx,yyjson_doc **response,vr_error *error) {
@@ -369,12 +416,14 @@ bool vr_external_whisper_request(const vr_config *config,vr_db_pool *db,const ch
     if((p->backend==VR_ASR_CF&&bytes>1100000U)||(p->backend!=VR_ASR_EXTERNAL&&bytes>24U*1024U*1024U)){
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"ASR audio window exceeds provider limit");return false;
     }
-    PGconn *conn=provider_slot(config,p->backend,(unsigned)cap,guard,ctx,error);
-    if(!conn)return false;
     bool extended=p->backend==VR_ASR_EXTERNAL,okay=false;
     const char *usage=p->backend==VR_ASR_CF?"asr_cloudflare":p->backend==VR_ASR_GROQ?"asr_groq":
         p->backend==VR_ASR_GENERIC?"asr_whisper":"asr_external_whisper";
+    if(!vr_subtitle_cooldown(db,usage,p->endpoint,NULL,0,0,error))return false;
+    PGconn *conn=provider_slot(config,p->backend,(unsigned)cap,guard,ctx,error);
+    if(!conn)return false;
     for(unsigned attempt=1; ;++attempt){
+        if(!vr_subtitle_cooldown(db,usage,p->endpoint,NULL,0,0,error))break;
         int64_t start=milliseconds();
         long status=0;
         bool canceled=false;
@@ -401,19 +450,14 @@ bool vr_external_whisper_request(const vr_config *config,vr_db_pool *db,const ch
             }
             break;
         }
+        if(status==429||status==502||status==503||status==504||(status==500&&t.retry_after>0)){
+            vr_error_set(error,VR_ERROR_UNAVAILABLE,"ASR HTTP %ld",status);
+            (void)vr_subtitle_cooldown(db,usage,p->endpoint,NULL,cooldown_seconds(t.retry_after),status,error);
+            break;
+        }
         if(p->backend==VR_ASR_GROQ){
             double wait=t.retry_after>=0?t.retry_after:3.0*(double)(1U<<(attempt-1U));
             wait=fmin(45.0,fmax(0.5,wait));
-            if(status==429){
-                char delay[24];snprintf(delay,sizeof(delay),"%.3f",wait);
-                PGresult *cool=PQexecParams(conn,"INSERT INTO app_settings(key,value_json,version) VALUES('runtime.asr.groq.cooldown',"
-                    "jsonb_build_object('not_before',extract(epoch from clock_timestamp())+$1::double precision),1) ON CONFLICT(key) DO UPDATE SET "
-                    "value_json=jsonb_build_object('not_before',GREATEST((app_settings.value_json->>'not_before')::double precision,"
-                    "(EXCLUDED.value_json->>'not_before')::double precision)),version=app_settings.version+1,updated_at=now()",
-                    1,NULL,(const char *const[]){delay},NULL,NULL,0);
-                bool saved=cool&&PQresultStatus(cool)==PGRES_COMMAND_OK;PQclear(cool);
-                if(!saved){vr_error_set(error,VR_ERROR_UNAVAILABLE,"Groq cooldown update failed");break;}
-            }
             bool retry=status==408||status==409||status==425||status==429||(status>=500&&status<=599)||
                 (!status&&code!=CURLE_FAILED_INIT&&code!=CURLE_OK);
             if(retry&&attempt<5){
@@ -437,6 +481,8 @@ bool vr_external_whisper_request(const vr_config *config,vr_db_pool *db,const ch
             vr_error_set(error,VR_ERROR_UNAVAILABLE,VR_ASR_CONNECTION_ERROR);
         else if(code!=CURLE_OK)vr_error_set(error,VR_ERROR_UNAVAILABLE,"ASR transport failed (%u)",(unsigned)code);
         else vr_error_set(error,VR_ERROR_UNAVAILABLE,"external Whisper response JSON invalid");
+        if(result.outcome==VR_MODEL_TRANSPORT_ERROR||result.outcome==VR_MODEL_READ_ERROR||status==500)
+            (void)vr_subtitle_cooldown(db,usage,p->endpoint,NULL,60,0,error);
         break;
     }
     PQfinish(conn);free(t.body);return okay;
@@ -446,6 +492,8 @@ bool vr_subtitle_chat_request(vr_db_pool *db,const vr_native_subtitle_lease *lea
     vr_model_result *result,vr_error *e){
     *result=(vr_model_result){.outcome=VR_MODEL_LOCAL_ERROR};
     if(!vr_curl_runtime_init(e)||!guard(ctx,e))return false;
+    if(!vr_subtitle_cooldown(db,"translation provider",provider->endpoint,NULL,0,0,e)||
+       !vr_subtitle_cooldown(db,"translation model",provider->endpoint,provider->model,0,0,e))return false;
     bool index=!strcmp(provider->api_type,"index_translate");
     transfer t={.fd=-1,.json=payload,.chat=provider,.body_limit=index?8U*1024U*1024U:0};
     vr_external_whisper endpoint={.endpoint=provider->endpoint,.secret=provider->api_key};
@@ -479,13 +527,24 @@ bool vr_subtitle_chat_request(vr_db_pool *db,const vr_native_subtitle_lease *lea
     }
     free(t.body);
     vr_error ignored={0};
-    if(code!=CURLE_FAILED_INIT)(void)vr_model_usage_record(db,provider->endpoint,provider->model,
-        operation,lease->task_id,result,&ignored);
+    bool rows=!strcmp(operation,"subtitle_translate")||!strcmp(operation,"subtitle_translate_repair");
+    if(rows&&result->outcome!=VR_MODEL_SUCCESS&&code!=CURLE_FAILED_INIT)
+        (void)vr_model_translation_usage(db,provider->endpoint,provider->model,operation,lease->task_id,result,false,&ignored);
+    else if(!rows&&code!=CURLE_FAILED_INIT)
+        (void)vr_model_usage_record(db,provider->endpoint,provider->model,operation,lease->task_id,result,&ignored);
     vr_translation_trace_finish(t.trace,result->outcome==VR_MODEL_SUCCESS);
     if(result->outcome==VR_MODEL_HTTP_ERROR)
         vr_error_set(e,VR_ERROR_UNAVAILABLE,"subtitle translation provider HTTP %ld",status);
     else if(result->outcome!=VR_MODEL_SUCCESS)
         vr_error_set(e,result->outcome==VR_MODEL_LOCAL_ERROR?VR_ERROR_INTERNAL:VR_ERROR_UNAVAILABLE,
             "subtitle translation transport or response failed (%u)",(unsigned)result->outcome);
+    /* Index has a separate bounded retry policy for transient errors. */
+    if(status==429||((!index||result->has_retry_after)&&
+       (result->outcome==VR_MODEL_TRANSPORT_ERROR||result->outcome==VR_MODEL_READ_ERROR||
+        status==502||status==503||status==504||(status==500&&result->has_retry_after)))){
+        bool limited=status==429;
+        return vr_subtitle_cooldown(db,limited?"translation model":"translation provider",provider->endpoint,
+            limited?provider->model:NULL,cooldown_seconds(result->retry_after),status>=400?status:0,e);
+    }
     return result->outcome==VR_MODEL_SUCCESS;
 }

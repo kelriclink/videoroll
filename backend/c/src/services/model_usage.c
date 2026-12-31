@@ -131,6 +131,7 @@ struct vr_model_usage_capture {
     long status;
     uint32_t latency;
     vr_model_token_counts counts;
+    bool translation,valid;
 };
 void vr_model_usage_capture_free(vr_model_usage_capture **owned){
     if(!owned||!*owned)return;
@@ -181,9 +182,20 @@ static bool persist_capture(vr_db_pool *database,const vr_model_usage_capture *c
     (void)snprintf(latency,sizeof(latency),"%u",(unsigned)c->latency);
     (void)snprintf(price,sizeof(price),"%lld",(long long)cost);
     const char *failure=error_type(c->outcome);
+    char detail[224];
+    const char *message=failure?"model HTTP/transport/response failure":NULL;
+    if(c->translation&&(!c->valid||failure)){
+        if(!failure)failure="InvalidTranslation";
+        bool transport=c->status>=100&&c->outcome!=VR_MODEL_TRANSPORT_ERROR&&c->outcome!=VR_MODEL_READ_ERROR;
+        bool retry=c->outcome!=VR_MODEL_HTTP_ERROR||c->status==408||c->status==429||c->status>=500;
+        snprintf(detail,sizeof(detail),"{\"transport_success\":%s,\"response_valid\":%s,"
+            "\"translation_valid\":false,\"failure_reason\":\"%s\",\"retry_required\":%s}",
+            transport?"true":"false",c->outcome==VR_MODEL_SUCCESS?"true":"false",failure,retry?"true":"false");
+        message=detail;
+    }
     const char *params[]={c->task,c->provider,c->model_label,c->operation_label,
-        c->outcome==VR_MODEL_SUCCESS?"true":"false",c->status?status:NULL,in,out,total,latency,
-        priced?price:NULL,failure,failure?"model HTTP/transport/response failure":NULL};
+        !failure?"true":"false",c->status?status:NULL,in,out,total,latency,
+        priced?price:NULL,failure,message};
     static const char sql[]=
         "INSERT INTO ai_usage_events(id,task_id,provider,model,operation,success,status_code,input_tokens,output_tokens,total_tokens,"
         "latency_ms,estimated_cost_microusd,error_type,error_message) VALUES(gen_random_uuid(),$1::uuid,$2,$3,$4,$5::boolean,$6::integer,"
@@ -202,6 +214,14 @@ bool vr_model_usage_record(vr_db_pool *database,const char *endpoint,const char 
     vr_model_usage_capture_free(&capture);return ok;
 }
 
+bool vr_model_translation_usage(vr_db_pool *db,const char *endpoint,const char *model,
+    const char *operation,const char *task,const vr_model_result *result,bool valid,vr_error *e){
+    vr_model_usage_capture *capture=NULL;
+    if(!db||!capture_result(endpoint,model,operation,task,result,&capture,e))return false;
+    capture->translation=true;capture->valid=valid;
+    bool ok=persist_capture(db,capture,e);
+    vr_model_usage_capture_free(&capture);return ok;
+}
 static bool usage_task(const char *task){
     if(!task)return true;
     if(strnlen(task,37U)!=36U)return false;

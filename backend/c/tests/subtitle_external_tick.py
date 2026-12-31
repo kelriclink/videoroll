@@ -352,7 +352,11 @@ def machine_translation_differential(root, audio, env, rust_env, server):
         for ids in (rust, native):
             totals = sql(f"SELECT count(*)||':'||sum(total_tokens) FROM ai_usage_events "
                          f"WHERE task_id='{ids[0]}' AND operation LIKE 'subtitle_translate%' AND success")
-            assert totals == "3:90", totals
+            # C records the incomplete draft as invalid; the repair and the
+            # next complete batch succeed. All three calls remain billable.
+            assert totals == ("3:90" if ids == rust else "2:60"), totals
+            assert sql(f"SELECT sum(total_tokens) FROM ai_usage_events WHERE task_id='{ids[0]}' "
+                       "AND operation LIKE 'subtitle_translate%'") == "90"
         c_tick(env, {"ids": native})
         assert snap({"ids": rust})["render"] == snap({"ids": native})["render"]
         print(f"PASS serial OpenAI request, repair, usage and artifact parity (thinking={thinking}, SSE={sse})", flush=True)
