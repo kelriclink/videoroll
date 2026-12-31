@@ -71,6 +71,7 @@
 #include <unicode/utf8.h>
 #include <unicode/uchar.h>
 #include "videoroll/task_read.h"
+#include "videoroll/task_publish_reconcile.h"
 #include "videoroll/download_runtime.h"
 #include "videoroll/task_playout.h"
 #include "videoroll/task_create.h"
@@ -1358,7 +1359,7 @@ static bool public_auth_endpoint(const vr_route_contract *route) {
 
 static bool query_limit(struct lws *wsi, char value[32], long long *limit,
                         bool *provided) {
-    char raw[64];
+    char raw[320]; /* lws copies intervening query fragments too */
     char *end = NULL;
     long long parsed;
     int length = lws_get_urlarg_by_name_safe(wsi, "limit", raw, (int)sizeof(raw));
@@ -1368,7 +1369,7 @@ static bool query_limit(struct lws *wsi, char value[32], long long *limit,
         (void)snprintf(value, 32U, "%d", 50);
         return true;
     }
-    if ((size_t)length >= sizeof(raw) - 1U || length == 0) {
+    if (length >= 63 || length == 0 || strlen(raw) != (size_t)length) {
         return false;
     }
     errno = 0;
@@ -1385,14 +1386,25 @@ static bool query_limit(struct lws *wsi, char value[32], long long *limit,
     return snprintf(value, 32U, "%lld", parsed) > 0;
 }
 
-static bool query_status(struct lws *wsi, char status[64], bool *provided) {
-    int length = lws_get_urlarg_by_name_safe(wsi, "status", status, 64);
+/* lws_get_urlarg_by_name_safe returns "absent" on an oversized preceding
+ * argument. Bound every fragment first, including the name and '='. */
+static bool task_query_bounded(struct lws *wsi) {
+    for (int i = 0; i < 64; ++i) {
+        int len = lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, i);
+        if (len <= 0) return true;
+        if (len > 258) return false;
+    }
+    return false;
+}
+
+static bool query_status(struct lws *wsi, char status[320], bool *provided) {
+    int length = lws_get_urlarg_by_name_safe(wsi, "status=", status, 320);
     *provided = length >= 0;
     if (length < 0) {
         status[0] = '\0';
         return true;
     }
-    return length > 0 && length < 63 && vr_task_status_valid(status);
+    return length > 0 && length < 63 && strlen(status) == (size_t)length && vr_task_status_valid(status);
 }
 
 static int respond_task_read(struct lws *wsi, vr_http_session *session,
@@ -1418,7 +1430,7 @@ static int respond_task_read(struct lws *wsi, vr_http_session *session,
 
 static int list_tasks(struct lws *wsi, vr_http_session *session,
                       const vr_http_context *context) {
-    char status[64];
+    char status[320];
     char limit_value[32];
     bool status_provided;
     bool limit_provided;
@@ -1427,7 +1439,7 @@ static int list_tasks(struct lws *wsi, vr_http_session *session,
     vr_error error;
     vr_task_read_status result;
 
-    if (!query_status(wsi, status, &status_provided)) {
+    if (!task_query_bounded(wsi) || !query_status(wsi, status, &status_provided)) {
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid TaskStatus filter\"}");
     }
@@ -1437,9 +1449,18 @@ static int list_tasks(struct lws *wsi, vr_http_session *session,
     }
     (void)limit_provided;
     (void)limit_value;
-    result = vr_task_list_json(context->database, context->config->storage_root,
-                               status_provided ? status : NULL,
-                               limit, &payload, &error);
+    char cursor_buf[320], q_buf[320];
+    int cn = lws_get_urlarg_by_name_safe(wsi, "cursor=", cursor_buf, (int)sizeof(cursor_buf));
+    int qn = lws_get_urlarg_by_name_safe(wsi, "q=", q_buf, (int)sizeof(q_buf));
+    const char *cursor = cn < 0 ? NULL : cursor_buf;
+    const char *q = qn <= 0 ? NULL : q_buf;
+    if (cn > 64 || qn > 256 || (cursor && strlen(cursor) != (size_t)cn) ||
+        (q && strlen(q) != (size_t)qn) || !vr_task_cursor_valid(cursor)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"invalid cursor or search query\"}");
+    }
+    result = vr_task_list_page_json(context->database, status_provided ? status : NULL,
+                                    limit, cursor, q, &payload, &error);
     if (result != VR_TASK_READ_OK) {
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                               "{\"detail\":\"internal server error\"}");
@@ -7150,6 +7171,12 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     static const vr_route_contract browser_refusal_route = {
         .service="orchestrator_api", .path="/", .handler="refuse_browser_service_method"
     };
+    static const vr_route_contract reconcile_route = {
+        .service = "orchestrator_api", .method = "POST", .path = "/tasks/{id}/reconcile",
+        .handler = "reconcile_task"
+    };
+    if (!internal_service && route == NULL && path && !strcmp(session->method, "POST") &&
+        vr_route_path_matches(reconcile_route.path, path)) route = &reconcile_route;
     static const vr_route_contract task_pipeline_route = {
         .service = "orchestrator_api", .method = "GET", .path = "/tasks/{id}/pipeline",
         .handler = "get_task_pipeline"
@@ -8127,6 +8154,19 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
           strcmp(route->handler, "revoke_enrollment") == 0))) {
         return render_management_handler(wsi, session, context, path,
                                          route->handler);
+    }
+    if (route == &reconcile_route) {
+        char id[37], message[VR_HTTP_PATH_CAPACITY + 256U];
+        vr_error error;
+        bool repaired;
+        vr_json_payload payload = {0};
+        if (!read_task_uuid_from_path(path, "/reconcile", id, message))
+            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST, message);
+        if (!vr_task_publish_reconcile(context->database, (const char *const[]){id}, 1, &repaired, 1, &error))
+            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                  "{\"detail\":\"task reconciliation failed\"}");
+        vr_task_read_status result = vr_task_get_visible_json(context->database, id, &payload, &error);
+        return respond_task_read(wsi, session, result, &payload);
     }
     if (read_method && strcmp(route->handler, "list_tasks") == 0) {
         return list_tasks(wsi, session, context);

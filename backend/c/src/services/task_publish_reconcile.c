@@ -1,4 +1,5 @@
 #include "videoroll/task_publish_reconcile.h"
+#include "videoroll/task_read.h"
 #include "publish_batch_reconcile_internal.h"
 
 #include <stdio.h>
@@ -531,4 +532,27 @@ bool vr_task_publish_reconcile(vr_db_pool *database,
     memcpy(repaired, changed, task_count * sizeof(*repaired));
     vr_error_clear(error);
     return true;
+}
+
+/* This is only a shortlist. The existing transaction must revalidate ownership,
+ * blockers and publication receipts under lock before writing anything. */
+bool vr_task_reconcile_tick(vr_db_pool *database, char after[37], vr_error *error) {
+    const char *ids[8];
+    bool repaired[8];
+    vr_db_result *rows = NULL;
+    if (!vr_db_query_params(database,
+        "SELECT t.id::text FROM tasks t WHERE ($1::uuid IS NULL OR t.id>$1)"
+        " AND t.runtime_owner='rust' AND t.status NOT IN ('published','canceled')"
+        " AND t.stopped_status IS NULL AND t.active_publish_batch_id IS NULL"
+        " AND EXISTS(SELECT FROM publish_jobs p WHERE p.task_id=t.id"
+        " AND p.batch_id IS NULL AND p.state='published')"
+        " AND NOT EXISTS(SELECT FROM publish_batches b WHERE b.task_id=t.id)"
+        " ORDER BY t.id LIMIT 8", 1, (const char *const[]){*after ? after : NULL}, &rows, error)) return false;
+    size_t count = vr_db_result_rows(rows);
+    for (size_t i = 0; i < count; i++) ids[i] = vr_db_result_value(rows, i, 0, NULL);
+    bool ok = vr_task_publish_reconcile(database, ids, count, repaired, count, error);
+    if (count == 8) memcpy(after, ids[count-1], 37);
+    else *after = 0;
+    vr_db_result_free(rows);
+    return ok;
 }

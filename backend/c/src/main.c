@@ -4,6 +4,8 @@
 #include "videoroll/config.h"
 #ifdef VR_HAVE_BACKEND_LIBRARIES
 #include "videoroll/admin_auth.h"
+#include "videoroll/task_read.h"
+#include <sys/resource.h>
 #include "app/download_worker.h"
 #include "app/background_worker.h"
 #include "services/dubbing_worker.h"
@@ -115,6 +117,8 @@ static void print_usage(const char *program) {
     (void)printf("  %s youtube-home-worker\n", program);
     (void)printf("  %s scan-youtube-home-due\n", program);
     (void)printf("  %s publish-cleanup-worker\n", program);
+    (void)printf("  %s task-summary-worker | task-summary-tick\n", program);
+    (void)printf("  %s publish-reconcile-worker | publish-reconcile-tick\n", program);
     (void)printf("  %s publish-cleanup-tick\n", program);
     (void)printf("  %s publish-batch-finished-worker\n", program);
     (void)printf("  %s publish-batch-finished-tick\n", program);
@@ -763,6 +767,44 @@ static void terminal_scan_resident_tick(vr_db_pool *db, const vr_config *config,
     (void)context;
     (void)vr_terminal_scan_tick(db, config, &maintenance_stopping);
 }
+
+typedef struct {
+    bool summary;
+    char after[37];
+    int status;
+} task_maintenance;
+
+static void task_maintenance_tick(vr_db_pool *db, const vr_config *config, void *context) {
+    task_maintenance *state = context;
+    vr_error error = {0};
+    bool ok = state->summary ? vr_task_summary_tick(db, config->storage_root, state->after, &error)
+                             : vr_task_reconcile_tick(db, state->after, &error);
+    if (!ok) fprintf(stderr, "task maintenance tick: %s\n", error.message);
+    state->status = ok ? 0 : 1;
+}
+
+static int task_maintenance_run(bool summary, bool resident) {
+    vr_config config;
+    vr_error error = {0};
+    vr_db_pool *db = NULL;
+    task_maintenance state = {.summary = summary};
+    if (summary && setpriority(PRIO_PROCESS, 0, 15) != 0) perror("summary worker priority");
+    if (!vr_config_load(&config, &error)) {
+        fprintf(stderr, "task maintenance config: %s\n", error.message);
+        return 2;
+    }
+    /* Both workers retain the shortlist result (one connection) while writing. */
+    const size_t connections = 2U;
+    if (resident) return run_resident_worker(&config, summary ? "task summary" : "publish reconcile",
+                                             summary ? 5 : 15, connections, NULL, task_maintenance_tick, &state, NULL);
+    if (!vr_db_pool_open(config.database_url, connections, 10U, &db, &error)) {
+        fprintf(stderr, "task maintenance database: %s\n", error.message);
+        return 1;
+    }
+    task_maintenance_tick(db, &config, &state);
+    vr_db_pool_close(db);
+    return state.status;
+}
 #endif
 
 static int terminal_scan(bool resident) {
@@ -1346,6 +1388,12 @@ int main(int argc, char **argv) {
         return 2;
 #endif
     }
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    if (argc == 2 && (!strcmp(argv[1], "task-summary-worker") || !strcmp(argv[1], "task-summary-tick") ||
+                      !strcmp(argv[1], "publish-reconcile-worker") || !strcmp(argv[1], "publish-reconcile-tick"))) {
+        return task_maintenance_run(argv[1][0] == 't', strstr(argv[1], "-worker") != NULL);
+    }
+#endif
     if (argc == 2 && (!strcmp(argv[1], "publish-cleanup-worker") || !strcmp(argv[1], "publish-cleanup-tick"))) {
         return publish_outbox(!strcmp(argv[1], "publish-cleanup-worker"), false);
     }

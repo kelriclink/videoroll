@@ -1017,6 +1017,13 @@ bool vr_youtube_downloaded_info_persist(vr_db_transaction *tx,const char *storag
         8,(const char *const[]){task_id,info->video_id,info->title,info->description,info->webpage_url,
                               info->uploader,info->upload_date,info->has_duration?info->duration:NULL},error) ||
         !downloaded_info_command(tx,
+        "INSERT INTO task_media_summary(task_id,storage_key,title,author,duration_seconds,thumbnail_url)"
+        " VALUES($1::uuid,$2,$3,$4,$5::int,left($6,4096)) ON CONFLICT(task_id) DO UPDATE SET"
+        " storage_key=EXCLUDED.storage_key,title=EXCLUDED.title,author=EXCLUDED.author,"
+        " duration_seconds=EXCLUDED.duration_seconds,thumbnail_url=EXCLUDED.thumbnail_url",
+        6,(const char *const[]){task_id,info->key,info->title,info->uploader,
+                              info->has_duration?info->duration:NULL,info->thumbnail},error) ||
+        !downloaded_info_command(tx,
         "INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"
         " VALUES($1,$2,$3::bigint,'live',now()+interval '2 days') ON CONFLICT(storage_key) DO NOTHING",
         3,(const char *const[]){info->key,info->sha,info->bytes},error) ||
