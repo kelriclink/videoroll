@@ -120,6 +120,17 @@ def check(db, storage):
     assert sql(f"SELECT count(*) FROM assets WHERE storage_key='{first}'") == "0"
     assert tick() == "" and state() == cursor  # restart before the due time
     due()
+    # Discovery still works, but the plan's table fence now fails. Do not
+    # swallow this as a candidate skip or checkpoint beyond task 129.
+    sql("ALTER TABLE storage_object_refs RENAME TO refs_temporarily_missing")
+    failed = subprocess.run([str(C), "terminal-cleanup-tick"], env=env, text=True,
+                            capture_output=True, timeout=30)
+    assert failed.returncode == 1 and "terminal scan incomplete" in failed.stderr, failed
+    saved = state()
+    assert saved["rust_scan_after_id"] == uid(128) and saved["rust_scan_after_at"] == STAMP
+    assert "rust_scan_next_due_at" not in saved and (storage / tail).exists()
+    sql("ALTER TABLE refs_temporarily_missing RENAME TO storage_object_refs")
+    print("PASS plan database failure preserves cursor, due time and candidate")
     assert "scanned=7 matched=1 removed=1" in tick()  # 129..135: failed only, still TTL=0
     assert state()["rust_scan_after_id"] is None and state()["rust_scan_after_at"] is None
     assert not (storage / tail).exists()
@@ -155,7 +166,7 @@ def check(db, storage):
 PASSWORD = secrets.token_hex(16)
 
 
-def main():
+def main(test=check):
     name = "vr-terminal-scan-test-" + secrets.token_hex(5)
     subprocess.run(["docker", "run", "-d", "--pull=never", "--name", name, "-p", "127.0.0.1::5432",
                     "-e", f"POSTGRES_PASSWORD={PASSWORD}", "pgvector/pgvector:pg18"], check=True, stdout=subprocess.DEVNULL)
@@ -172,7 +183,7 @@ def main():
             with path.open("rb") as source:
                 subprocess.run([*db[:2], "-i", *db[2:], "-q"], stdin=source, check=True, capture_output=True, timeout=30)
         with tempfile.TemporaryDirectory(prefix="vr-terminal-scan-") as directory:
-            check(db, Path(directory))
+            test(db, Path(directory))
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", name], check=True, stdout=subprocess.DEVNULL)
 

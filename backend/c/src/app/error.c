@@ -7,6 +7,7 @@ void vr_error_clear(vr_error *error) {
         return;
     }
     error->code = VR_ERROR_NONE;
+    error->db_fault = VR_DB_FAULT_NONE;
     error->message[0] = '\0';
     error->system_errno = 0;
 }
@@ -18,6 +19,7 @@ void vr_error_set(vr_error *error, vr_error_code code, const char *format, ...) 
         return;
     }
     error->code = code;
+    error->db_fault = VR_DB_FAULT_NONE;
     error->system_errno = 0;
     va_start(args, format);
     (void)vsnprintf(error->message, sizeof(error->message), format, args);

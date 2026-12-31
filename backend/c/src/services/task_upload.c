@@ -3,6 +3,7 @@
 #include "videoroll/task_upload.h"
 
 #include "videoroll/artifact_commit.h"
+#include "videoroll/error_policy.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
 #include "videoroll/storage.h"
@@ -1121,7 +1122,14 @@ static int commit_asset(vr_task_upload *upload, const char *key,
     status = response_status;
 done:
     vr_db_result_free(result);
-    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    /* Never advertise retry for a lost COMMIT reply or failed post-commit
+     * response read. Only an open, confirmed rolled-back write is replayable. */
+    if (transaction != NULL && vr_db_transaction_rollback_checked(transaction) &&
+        status == 500 && upload->outcome == VR_ARTIFACT_ABORTED &&
+        vr_error_is_database_failure(&error) && vr_error_is_retryable(&error)) {
+        *detail = "service unavailable: upload database temporarily busy";
+        return 503;
+    }
     if (status == 500) *detail = detail_internal;
     return status;
 }

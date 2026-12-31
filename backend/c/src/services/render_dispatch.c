@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/render_dispatch.h"
+#include "videoroll/error_policy.h"
 #include "local_render.h"
 #include "render_input.h"
 
@@ -21,6 +22,7 @@ typedef struct {
     unsigned seconds;
     struct timespec checked;
     bool paused,stale,db_failed,reconciliation_required;
+    vr_error heartbeat_error;
 } dispatch_guard;
 
 static int bounded_setting(const char *key,int fallback,int low,int high) {
@@ -150,7 +152,10 @@ static bool check_lease(dispatch_guard *g,bool force,vr_error *error) {
         " AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation))"
         " RETURNING j.id) SELECT paused,EXISTS(SELECT 1 FROM beat) FROM gate";
     vr_db_result *r=NULL;
-    if (!vr_db_query_params(g->db,sql,6,p,&r,error)) {g->db_failed=true;return false;}
+    if (!vr_db_query_params(g->db,sql,6,p,&r,error)) {
+        /* The media layer may replace its callback error on unwind. */
+        vr_render_database_error(error);g->heartbeat_error=*error;return false;
+    }
     const char *pvalue=vr_db_result_value(r,0,0,NULL),*held=vr_db_result_value(r,0,1,NULL);
     g->paused=pvalue&&!strcmp(pvalue,"t");
     g->stale=!g->paused&&(!held||strcmp(held,"t"));
@@ -173,17 +178,22 @@ static bool lock_job(vr_db_transaction *tx,const char *const p[],vr_error *error
         exactly_one(tx,"SELECT id FROM vr2_jobs WHERE " LEASE_MATCH " FOR UPDATE",5,p,error);
 }
 
-static bool pause_job(dispatch_guard *g,vr_error *error) {
+/* Claim debits attempts. Refund only the still-current lease, atomically with
+ * its event; failed fencing or uncertain settlement must never be replayed. */
+static bool return_job(dispatch_guard *g,vr_error_action action,vr_error *error) {
     vr_db_transaction *tx=NULL;
     char gen[16];snprintf(gen,sizeof(gen),"%d",g->lease.generation);
-    const char *p[]={g->lease.job_id,g->lease.workflow_id,g->lease.task_id,g->lease.lease_token,gen};
+    const char *delay=g->paused||action==VR_ACTION_RETURN?"0":action==VR_ACTION_BACKOFF?"5":
+        action==VR_ACTION_PAUSE?"300":"30";
+    const char *kind=g->paused?"job.global_paused":action==VR_ACTION_PAUSE?"job.storage_paused":"job.deferred";
+    const char *p[]={g->lease.job_id,g->lease.workflow_id,g->lease.task_id,g->lease.lease_token,gen,delay,kind};
     if (!vr_db_transaction_begin(g->db,&tx,error)) return false;
     if (!lock_job(tx,p,error)||!exactly_one(tx,
         "WITH paused AS (UPDATE vr2_jobs SET state='pending',lease_token=NULL,lease_until=NULL,"
-        " attempts=GREATEST(0,attempts-1),available_at=now(),updated_at=now() WHERE " LEASE_MATCH " RETURNING id,workflow_id)"
+        " attempts=GREATEST(0,attempts-1),available_at=now()+$6::int*interval '1 second',updated_at=now() WHERE " LEASE_MATCH " RETURNING id,workflow_id)"
         " INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
-        " SELECT gen_random_uuid(),workflow_id,id,'job.global_paused',jsonb_build_object('stage','render','reason',NULL)"
-        " FROM paused RETURNING id",5,p,error)) {vr_db_transaction_rollback(tx);return false;}
+        " SELECT gen_random_uuid(),workflow_id,id,$7,jsonb_build_object('stage','render','reason',NULL)"
+        " FROM paused RETURNING id",7,p,error)) {vr_db_transaction_rollback(tx);return false;}
     return vr_db_transaction_commit(tx,error);
 }
 
@@ -455,14 +465,23 @@ static bool render_tick(vr_db_pool *db,const vr_config *config,const char *task,
     vr_render_subtitle_free(&subtitle);
     vr_render_input_free(&input);
     if (okay) {*completed=true;return true;}
-    if (g.db_failed||g.stale||g.reconciliation_required) return false;
+    if (g.db_failed||g.stale||g.reconciliation_required||vr_error_requires_reconciliation(error)) return false;
+    if (g.heartbeat_error.code!=VR_ERROR_NONE) *error=g.heartbeat_error;
     vr_error original=*error;
-    if (g.paused) return pause_job(&g,error);
-    if (!check_lease(&g,true,error)) return g.paused?pause_job(&g,error):false;
+    if (g.paused) return return_job(&g,VR_ACTION_RETURN,error);
+    if (!vr_error_consumes_attempt(&original)&&original.code!=VR_ERROR_NONE) {
+        if (!return_job(&g,vr_error_policy(&original),error)) return false;
+        *error=original;return false;
+    }
+    if (!check_lease(&g,true,error)) {
+        if (g.paused) return return_job(&g,VR_ACTION_RETURN,error);
+        if (g.heartbeat_error.code!=VR_ERROR_NONE&&return_job(&g,vr_error_policy(&g.heartbeat_error),error))
+            *error=g.heartbeat_error;
+        return false;
+    }
     /* Return the attempt failure for CLI diagnostics after durable retry
      * bookkeeping. SQL/connection errors are never classified as media. */
-    if (original.code!=VR_ERROR_UNAVAILABLE&&
-        !vr_native_render_fail(db,&g.lease,original.message[0]?original.message:"render attempt failed",error)) return false;
+    if (!vr_native_render_fail(db,&g.lease,original.message[0]?original.message:"render attempt failed",error)) return false;
     *error=original;return false;
 }
 

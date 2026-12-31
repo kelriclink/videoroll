@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "videoroll/db.h"
+#include "videoroll/error_policy.h"
 #include "videoroll/db_recommend_read.h"
 #include "recommend_read_queries.h"
 
@@ -216,6 +217,7 @@ static bool acquire_connection(vr_db_pool *pool, unsigned int timeout_seconds,
         if (!any_leased) {
             (void)pthread_mutex_unlock(&pool->mutex);
             vr_error_set(error, VR_ERROR_INTERNAL, "no usable PostgreSQL connections remain");
+            if (error) error->db_fault = VR_DB_FAULT_CONNECTION;
             return false;
         }
         ++pool->waiters;
@@ -236,6 +238,7 @@ static bool acquire_connection(vr_db_pool *pool, unsigned int timeout_seconds,
         (void)pthread_mutex_unlock(&pool->mutex);
         vr_error_set(error, VR_ERROR_INTERNAL,
                      closing ? "database pool is closing" : "database connection pool timed out");
+        if (error) error->db_fault = VR_DB_FAULT_CONNECTION;
     }
     return false;
 }
@@ -469,6 +472,7 @@ static bool execute_query(vr_db_connection *slot, bool prepared, const char *sql
         : PQexecParams(slot->connection, sql, parameter_count, NULL, values, NULL, NULL, 0);
     if (query_result == NULL) {
         vr_error_set(error, VR_ERROR_INTERNAL, "PostgreSQL query failed");
+        if (error) error->db_fault = VR_DB_FAULT_CONNECTION;
         return false;
     }
     status = PQresultStatus(query_result);
@@ -482,6 +486,9 @@ static bool execute_query(vr_db_connection *slot, bool prepared, const char *sql
                 : VR_ERROR_INTERNAL;
         PQclear(query_result);
         vr_error_set(error, error_code, "PostgreSQL rejected a parameterized query");
+        if (error && PQstatus(slot->connection) == CONNECTION_BAD)
+            error->db_fault = VR_DB_FAULT_CONNECTION;
+        else vr_error_mark_database(error);
         return false;
     }
     *result = query_result;
@@ -809,11 +816,13 @@ static bool begin_transaction(vr_db_pool *pool, vr_db_transaction **transaction,
     result = PQexec(pool->connections[connection_index].connection,
                     read_only ? "BEGIN READ ONLY" : "BEGIN");
     if (result == NULL || PQresultStatus(result) != PGRES_COMMAND_OK) {
+        const bool disconnected = !result || PQstatus(pool->connections[connection_index].connection) == CONNECTION_BAD;
         if (result != NULL) {
             PQclear(result);
         }
         release_connection(pool, connection_index);
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to begin PostgreSQL transaction");
+        if (error) error->db_fault = disconnected ? VR_DB_FAULT_CONNECTION : VR_DB_FAULT_QUERY;
         return false;
     }
     PQclear(result);
@@ -908,6 +917,7 @@ bool vr_db_transaction_commit_checked(vr_db_transaction *transaction, bool *unkn
     free(transaction);
     if (!succeeded) {
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to commit PostgreSQL transaction");
+        if (error) error->db_fault = uncertain ? VR_DB_FAULT_COMMIT_UNKNOWN : VR_DB_FAULT_QUERY;
         return false;
     }
     vr_error_clear(error);

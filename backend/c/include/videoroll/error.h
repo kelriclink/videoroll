@@ -14,8 +14,17 @@ typedef enum {
     VR_ERROR_CONFLICT,
     VR_ERROR_UNAVAILABLE,
     VR_ERROR_LOCK_BUSY,
-    VR_ERROR_QUERY_CANCELED
+    VR_ERROR_QUERY_CANCELED,
+    VR_ERROR_RATE_LIMITED,
+    VR_ERROR_STOPPING
 } vr_error_code;
+
+/* Preserve provenance when a service exposes a coarser public code. In
+ * particular INTERNAL, LOCK_BUSY and UNAVAILABLE also occur outside SQL. */
+typedef enum {
+    VR_DB_FAULT_NONE, VR_DB_FAULT_CONNECTION, VR_DB_FAULT_QUERY,
+    VR_DB_FAULT_LOCK, VR_DB_FAULT_CANCELED, VR_DB_FAULT_COMMIT_UNKNOWN
+} vr_db_fault;
 
 typedef struct {
     vr_error_code code;
@@ -23,6 +32,7 @@ typedef struct {
     /* Native syscall errno when the error is an actual OS failure. Zero is
      * not an IO classification; DB/protocol/validation errors stay distinct. */
     int system_errno;
+    vr_db_fault db_fault;
 } vr_error;
 
 void vr_error_clear(vr_error *error);

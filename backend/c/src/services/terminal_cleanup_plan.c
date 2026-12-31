@@ -66,13 +66,16 @@ bool vr_terminal_cleanup_resource_key(const char *key,const char *task,bool *kno
     const char *second=strchr(slash+1,'/');char parsed[37];
     return second&&vr_subtitle_uuid(slash+1,(size_t)(second-slash-1),parsed)&&!strcmp(parsed,task);
 }
-static bool add_key(vr_cleanup_task_plan *out,const char *key,size_t n,bool explicit_row) {
+static bool no_memory(vr_error *e) {
+    vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"cleanup plan allocation failed");return false;
+}
+static bool add_key(vr_cleanup_task_plan *out,const char *key,size_t n,bool explicit_row,vr_error *e) {
     if(!key||n>1024U||memchr(key,0,n)||!vr_storage_key_valid(key,n))return false;
     for(size_t i=0;i<out->count;++i)if(strlen(out->keys[i].key)==n&&!memcmp(out->keys[i].key,key,n)){
         out->keys[i].explicit_row|=explicit_row;return true;
     }
     if(out->count==VR_CLEANUP_KEYS)return false;
-    char *copy=malloc(n+1U);if(!copy)return false;
+    char *copy=malloc(n+1U);if(!copy)return no_memory(e);
     memcpy(copy,key,n);copy[n]=0;out->keys[out->count++]=(vr_cleanup_key){copy,explicit_row,VR_CLEANUP_HOLD};return true;
 }
 static int cmp_key(const void *a,const void *b) {
@@ -105,7 +108,8 @@ static bool batch_safe(vr_db_transaction *tx,const char *task,const atomic_bool 
      " AND finished_at<=now()-interval '24 hours' AND (cleanup_enqueued_at IS NULL OR isfinite(cleanup_enqueued_at)),false)"
      " FROM publish_batches WHERE task_id=$1::uuid ORDER BY created_at DESC,id DESC LIMIT 1001";
     vr_db_result *r=NULL;char **seen=calloc(BATCH_KEYS_LIMIT,sizeof(*seen));size_t count=0;bool ok=false;
-    *safe=true;if(!seen||!query(tx,sql,1,&task,&r,e)||vr_db_result_rows(r)>BATCH_LIMIT)goto done;
+    if(!seen)return no_memory(e);
+    *safe=true;if(!query(tx,sql,1,&task,&r,e)||vr_db_result_rows(r)>BATCH_LIMIT)goto done;
     for(size_t i=0;i<vr_db_result_rows(r);++i){
         size_t n=0;const char *raw=vr_db_result_value(r,i,0,&n);vr_json_document *doc=NULL;
         if(!active(cancel,end)||!raw||!vr_json_parse(raw,n,BATCH_JSON_LIMIT,&doc,e))goto done;
@@ -118,7 +122,8 @@ static bool batch_safe(vr_db_transaction *tx,const char *task,const atomic_bool 
             if(!valid)break;
             bool prior=false;for(size_t k=0;k<count;++k)if(!strcmp(seen[k],keys[j])){prior=true;break;}
             if(!prior){
-                if(count==BATCH_KEYS_LIMIT||!(seen[count]=strdup(keys[j]))){valid=false;break;}
+                if(count==BATCH_KEYS_LIMIT){valid=false;break;}
+                if(!(seen[count]=strdup(keys[j]))){valid=no_memory(e);break;}
                 ++count;current=true;
             }
         }
@@ -158,7 +163,10 @@ static bool plan_locked(bool scheduled,vr_db_transaction *tx,const char *task,co
     vr_error_clear(e);
     memset(out,0,sizeof(*out));
     int64_t end=deadline();
-    if(!tx||!canonical_task(task)||orphan_count>VR_CLEANUP_KEYS||(!orphan_keys&&orphan_count)||!active(cancel,end))
+    if(!active(cancel,end)){
+        vr_error_set(e,VR_ERROR_UNAVAILABLE,"cleanup plan interrupted");return false;
+    }
+    if(!tx||!canonical_task(task)||orphan_count>VR_CLEANUP_KEYS||(!orphan_keys&&orphan_count))
         return fail(e,"invalid cleanup task plan");
     vr_db_result *r=NULL;bool ok=false;
     char status[24];
@@ -179,12 +187,12 @@ static bool plan_locked(bool scheduled,vr_db_transaction *tx,const char *task,co
             size_t n=0;const char *key=vr_db_result_value(r,i,0,&n);
             bool known=false;
             if(scheduled&&!vr_terminal_cleanup_resource_key(key,task,&known))continue;
-            if(!active(cancel,end)||!add_key(out,key,n,true))goto done;
+            if(!active(cancel,end)||!add_key(out,key,n,true,e))goto done;
         }
     }
     for(size_t i=0;i<orphan_count;++i){
         bool known=false;const char *key=orphan_keys[i];
-        if(!active(cancel,end)||!key||!vr_terminal_cleanup_resource_key(key,task,&known)||!add_key(out,key,strlen(key),false))goto done;
+        if(!active(cancel,end)||!key||!vr_terminal_cleanup_resource_key(key,task,&known)||!add_key(out,key,strlen(key),false,e))goto done;
     }
     /* Match all UUID forms accepted by native_key_task. Filter by owner
      * before materialization so unrelated registered objects cannot exhaust
@@ -200,7 +208,7 @@ static bool plan_locked(bool scheduled,vr_db_transaction *tx,const char *task,co
         size_t n=0;const char *key=vr_db_result_value(r,i,0,&n);char owner[37];
         if(!active(cancel,end))goto done;
         if(!key)goto done;
-        if(vr_terminal_native_key_task(key,n,owner)&&!strcmp(owner,task)&&!add_key(out,key,n,false))goto done;
+        if(vr_terminal_native_key_task(key,n,owner)&&!strcmp(owner,task)&&!add_key(out,key,n,false,e))goto done;
     }
     if(!out->count){ok=true;goto done;}
     if(!command(tx,"LOCK TABLE assets, subtitles, storage_objects, storage_object_refs, render_executions IN SHARE ROW EXCLUSIVE MODE NOWAIT",e))goto done;
@@ -232,7 +240,11 @@ static bool plan_locked(bool scheduled,vr_db_transaction *tx,const char *task,co
     qsort(out->keys,out->count,sizeof(out->keys[0]),cmp_key);ok=active(cancel,end);
 done:
     vr_db_result_free(r);
-    if(!ok){vr_terminal_cleanup_plan_clear(out);if(e->code==VR_ERROR_NONE)fail(e,"cleanup task candidate query failed");}
+    if(!ok){
+        vr_terminal_cleanup_plan_clear(out);
+        if(e->code==VR_ERROR_NONE&&!active(cancel,end))vr_error_set(e,VR_ERROR_UNAVAILABLE,"cleanup plan interrupted");
+        if(e->code==VR_ERROR_NONE)fail(e,"invalid or oversized cleanup candidate");
+    }
     return ok;
 }
 

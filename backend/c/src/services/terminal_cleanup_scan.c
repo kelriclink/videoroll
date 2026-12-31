@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "videoroll/terminal_cleanup_scan.h"
+#include "videoroll/error_policy.h"
 #include "videoroll/terminal_cleanup_fs.h"
 #include "videoroll/terminal_cleanup_lock.h"
 #include "videoroll/terminal_cleanup_plan.h"
@@ -93,8 +94,13 @@ static bool process(scan *s,const char *id,const vr_terminal_orphans *files,vr_e
        !exec(tx,"SET LOCAL lock_timeout='250ms'",0,NULL,e)||!exec(tx,"SET LOCAL statement_timeout='5s'",0,NULL,e)||
        !owned(tx,s,e))goto done;
     if(!vr_terminal_cleanup_legacy_locked(tx,id,(const char *const *)files->keys,files->count,NULL,&plan,e)){
-        /* Oversized, malformed or locked candidates must not starve the tail. */
-        s->deferred++;ok=true;goto done;
+        /* Parent contention is handled by SKIP LOCKED. A failed table fence,
+         * canceled query or allocation failure is not a bad candidate: abort
+         * the page before advancing its durable cursor. */
+        if(!vr_error_is_database_failure(e)&&(e->code==VR_ERROR_CONFLICT||e->code==VR_ERROR_INVALID_ARGUMENT)){
+            s->deferred++;vr_error_clear(e);ok=true;
+        }
+        goto done;
     }
     if(!plan.reference_fence_observed||!plan.native_batch_safe){ok=true;goto done;}
     if(!exec(tx,"SELECT 1 FROM app_settings WHERE key='storage.retention' FOR SHARE",0,NULL,e)||
@@ -106,7 +112,7 @@ static bool process(scan *s,const char *id,const vr_terminal_orphans *files,vr_e
     if(!stamp)goto done;
     int64_t cutoff=strtoll(stamp,NULL,10);
     stages=calloc(plan.count,sizeof(*stages));
-    if(!stages)goto done;
+    if(!stages){vr_error_set(e,VR_ERROR_OUT_OF_MEMORY,"terminal stage allocation failed");goto done;}
     for(size_t i=0;i<plan.count;i++){
         if(!running(s))goto done;
         if(plan.keys[i].kind!=VR_CLEANUP_LEGACY_SNAPSHOT)continue;
@@ -115,8 +121,9 @@ static bool process(scan *s,const char *id,const vr_terminal_orphans *files,vr_e
         vr_error item={0};uint64_t bytes=0;
         bool deleted=exec(tx,"DELETE FROM subtitles WHERE task_id=$1::uuid AND storage_key=$2",2,p,&item)&&
                      exec(tx,"DELETE FROM assets WHERE task_id=$1::uuid AND storage_key=$2",2,p,&item);
-        vr_terminal_file_result result=deleted?vr_terminal_stage_before(s->root,s->lease.owner,
-            s->scanned*VR_CLEANUP_KEYS+i,key,NULL,&stages[i],&bytes,cutoff,&item):VR_TERMINAL_FILE_FAILED;
+        if(!deleted){*e=item;goto done;}
+        vr_terminal_file_result result=vr_terminal_stage_before(s->root,s->lease.owner,
+            s->scanned*VR_CLEANUP_KEYS+i,key,NULL,&stages[i],&bytes,cutoff,&item);
         if(result==VR_TERMINAL_FILE_ERROR||result==VR_TERMINAL_FILE_CANCELLED){*e=item;goto done;}
         if(result==VR_TERMINAL_FILE_REMOVED||result==VR_TERMINAL_FILE_MISSING)removed++;
         else if(!exec(tx,"ROLLBACK TO SAVEPOINT legacy_key",0,NULL,e))goto done;

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "render_input.h"
+#include "videoroll/error_policy.h"
 #include "videoroll/crypto.h"
 #include "videoroll/download_reuse.h"
 #include "videoroll/json.h"
@@ -15,7 +16,8 @@
 #define SUBTITLE_LIMIT (32U*1024U*1024U)
 
 void vr_render_database_error(vr_error *error) {
-    if (error->code==VR_ERROR_INTERNAL||error->code==VR_ERROR_LOCK_BUSY)
+    vr_error_mark_database(error);
+    if (vr_error_is_database_failure(error))
         error->code=VR_ERROR_UNAVAILABLE;
 }
 
