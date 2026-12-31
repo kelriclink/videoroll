@@ -1,0 +1,12 @@
+.youdub .youdub-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr));
+  gap: var(--vr-space-3);
+  border: 1px solid var(--vr-border);
+  background: var(--vr-bg);
+  padding: var(--vr-space-4);
+  border-radius: var(--vr-panel-radius);
+}
+.youdub select { width: min(100%, 28rem); }
+.youdub .vr-details summary { color: var(--vr-text); font-weight: 600; }
+.youdub .vr-details input[type="number"] { width: 8rem; }

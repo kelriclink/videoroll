@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>VideoRoll · 发布与视频设置离线回归</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../src/styles.css">
+</head>
+<body>
+  <section class="vr-section">
+    <h1 id="result" role="status">正在测试发布、YouTube 与配音设置…</h1>
+    <ol id="checks"></ol>
+    <pre id="error" class="vr-error"></pre>
+  </section>
+  <div id="fixture" hidden></div>
+  <script type="module">
+    // Isolate every read, write, subscription and poll before importing the real router.
+    window.VIDEOROLL_CONFIG = { ORCHESTRATOR_URL: "/mock" };
+    const root = document.querySelector("#fixture");
+    const result = document.querySelector("#result");
+    const checks = document.querySelector("#checks");
+    const find = selector => root.querySelector(selector);
+    const button = text => [...root.querySelectorAll("button")].find(node => node.textContent === text);
+    const input = (node, value) => {
+      node.value = value;
+      node.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const clickRoute = name => find(`a[href="#/settings/${name}"]`).click();
+    function check(value, label) {
+      if (!value) throw new Error(label);
+      const li = document.createElement("li");
+      li.textContent = label;
+      checks.append(li);
+    }
+    async function wait(test, label) {
+      const start = performance.now();
+      while (!test()) {
+        if (performance.now() - start > 3000) throw new Error(`等待超时：${label}`);
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    function fail(error) {
+      result.textContent = "FAIL";
+      document.querySelector("#error").textContent = error?.stack ?? String(error);
+    }
+    window.addEventListener("error", event => fail(event.error));
+    window.addEventListener("unhandledrejection", event => fail(event.reason));
+    const timers = new Map();
+    window.setInterval = (fn, delay) => { timers.set(delay, fn); return delay; };
+    window.clearInterval = id => timers.delete(id);
+    const writes = [];
+    const errors = [];
+    const publish = { version: 1, default_meta: { title: "old" }, upload_workers: 4 };
+    const youtube = { proxy: "", home_scan_min_duration_seconds: 0 };
+    const native = { engine: "youdub:voxcpm2", tts_provider: "voxcpm2", installed: true, moss_installed: true, enabled: true, active_jobs: 0 };
+    let conflict = false;
+    let hold = false;
+    let release;
+    let polling = false;
+    let inFlight;
+    let subscription;
+    let allow = true;
+    let prompts = 0;
+    const realtime = { subscribe(topics, onEvent, resync, { signal }) { subscription = { topics, onEvent, resync, signal }; } };
+    const feedback = { confirm: async () => { prompts++; return allow; }, toast(message) { if (message.kind === "error") errors.push(message); } };
+    window.fetch = async (url, init) => {
+      const path = new URL(url, location.href).pathname;
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (init.method && init.method !== "GET") writes.push({ method: init.method, path, body, match: init.headers.get("If-Match") });
+      switch (path) {
+        case "/mock/bilibili/publish/settings":
+          if (body?.default_meta) {
+            if (hold) await new Promise(resolve => { release = resolve; });
+            publish.version++;
+            if (conflict) {
+              conflict = false;
+              publish.default_meta = { title: "remote" };
+              return Response.json({ current: { version: publish.version } }, { status: 409 });
+            }
+            publish.default_meta = body.default_meta;
+          } else if (body) Object.assign(publish, body);
+          return Response.json(publish);
+        case "/mock/bilibili/auth/settings": return Response.json({ cookie_set: true });
+        case "/mock/settings/publish/platforms": return Response.json({ platforms: { bilibili: true } });
+        case "/mock/settings/publish/social/accounts": return Response.json({ detail: "SAU unavailable" }, { status: 503 });
+        case "/mock/settings/youtube":
+          if (body) Object.assign(youtube, body);
+          return Response.json(youtube);
+        case "/mock/settings/youtube/home_scan/run": return Response.json({ created_task_ids: ["task"], log_lines: ["<em>sample</em>"] });
+        case "/mock/settings/dubbing":
+          if (polling) {
+            inFlight = init.signal;
+            return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+          }
+          return Response.json({ native, worker: { state: "idle" } });
+        case "/mock/settings/dubbing/provider":
+          native.tts_provider = body.provider;
+          native.engine = `youdub:${body.provider}`;
+          return Response.json(native);
+        case "/mock/settings/dubbing/moss-batch": return Response.json(Object.assign(native, body));
+        default: throw new Error(`未模拟的请求：${path}`);
+      }
+    };
+
+    let stop;
+    try {
+      // Pairing belongs to task submission, not to global settings. Exercise the
+      // shared selector directly with fixtures; no task or publish API is called.
+      const { buildBilibiliMultipartParts: pair } = await import("../src/lib/publish.js");
+      const assets = ["video_final", "video_raw", "video_dubbed"].map((kind, i) =>
+        ({ kind, storage_key: ["p1", "raw", "p2"][i], task_id: "a" }));
+      const job = { task_id: "a", status: "succeeded", output: { video_key: "p2", subtitle_video_key: "p1" } };
+      for (const key of ["p1", "raw", undefined]) {
+        const parts = pair([{ ...job, output: { ...job.output, subtitle_video_key: key } }], assets);
+        check(parts.video_key === "p1" && parts.video_parts.map(part => part.video.key).join() === "p1,p2",
+          `双分 P 有序配对：配音输入 ${key ?? "未声明"}`);
+      }
+      for (const [description, patch, files, selection] of [
+        ["跨任务作业", { task_id: "b" }], ["失败作业", { status: "failed" }], ["缺少 P2", {}, assets.slice(0, 2)],
+        ["缺少选定 P1", {}, assets, "missing"], ["以原片替代 P1", {}, assets, "raw"],
+        ["未登记输入", { output: { video_key: "p2", subtitle_video_key: "other" } }],
+        ["重复成品键", { output: { video_key: "p1" } }],
+        ["跨任务 P2", {}, [assets[0], { ...assets[2], task_id: "b" }]],
+        ["P2 类型不符", {}, [assets[0], { ...assets[2], kind: "video_raw" }]],
+      ]) {
+        let rejected = false;
+        try { pair([{ ...job, ...patch }], files ?? assets, selection); } catch { rejected = true; }
+        check(rejected, `双分 P 拒绝：${description}`);
+      }
+
+      history.replaceState(null, "", "#/settings/bilibili");
+      const { startRouter, canLeave } = await import("../src/router.js");
+      stop = startRouter({ outlet: root, realtime, feedback });
+      await wait(() => find("textarea")?.value.includes("old") && root.textContent.includes("SAU unavailable"), "发布设置首次加载");
+      const meta = find("textarea");
+      const workers = find("#bili-upload-workers");
+      check(!meta.disabled && subscription.topics.join() === "publishing", "账号服务故障不阻断 B 站编辑和实时订阅");
+      input(workers, "6");
+      input(meta, '{"title":"mine"}');
+      publish.version = 2;
+      publish.default_meta = { title: "other" };
+      await subscription.resync();
+      input(meta, '{"title":"edited"}');
+      button("保存模板").click();
+      check(!writes.length && button("保存模板").disabled && button("恢复默认").disabled && workers.value === "6",
+        "v1→v2 刷新后保留并发草稿，继续编辑不解除模板冲突");
+      button("确认覆盖服务器版本").click();
+      await wait(() => !button("恢复默认").disabled, "确认覆盖");
+      const forced = writes.at(-1);
+      check(forced.match === "*" && forced.body.force && forced.body.version === null && forced.body.default_meta.title === "edited",
+        "只有显式覆盖使用 If-Match: *、空版本与 force");
+      input(meta, '{"title":"local"}');
+      conflict = true;
+      button("保存模板").click();
+      await wait(() => !button("重新加载服务器版本").disabled, "409 补读");
+      check(writes.at(-1).match === "3" && writes.at(-1).body.version === 3 && !writes.at(-1).body.force && meta.value.includes("local"),
+        "普通保存发送基线版本，409 缺模板时保留本地并重新 GET");
+      button("重新加载服务器版本").click();
+      check(JSON.parse(meta.value).title === "remote", "重载未重复序列化远端 JSON");
+      hold = true;
+      input(meta, '{"title":"submitted"}');
+      button("保存模板").click();
+      await wait(() => release, "延迟保存开始");
+      input(meta, '{"title":"later"}');
+      release();
+      await wait(() => !button("保存模板").disabled, "延迟保存结束");
+      check(meta.value.includes("later"), "慢保存仅确认已提交的编辑版本");
+      button("保存上传并发").click();
+      await wait(() => !button("保存模板").disabled, "保存并发");
+      check(JSON.stringify(writes.at(-1).body) === '{"upload_workers":6}' && meta.value.includes("later"), "上传并发不夹带模板");
+      allow = false;
+      check(!await canLeave(), "未保存模板可以取消离开");
+      allow = true;
+      clickRoute("youtube");
+      await wait(() => find("fieldset")?.disabled === false, "YouTube 设置");
+      check(subscription.signal.aborted && !document.querySelector('link[href$="SettingsPublishPage.css"]'), "离页注销发布订阅和样式");
+      const proxy = find('[name="proxy"]');
+      input(proxy, "http://example.invalid");
+      input(find('[name="parallel_download_connections"]'), "12");
+      button("保存下载并发设置").click();
+      await wait(() => !button("刷新").disabled, "保存并发设置");
+      check(JSON.stringify(writes.at(-1).body) === '{"parallel_download_enabled":true,"parallel_download_connections":12}'
+        && find('[name="home_scan_min_duration_seconds"]').value === "0", "YouTube 并发独立保存且零秒阈值有效");
+      button("立即扫描一次").click();
+      await wait(() => find("pre") && !button("刷新").disabled, "首页扫描");
+      check(writes.at(-1).method === "POST" && writes.at(-1).body === null && !find("pre em") && proxy.value === "http://example.invalid",
+        "扫描无请求体，不覆盖代理草稿，日志按文本展示");
+      allow = false;
+      const before = prompts;
+      button("刷新").click();
+      await wait(() => prompts > before, "刷新确认");
+      check(proxy.value === "http://example.invalid" && !await canLeave(), "刷新取消后保留 YouTube 草稿与离开守卫");
+      allow = true;
+      clickRoute("dubbing");
+      await wait(() => find("select")?.disabled === false, "配音设置");
+      const size = find('input[max="32"]');
+      input(size, "20");
+      native.tts_auto_batch = false;
+      timers.get(5000)();
+      await wait(() => !button("刷新").disabled, "配音轮询");
+      check(size.value === "20" && !find('details input[type="checkbox"]').checked, "配音轮询仅同步未修改字段");
+      const switchTo = value => {
+        const select = find("select");
+        select.value = value;
+        select.dispatchEvent(new Event("change"));
+        return wait(() => !select.disabled, "切换模型");
+      };
+      await switchTo("moss-tts");
+      input(find('input[max="600"]'), "64");
+      button("保存批量设置").click();
+      await wait(() => !button("刷新").disabled, "MOSS 设置");
+      check(writes.at(-1).path.endsWith("/moss-batch") && writes.at(-1).body.moss_batch_size === 16
+        && writes.at(-1).body.moss_idle_seconds === 64, "MOSS 批量配置不使用 Vox 草稿");
+      await switchTo("voxcpm2");
+      check(size.value === "20", "切回 Vox 后恢复原草稿");
+      polling = true;
+      timers.get(5000)();
+      stop();
+      check(inFlight.aborted && !timers.size && await canLeave(), "卸载中止在途读取并清理定时器及离开守卫");
+      check(!errors.length, "无意外操作错误");
+      result.textContent = `PASS · ${checks.children.length} 项`;
+    } catch (error) { fail(error); }
+    finally { stop?.(); }
+  </script>
+</body>
+</html>
