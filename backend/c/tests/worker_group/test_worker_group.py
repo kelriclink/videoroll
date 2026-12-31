@@ -17,6 +17,7 @@ GATES = {
     "VIDEOROLL_V2_ENABLE_SAU_PUBLISH": "true",
     "VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI": "true",
     "VIDEOROLL_V2_NATIVE_OUTBOX_ONLY": "true",
+    "VIDEOROLL_V2_C_PUBLISH_CLEANUP": "true",
 }
 ROLES = ("worker-maintenance", "auth-login-limit-gc", "storage-retention-worker",
          "publish-timeout-worker", "publish-batch-finished-worker", "publish-cleanup-worker",
@@ -32,6 +33,7 @@ class WorkerGroup(unittest.TestCase):
         cls.binary = Path(work.name) / "stub"
         subprocess.run(["cc", "-std=c17", "-Wall", "-Wextra", "-Wpedantic", "-Wconversion",
                         "-Wshadow", "-Wstrict-prototypes", "-Werror", "-I", APP,
+                        "-I", APP.parents[1] / "include",
                         HERE / "fixture.c", APP / "worker_group.c", "-Wl,--wrap=fork",
                         "-o", cls.binary], env={"PATH": "/usr/bin:/bin", "TMPDIR": work.name},
                        check=True, timeout=20)
@@ -87,6 +89,10 @@ class WorkerGroup(unittest.TestCase):
             self.finish(self.start(ROLES[0], invalid, **GATES), 2, 0)
         for gated in ROLES[4:]:
             self.finish(self.start(ROLES[0], gated), 2, 0)
+        for missing in ("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY", "VIDEOROLL_V2_C_PUBLISH_CLEANUP"):
+            env = {key: value for key, value in GATES.items() if key != missing}
+            self.finish(self.start(ROLES[0], "publish-cleanup-worker", **env), 2, 0)
+            self.assertIn(missing.encode(), os.pread(self.log.fileno(), 16384, 0))
 
     def test_selected_only(self):
         for roles, signo in ((ROLES, signal.SIGTERM), ((RECOVERY,), signal.SIGINT),

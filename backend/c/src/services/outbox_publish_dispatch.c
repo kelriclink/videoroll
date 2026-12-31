@@ -1,4 +1,5 @@
 #include "videoroll/outbox_publish_cleanup_dispatch.h"
+#include "videoroll/publish_cleanup_gate.h"
 #include "videoroll/outbox_publish_cleanup.h"
 #include "videoroll/outbox_batch_finished.h"
 
@@ -33,8 +34,7 @@ bool vr_outbox_publish_native_only(void) {
 }
 
 bool vr_outbox_publish_cleanup_enabled(void) {
-    const char *gate = getenv("VIDEOROLL_V2_C_PUBLISH_CLEANUP");
-    return gate && !strcmp(gate,"true") && vr_outbox_publish_native_only();
+    return vr_publish_cleanup_missing_flag() == NULL;
 }
 
 static bool page(vr_db_pool *db, const vr_publish_outbox_cursor *c, const char *task_name,

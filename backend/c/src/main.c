@@ -867,6 +867,10 @@ static int publish_outbox(bool resident, bool batch) {
         (void)fprintf(stderr, "%s requires native-only outbox mode\n", label);
         return 2;
     }
+    if (!batch && !vr_outbox_publish_cleanup_enabled()) {
+        (void)fprintf(stderr, "%s requires VIDEOROLL_V2_C_PUBLISH_CLEANUP=true\n", label);
+        return 2;
+    }
     vr_config config;
     vr_error error = {0};
     vr_db_pool *database = NULL;

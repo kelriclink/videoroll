@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #ifdef __linux__
+#include "videoroll/publish_cleanup_gate.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -29,7 +30,7 @@ static const role allowed[] = {
     {"auth-login-limit-gc", NULL, false},
     {"storage-retention-worker", NULL, false},
     {"publish-timeout-worker", NULL, false},
-    {"publish-cleanup-worker", "VIDEOROLL_V2_NATIVE_OUTBOX_ONLY", false},
+    {"publish-cleanup-worker", NULL, false},
     {"publish-batch-finished-worker", "VIDEOROLL_V2_NATIVE_OUTBOX_ONLY", false},
     {"social-reconcile-worker", "VIDEOROLL_V2_ENABLE_SAU_PUBLISH", false},
     {"bili-p2-reconcile-worker", "VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI", false}
@@ -56,8 +57,11 @@ static bool select_roles(int count, char **roles, worker *group) {
             if (!strcmp(roles[i], allowed[j].name)) selected = &allowed[j];
         }
         if (!selected || (selected->exclusive && count != 1)) return false;
-        if (selected->required_flag && !enabled(selected->required_flag)) {
-            fprintf(stderr, "worker-group: %s requires %s=true\n", selected->name, selected->required_flag);
+        const char *missing = !strcmp(selected->name, "publish-cleanup-worker")
+            ? vr_publish_cleanup_missing_flag()
+            : (selected->required_flag && !enabled(selected->required_flag) ? selected->required_flag : NULL);
+        if (missing) {
+            fprintf(stderr, "worker-group: %s requires %s=true\n", selected->name, missing);
             return false;
         }
         for (int j = 0; j < i; ++j) {

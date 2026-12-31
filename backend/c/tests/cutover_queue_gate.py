@@ -28,6 +28,14 @@ def exercise(env):
     assert not check(False)["blockers"]  # Empty queues still require a plan for future producers.
     check(True, *complete)
     check(True, *complete, "--capabilities-only", DATABASE_URL="not-a-db")
+    for flag in ("VIDEOROLL_V2_NATIVE_OUTBOX_ONLY", "VIDEOROLL_V2_C_PUBLISH_CLEANUP"):
+        disabled = {flag: "false", "DATABASE_URL": "not-a-db", "VIDEOROLL_C_ENABLE_WORKER_GROUP": "true"}
+        check(False, *complete, "--capabilities-only", **disabled)
+        for args in (("publish-cleanup-worker",), ("publish-cleanup-tick",),
+                     ("worker-group", "publish-cleanup-worker")):
+            rejected = subprocess.run([fixture.C, *args], env=env | disabled,
+                                      text=True, capture_output=True, timeout=5)
+            assert rejected.returncode == 2 and "requires" in rejected.stderr, rejected
     check(False, *batch_role, "--capabilities-only", DATABASE_URL="not-a-db")
     fixture.sql("""
         INSERT INTO tasks(id,source_type,source_license,status,runtime_owner)
