@@ -18,6 +18,10 @@ typedef struct {
 /* Maximum simultaneous state PNGs, excluding the reusable blank. Budget in bytes. */
 size_t vr_render_cache_batch(uint32_t width, uint32_t height, uint64_t budget);
 
+/* Production choice once the actual overlay dimensions are known. */
+bool vr_render_cache_worthwhile(const vr_render_cache_plan *plan, uint32_t width,
+    uint32_t height, uint64_t budget);
+
 /* Returns 200 for a plan or an ineligible input, 503 for parser bounds,
  * and 500 for allocation failure. The caller owns the returned buffers. */
 int vr_render_plan_event_cache(const char *text, size_t size, const char *rate,

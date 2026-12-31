@@ -154,13 +154,15 @@ def recovery(root, env, raw):
         "END IF; RETURN NEW; END $$; CREATE TRIGGER isolated_render_abort BEFORE INSERT ON workflow_events "
         "FOR EACH ROW EXECUTE FUNCTION isolated_render_abort()")
     c_tick(env, y, None)
-    assert job_state(y)[:4] == ["running", 1, None, None]
+    # A confirmed SQL rollback returns this lease without consuming an
+    # attempt (render_dispatch.c::return_job); no expired lease is needed.
+    assert job_state(y) == ["pending", 0, None, None, None, None], job_state(y)
     assert sql(f"SELECT count(*) FROM assets WHERE task_id='{ytask}' AND kind='video_final'") == "0"
     assert not (root / y["prepared"]).exists()
     assert not (root / f"v2/render/{ytask}/{yjob}-layout-v2.mp4").exists()
     assert not list(root.rglob(".vr-new-*"))
     sql("DROP TRIGGER isolated_render_abort ON workflow_events; DROP FUNCTION isolated_render_abort(); "
-        f"UPDATE vr2_jobs SET lease_until=now()-interval '1 sec',attempts=0 WHERE id='{yjob}'")
+        f"UPDATE vr2_jobs SET available_at=now() WHERE id='{yjob}'")
     c_tick(env, y)
     receipt(y, "dubbing")
     print("PASS local failed commit removes uncommitted files and permits recovery")
@@ -348,6 +350,19 @@ def ass_cache(root, env, device):
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=360x640:d=4:r=25",
                     "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-threads", "1", "-c:v", "libx264",
                     "-c:a", "aac", "-shortest", str(raw)], check=True, timeout=15)
+    # Five states pass the structural planner, but on a short, narrow band
+    # startup outweighs reuse. No blank or raster child should run at all.
+    env = dict(env, INTEL_GPU_RENDER_DEVICE=device)
+    short = seed(root, env, raw, {"render": {"use_intel_gpu": True}})
+    c_tick(env, short)
+    short_metrics = receipt(short, "dubbing")[0]["render_metrics"]
+    assert short_metrics["subtitle_overlay_mode"] == "live-band", short_metrics
+
+    # Keep the same cues and band, extending only the video so caching pays.
+    raw = root / "ass-cache-long.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=360x640:d=128:r=25",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=128", "-threads", "2", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-c:a", "aac", "-shortest", str(raw)], check=True, timeout=30)
     # Force each fallback with a partial output. Verify that the next process
     # starts with an empty output and use real FFmpeg for successful attempts.
     wrapper = root / "ffmpeg-ass-cache"
@@ -389,12 +404,12 @@ def ass_cache(root, env, device):
         assert timing(actual[1]) == timing(source[1])
         outputs[fail] = out
 
-    # Compare every frame across cache, band and full-frame libass. Count only
+    # Compare every frame of the first four seconds (all cues and transitions). Count only
     # bright subtitle pixels to tolerate VAAPI composition and encoding roundoff.
     frame_size = 360 * 640
     def bright_boxes(path):
         data = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0",
-            "-pix_fmt", "gray", "-threads", "1", "-f", "rawvideo", "-"], timeout=15)
+            "-frames:v", "100", "-pix_fmt", "gray", "-threads", "1", "-f", "rawvideo", "-"], timeout=15)
         assert len(data) == 100 * frame_size
         boxes = []
         for start in range(0, len(data), frame_size):

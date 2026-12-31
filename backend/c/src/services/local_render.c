@@ -410,7 +410,30 @@ static uint64_t cache_budget(void) {
     return mib*1024U*1024U;
 }
 
-typedef struct {char digest[65];size_t texture;uint64_t time;} cache_frame;
+typedef struct {unsigned char digest[32];size_t texture;uint64_t time;} cache_frame;
+
+/* The storage API emits lower-case hex. Keep only the binary SHA-256 and
+ * probe by its prefix; compare all 32 bytes even when two prefixes match.
+ * Slots store index + 1 (zero means empty), at most half full. */
+static unsigned digest_nibble(char c) {
+    return (unsigned)(c<='9'?c-'0':c-'a'+10);
+}
+
+static size_t cache_texture(cache_frame *frames,size_t i,const char hex[65],size_t *slots,size_t capacity) {
+    unsigned char *digest=frames[i].digest;
+    for (size_t j=0;j<32U;++j)
+        digest[j]=(unsigned char)(digest_nibble(hex[2U*j])*16U+digest_nibble(hex[2U*j+1U]));
+    uint32_t prefix;
+    memcpy(&prefix,digest,sizeof(prefix));
+    size_t slot=prefix%capacity;
+    while (slots[slot]) {
+        size_t previous=slots[slot]-1U;
+        if (!memcmp(frames[previous].digest,digest,32U)) return previous;
+        slot=(slot+1U)%capacity;
+    }
+    slots[slot]=i+1U;
+    return i;
+}
 
 static bool build_event_cache(const vr_config *config,int sub,const vr_video_probe *media,
     const vr_render_cache_plan *plan,subtitle_overlay *overlay,vr_storage_digest_guard guard,
@@ -423,6 +446,8 @@ static bool build_event_cache(const vr_config *config,int sub,const vr_video_pro
     cache_frame *frames=calloc(plan->count,sizeof(*frames));
     if (!frames) return false;
     bool okay=false;
+    size_t *slots=calloc(2U*plan->count,sizeof(*slots));
+    if (!slots) goto done;
     const uint64_t budget=cache_budget();
     vr_local_render_progress progress={.operation="ASS event cache blank frame"};
     char canvas[96];
@@ -433,10 +458,10 @@ static bool build_event_cache(const vr_config *config,int sub,const vr_video_pro
             guard,NULL,context,error)) goto done;
     /* Bound the transient PNGs in addition to the retained cache. All batch
      * clocks restore their absolute PTS before libass sees the frames. */
-    enum { BATCH=16 };
+    const size_t batch=vr_render_cache_batch(media->width,overlay->height,budget);
     progress.operation="ASS event cache rasterization";
-    for (size_t first=0;first<plan->count;first+=BATCH) {
-        size_t end=first+BATCH<plan->count?first+BATCH:plan->count;
+    for (size_t first=0;first<plan->count;first+=batch) {
+        size_t end=first+batch<plan->count?first+batch:plan->count;
         if (plan->boundaries_us[first]%1000U) goto done;
         FILE *clock=cache_open(dir,"clock.ffconcat");
         if (!clock) goto done;
@@ -464,11 +489,11 @@ static bool build_event_cache(const vr_config *config,int sub,const vr_video_pro
             int fd=openat(dir,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
             if (fd<0) goto done;
             uint64_t bytes;
-            bool hashed=vr_storage_fd_sha256_controlled(fd,frames[i].digest,&bytes,guard,context,error);
+            char hex[65];
+            bool hashed=vr_storage_fd_sha256_controlled(fd,hex,&bytes,guard,context,error);
             close(fd);
             if (!hashed||!bytes) goto done;
-            size_t previous=0;
-            while (previous<i&&strcmp(frames[previous].digest,frames[i].digest)) ++previous;
+            size_t previous=cache_texture(frames,i,hex,slots,2U*plan->count);
             frames[i].texture=previous;
             frames[i].time=plan->boundaries_us[i];
             if (previous<i) {
@@ -494,6 +519,7 @@ static bool build_event_cache(const vr_config *config,int sub,const vr_video_pro
     }
     okay=fclose(timeline)==0&&written;
  done:
+    free(slots);
     free(frames);
     overlay->seconds=monotonic()-start;
     overlay->ratio=(double)overlay->states/(double)plan->output_frame_count;
@@ -517,7 +543,8 @@ static bool overlay_prepare(const vr_config *config,int sub,const vr_video_probe
     free(script);
     vr_render_cache_plan plan;
     if (vr_render_plan_event_cache(text,size,media->frame_rate_rational,strlen(media->frame_rate_rational),
-            media->duration_seconds,&plan)==200&&plan.count) {
+            media->duration_seconds,&plan)==200&&
+        vr_render_cache_worthwhile(&plan,media->width,overlay->height,cache_budget())) {
         vr_error ignored={0};
         overlay->cached=build_event_cache(config,overlay->band_fd>=0?overlay->band_fd:sub,media,&plan,
             overlay,guard,context,&ignored);

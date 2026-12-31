@@ -253,6 +253,22 @@ size_t vr_render_cache_batch(uint32_t width,uint32_t height,uint64_t budget){
     return capacity?(size_t)capacity:1U;
 }
 
+bool vr_render_cache_worthwhile(const vr_render_cache_plan *plan,uint32_t width,
+    uint32_t height,uint64_t budget){
+    if(!plan->count||!width||!height)return false;
+    size_t batch=vr_render_cache_batch(width,height,budget);
+    size_t launches=1U+(plan->count-1U)/batch;
+    /* Heuristic milliseconds, excluding encode and composition common to both.
+     * Reserve ~0.65 s for blank + first libass startup (short-clip measurements),
+     * then charge each further batch. Assume no texture reuse when estimating
+     * RGBA raster + PNG encode/decode, and require a 20% margin for variance. */
+    double mp=(double)width*height/1e6;
+    double live=(double)plan->output_frame_count*(0.20+2.0*mp);
+    double cache=300.0+350.0*(double)launches+(double)plan->count*(0.45+14.0*mp)
+        +(double)plan->output_frame_count*0.015;
+    return cache<=0.8*live;
+}
+
 int vr_render_plan_event_cache(const char *ass,size_t size,const char *rate_text,size_t rate_size,
     double duration,vr_render_cache_plan *result){
     *result=(vr_render_cache_plan){0};
