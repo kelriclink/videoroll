@@ -327,7 +327,6 @@ bool vr_subtitle_external_policy(vr_db_transaction *tx,const char *workflow,
        " AND NOT COALESCE(c->'manual_download_only'='true'::jsonb,false)"
        " AND (NOT dub OR ($2::boolean AND COALESCE(c#>'{subtitle,translate_enabled}',profile->'translate_enabled','true')='true'::jsonb"
        " AND COALESCE(c#>>'{subtitle,target_lang}',profile->>'target_lang','zh')='zh'"
-       " AND COALESCE(c->'auto_publish',profile->'auto_publish','false'::jsonb)='false'::jsonb"
        " AND COALESCE(c#>>'{dubbing,provider}',c#>>'{dubbing,tts_provider}','voxcpm2')='voxcpm2'))"
        " AND CASE WHEN jsonb_typeof(platforms)='array' THEN jsonb_array_length(platforms)<=4"
        " AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(platforms) v WHERE v NOT IN"

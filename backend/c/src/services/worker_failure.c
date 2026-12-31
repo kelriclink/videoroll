@@ -608,7 +608,7 @@ bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_
  * exhausted attempt, so this deliberately has no file or capacity checks. */
 #define YOUDUB_EXHAUSTED_SCOPE \
     "(j.stage='dubbing' AND w.task_id=j.task_id AND w.current_stage IN ('render','publish','dubbing')" \
-    " AND w.configuration->'parallel_youdub'='true'::jsonb AND w.configuration->'auto_publish'='false'::jsonb" \
+    " AND w.configuration->'parallel_youdub'='true'::jsonb" \
     " AND NOT w.configuration ? 'post_publish_p2' AND NOT COALESCE(w.configuration->'parallel_echo'='true',false)" \
     " AND COALESCE(w.configuration#>>'{dubbing,provider}',w.configuration#>>'{dubbing,tts_provider}','voxcpm2')='voxcpm2'" \
     " AND t.stopped_status IS NULL AND t.status NOT IN ('failed','published','publishing') AND j.external_ticket IS NULL" \

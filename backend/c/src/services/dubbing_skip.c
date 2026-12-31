@@ -20,8 +20,6 @@ static const char candidate_sql[]=
     " AND ($3::uuid IS NULL OR j.id=$3::uuid) AND policy.reason IS NOT NULL"
     " AND t.runtime_owner='rust' AND t.stopped_status IS NULL AND t.status='rendered'"
     " AND w.state='running' AND w.current_stage='dubbing'"
-    " AND COALESCE(CASE WHEN jsonb_typeof(w.configuration->'auto_publish')='boolean' THEN w.configuration->'auto_publish' END,"
-    " (SELECT value_json->'auto_publish' FROM app_settings WHERE key='subtitle.auto_profile'))='false'::jsonb"
     " AND COALESCE(w.configuration->'parallel_youdub','false')='false'::jsonb"
     " AND COALESCE(w.configuration->'parallel_echo','false')='false'::jsonb"
     " AND NOT (w.configuration ?| ARRAY['manual_dub_request','manual_dub_operation_key','post_publish_p2',"
