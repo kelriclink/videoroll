@@ -47,7 +47,12 @@ static bool line_all_numeric(const char *text, size_t length) {
         UChar32 character;
         int32_t next = (int32_t)offset;
         U8_NEXT((const uint8_t *)text, next, (int32_t)length, character);
-        if (character < 0 || u_getNumericValue(character) == U_NO_NUMERIC_VALUE) return false;
+        /* Rust char::is_numeric uses Unicode Nd/Nl/No, not Numeric_Value.
+         * Ideographs such as 一 and 十 have a numeric value but are letters;
+         * removing those caption lines can hide blocked words from review. */
+        const int8_t category = u_charType(character);
+        if (category != U_DECIMAL_DIGIT_NUMBER && category != U_LETTER_NUMBER &&
+            category != U_OTHER_NUMBER) return false;
         offset = (size_t)next;
     }
     return true;
@@ -62,9 +67,17 @@ static bool contains_arrow(const char *text, size_t length) {
     return false;
 }
 
+static size_t next_markup_byte(const char *line, size_t length, size_t start,
+                               size_t *cursor, char byte) {
+    if (*cursor < start) *cursor = start;
+    while (*cursor < length && line[*cursor] != byte) ++*cursor;
+    return *cursor;
+}
+
 static bool append_line_text(const char *line, size_t length, char *output,
-                             size_t output_capacity, size_t *output_length) {
+                              size_t output_capacity, size_t *output_length) {
     size_t offset = 0U;
+    size_t angle_end = 0U, brace_end = 0U, brace_start = 0U;
     while (offset < length) {
         const char byte = line[offset];
         if (byte == '\\' && offset + 1U < length &&
@@ -74,17 +87,17 @@ static bool append_line_text(const char *line, size_t length, char *output,
             offset += 2U;
             continue;
         }
-        if ((byte == '{' || byte == '<')) {
-            const char close = byte == '{' ? '}' : '>';
-            const char *closing = memchr(line + offset + 1U, close, length - offset - 1U);
-            if (closing != NULL) {
-                const size_t inner_length = (size_t)(closing - (line + offset + 1U));
-                const bool removable = byte == '<' ? inner_length != 0U
-                    : memchr(line + offset + 1U, '{', inner_length) == NULL;
-                if (removable) {
-                    offset = (size_t)(closing - line) + 1U;
-                    continue;
-                }
+        if (byte == '{' || byte == '<') {
+            /* Each lookahead advances monotonically, even if thousands of
+             * opening delimiters are unmatched on the same subtitle line. */
+            const size_t start = offset + 1U;
+            const size_t closing = byte == '<'
+                ? next_markup_byte(line, length, start, &angle_end, '>')
+                : next_markup_byte(line, length, start, &brace_end, '}');
+            if (closing < length && (byte == '<' ? closing != start :
+                next_markup_byte(line, length, start, &brace_start, '{') >= closing)) {
+                offset = closing + 1U;
+                continue;
             }
         }
         {
