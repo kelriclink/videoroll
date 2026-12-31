@@ -4732,10 +4732,11 @@ static int put_remote_api_settings(struct lws *wsi, vr_http_session *session,
     return result;
 }
 
-static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *session,
+static int queue_response_with_probe(struct lws *wsi, vr_http_session *session,
                                     unsigned int status, const char *json_body,
                                     const char *content_type,
-                                    const char *set_cookie, const char *retry_after,const char *allow) {
+                                    const char *set_cookie, const char *retry_after,const char *allow,
+                                    const vr_db_pool_status *db_status) {
     static const unsigned char retry_header[] = "retry-after:";
     int written;
     unsigned char header_buffer[LWS_PRE + 512U];
@@ -4808,6 +4809,18 @@ static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *sess
         session->response_pending=false;
         return -1;
     }
+    if (db_status != NULL) {
+        char available[32];
+        (void)snprintf(available, sizeof(available), "%zu", db_status->available);
+        if (lws_add_http_header_by_name(wsi, (const unsigned char *)"x-videoroll-db-available:",
+                                        (const unsigned char *)available, (int)strlen(available),
+                                        &position, end) != 0 ||
+            lws_add_http_header_by_name(wsi, (const unsigned char *)"cache-control:",
+                                        (const unsigned char *)"no-store", 8, &position, end) != 0) {
+            session->response_pending = false;
+            return -1;
+        }
+    }
     if (lws_finalize_write_http_header(wsi, &header_buffer[LWS_PRE], &position, end) != 0) {
         session->response_pending = false;
         return -1;
@@ -4822,6 +4835,14 @@ static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *sess
     }
     written = lws_callback_on_writable(wsi);
     return written < 0 ? -1 : 0;
+}
+
+static int queue_response_with_type_allow(struct lws *wsi, vr_http_session *session,
+                                    unsigned int status, const char *json_body,
+                                    const char *content_type,
+                                    const char *set_cookie, const char *retry_after,const char *allow) {
+    return queue_response_with_probe(wsi, session, status, json_body, content_type,
+                                     set_cookie, retry_after, allow, NULL);
 }
 
 static int queue_response_with_type(struct lws *wsi,vr_http_session *session,
@@ -6770,10 +6791,20 @@ static int sau_account_delete_handler(struct lws *wsi,vr_http_session *session,
         native?VR_FS_SAU_ACCOUNT_DISABLE:VR_FS_SOCIAL_ACCOUNT_DELETE,NULL,NULL);
 }
 
+static int db_health_response(struct lws *wsi, vr_http_session *session,
+                              vr_http_context *context, const char *healthy_body) {
+    if (!context->database) return queue_response(wsi, session, 200U, healthy_body);
+    const vr_db_pool_status db_status = vr_db_pool_snapshot(context->database);
+    const bool healthy = db_status.connected > 0U;
+    return queue_response_with_probe(wsi, session, healthy ? 200U : 503U,
+        healthy ? healthy_body : "{\"status\":\"unavailable\",\"database\":\"unavailable\"}",
+        "application/json", NULL, NULL, NULL, &db_status);
+}
+
 static int sau_native_dispatch(struct lws *wsi, vr_http_session *session, vr_http_context *context) {
     if(!strcmp(session->path,"/health")){
-        if(!strcmp(session->method,"GET"))return queue_response(wsi,session,200U,"{\"status\":\"ok\",\"driver\":\"sau\"}");
-        if(!strcmp(session->method,"HEAD"))return queue_header_only(wsi,200U,sizeof("{\"status\":\"ok\",\"driver\":\"sau\"}")-1U,"application/json",NULL);
+        if(!strcmp(session->method,"GET")||!strcmp(session->method,"HEAD"))
+            return db_health_response(wsi, session, context, "{\"status\":\"ok\",\"driver\":\"sau\"}");
         return queue_header_only(wsi,405U,0U,NULL,"GET,HEAD");
     }
     bool accounts=!strcmp(session->path,"/accounts");
@@ -6846,7 +6877,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
             return queue_response(wsi, session, HTTP_STATUS_NOT_FOUND, "{\"detail\":\"Not Found\"}");
         }
         if (!read_method) return queue_header_only(wsi, 405U, 0U, NULL, "GET,HEAD");
-        return queue_response(wsi, session, HTTP_STATUS_OK,
+        return db_health_response(wsi, session, context,
                               !internal_service && root_health
                                   ? "{\"status\":\"ok\",\"service\":\"videoroll-v2\"}"
                                   : "{\"status\":\"ok\"}");
