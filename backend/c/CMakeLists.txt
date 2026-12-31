@@ -374,6 +374,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/render_input.c
         src/services/render_dispatch.c
         src/services/render_admission.c
+        src/services/render_event_cache.c
         src/services/local_render.c
         src/services/subtitle_srt_codec.c
         src/services/worker_claim.c
@@ -403,7 +404,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/infra/net/trusted_proxy.c
         src/infra/net/curl_runtime.c
     )
-    set_property(SOURCE src/services/dubbing_progress_projection.c APPEND PROPERTY COMPILE_OPTIONS
+    set_property(SOURCE src/services/dubbing_progress_projection.c src/services/render_event_cache.c APPEND PROPERTY COMPILE_OPTIONS
         $<$<C_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
     set_source_files_properties(src/services/subtitle_agent_skills.c PROPERTIES
         COMPILE_DEFINITIONS "VR_BUILTIN_SKILLS_SOURCE_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/../../rust/resources/agent-skills\"")
@@ -1181,12 +1182,8 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_libraries(vr_local_render_policy_fixture PRIVATE vr_local_render_policy)
         target_compile_options(vr_local_render_policy_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant pure synthetic render ASS event-cache eligibility/planning.
-        add_library(vr_render_event_cache STATIC EXCLUDE_FROM_ALL src/services/render_event_cache.c)
-        target_include_directories(vr_render_event_cache PUBLIC include)
-        target_link_libraries(vr_render_event_cache PUBLIC vr_yyjson vr_app PkgConfig::ICU_UC m)
-        target_compile_options(vr_render_event_cache PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-ffp-contract=off>)
         add_executable(vr_render_event_cache_fixture EXCLUDE_FROM_ALL tests/render_event_cache_fixture.c)
-        target_link_libraries(vr_render_event_cache_fixture PRIVATE vr_render_event_cache)
+        target_link_libraries(vr_render_event_cache_fixture PRIVATE vr_services)
         target_compile_options(vr_render_event_cache_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         # Dormant pure synthetic adaptive subtitle readability.
         add_executable(vr_subtitle_readability_fixture EXCLUDE_FROM_ALL tests/subtitle_readability_fixture.c)

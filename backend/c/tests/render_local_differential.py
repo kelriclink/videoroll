@@ -6,8 +6,12 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 import time
+
+if __name__ == "__main__" and sys.argv[1:] == ["--ass-cache-only"]:
+    os.environ.setdefault("VIDEOROLL_RUST_TEST_BINARY", "/bin/false")
 
 import source_recovery_differential as f
 from native_subtitle_snapshot_differential import hash_, setting, sql
@@ -216,7 +220,7 @@ def hardware(root, env, raw, device):
         gpu_media(out, h264)
     metrics = c["render_metrics"]
     if os.environ.get("VIDEOROLL_C_TEST_REQUIRE_VAAPI_OVERLAY") == "1":
-        assert metrics["pipeline"] == "vaapi-overlay" and metrics["subtitle_overlay_mode"] == "live-full-frame", metrics
+        assert metrics["pipeline"] == "vaapi-overlay" and metrics["subtitle_overlay_mode"] == "live-band", metrics
     assert (root / left["prepared"]).read_bytes() == (root / right["prepared"]).read_bytes()
     print("PASS Rust/C H.264 VAAPI decode/encode, ASS, video timestamps and copied audio", metrics["pipeline"])
 
@@ -302,6 +306,81 @@ exec ffmpeg "$@"
     print("PASS shared OpenVINO lanes, abandoned ticket cleanup, pause refund and VAAPI resume")
 
 
+def ass_cache(root, env, device):
+    setting("subtitle.auto_profile", {"auto_dub_p2": False, "auto_publish": False,
+                                      "video_crf": 16, "video_preset": "veryfast"})
+    setting("workflow.global_pause", {"paused": False})
+    raw = root / "ass-cache.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=360x640:d=4:r=25",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-threads", "1", "-c:v", "libx264",
+                    "-c:a", "aac", "-shortest", str(raw)], check=True, timeout=15)
+    # Force each fallback with a partial output. Verify that the next process
+    # starts with an empty output and use real FFmpeg for successful attempts.
+    wrapper = root / "ffmpeg-ass-cache"
+    wrapper.write_text("""#!/bin/sh
+  case "$FAIL_ASS:$*" in
+    build:*clock.ffconcat*) exit 1 ;;
+  esac
+  if [ "$1" = '-progress' ]; then
+    [ ! -s /proc/self/fd/5 ] || exit 98
+    case "$FAIL_ASS:$*" in
+      cache:*overlay.ffconcat*|overlay:*overlay_vaapi*)
+        printf 'partial file from rejected overlay' > /proc/self/fd/5
+        exit 1 ;;
+    esac
+  fi
+  exec ffmpeg "$@"
+""")
+    wrapper.chmod(0o700)
+    env = dict(env, INTEL_GPU_RENDER_DEVICE=device, VIDEOROLL_V2_FFMPEG=str(wrapper))
+    outputs = {}
+    cases = (("", "event-vfr"), ("cache", "live-band"), ("build", "live-band"),
+             ("overlay", "legacy-full-frame-fallback"))
+    for fail, mode in cases:
+        x = seed(root, env, raw, {"render": {"use_intel_gpu": True}})
+        c_tick(dict(env, FAIL_ASS=fail), x)
+        result, out = receipt(x, "dubbing")
+        metrics = result["render_metrics"]
+        assert metrics["encoder"] == "h264_vaapi" and metrics["subtitle_overlay_mode"] == mode, metrics
+        if mode != "legacy-full-frame-fallback":
+            assert metrics["subtitle_overlay_height"] == 150, metrics
+        if mode == "event-vfr":
+            # The three blank states share one PNG, and there are two distinct cues.
+            assert metrics["subtitle_event_cache_states"] == 5, metrics
+            assert metrics["subtitle_event_cache_unique_textures"] == 3, metrics
+            assert metrics["subtitle_event_cache_bytes"] > 0, metrics
+        source, actual = media(raw), media(out)
+        assert actual[0] == source[0] and actual[2] == source[2], (mode, actual[0], source[0])
+        timing = lambda md5: [line.rsplit(",", 1)[0] for line in md5.splitlines() if not line.startswith("#")]
+        assert timing(actual[1]) == timing(source[1])
+        outputs[fail] = out
+
+    # Compare every frame across cache, band and full-frame libass. Count only
+    # bright subtitle pixels to tolerate VAAPI composition and encoding roundoff.
+    frame_size = 360 * 640
+    def bright_boxes(path):
+        data = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0",
+            "-pix_fmt", "gray", "-threads", "1", "-f", "rawvideo", "-"], timeout=15)
+        assert len(data) == 100 * frame_size
+        boxes = []
+        for start in range(0, len(data), frame_size):
+            pixels = [p for p, v in enumerate(data[start:start + frame_size]) if v >= 220]
+            xs = [p % 360 for p in pixels]
+            ys = [p // 360 for p in pixels]
+            boxes.append((min(xs), min(ys), max(xs), max(ys)) if pixels else None)
+        return boxes
+
+    reference = bright_boxes(outputs["overlay"])
+    assert reference[0] is None and reference[-1] is None and any(reference)
+    for fail in ("", "cache", "build"):
+        for i, (expected, actual) in enumerate(zip(reference, bright_boxes(outputs[fail]))):
+            assert bool(actual) == bool(expected), (fail, i, expected, actual)
+            if expected:
+                assert actual[1] >= 640 - 150 and max(abs(a - b) for a, b in zip(actual, expected)) <= 1, (
+                    fail, i, expected, actual)
+    print("PASS VAAPI production ASS cache deduplication, subtitle timing and positions, copied audio, live and legacy fallbacks")
+
+
 def run(root, db):
     env = f.env_for(root, db)
     setting("subtitle.auto_profile", {"auto_dub_p2": False, "auto_publish": False,
@@ -325,6 +404,7 @@ def run(root, db):
     device = os.environ.get("VIDEOROLL_C_TEST_VAAPI_DEVICE")
     if device:
         hardware(root, env, raw, device)
+        ass_cache(root, env, device)
     else:
         print("SKIP hardware cases (set VIDEOROLL_C_TEST_VAAPI_DEVICE)")
 
@@ -332,7 +412,10 @@ def run(root, db):
 if __name__ == "__main__":
     try:
         with tempfile.TemporaryDirectory(prefix="vr-render-local-") as work:
-            run(Path(work), f.initialize())
+            if sys.argv[1:] == ["--ass-cache-only"]:
+                ass_cache(Path(work), f.env_for(Path(work), f.initialize()), os.environ["VIDEOROLL_C_TEST_VAAPI_DEVICE"])
+            else:
+                run(Path(work), f.initialize())
     finally:
         if f.created:
             subprocess.run(["docker", "rm", "-f", "-v", f.CONTAINER], check=True, stdout=subprocess.DEVNULL)
