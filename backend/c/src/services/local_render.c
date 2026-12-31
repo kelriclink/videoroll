@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
 #include "local_render.h"
 #include "render_admission.h"
+#include "render_event_cache_plan.h"
 #include "videoroll/download_reuse.h"
 #include "videoroll/json.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -15,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -45,11 +48,11 @@ static void progress_line(char *line,vr_local_render_progress *p,vr_local_render
 
 /* Open file descriptors are the only media paths visible to the child.
  * The process group is reaped before releasing the attempt's private output. */
-static bool run_encoder(const char *binary,char *const args[],int raw,int sub,int target,int device,
+static bool run_encoder(const char *binary,char *const args[],int raw,int sub,int target,int device,int cache,
     vr_local_render_progress *progress,vr_storage_digest_guard guard,vr_local_render_report report,
     void *context,vr_error *error) {
-    enum { RAW=3,SUB=4,TARGET=5,DEVICE=6 };
-    int media[]={raw,sub,target,device},fd[]={-1,-1,-1,-1};
+    enum { RAW=3,SUB=4,TARGET=5,DEVICE=6,CACHE=7 };
+    int media[]={raw,sub,target,device,cache},fd[]={-1,-1,-1,-1,-1};
     int out[]={-1,-1},err[]={-1,-1};
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attr;
@@ -83,10 +86,11 @@ static bool run_encoder(const char *binary,char *const args[],int raw,int sub,in
         (cause=posix_spawn_file_actions_addopen(&actions,STDIN_FILENO,"/dev/null",O_RDONLY,0))!=0||
         (cause=posix_spawn_file_actions_adddup2(&actions,out[1],STDOUT_FILENO))!=0||
         (cause=posix_spawn_file_actions_adddup2(&actions,err[1],STDERR_FILENO))!=0||
-        (cause=posix_spawn_file_actions_adddup2(&actions,fd[0],RAW))!=0||
+        (fd[0]>=0&&(cause=posix_spawn_file_actions_adddup2(&actions,fd[0],RAW))!=0)||
         (fd[1]>=0&&(cause=posix_spawn_file_actions_adddup2(&actions,fd[1],SUB))!=0)||
         (fd[2]>=0&&(cause=posix_spawn_file_actions_adddup2(&actions,fd[2],TARGET))!=0)||
-        (fd[3]>=0&&(cause=posix_spawn_file_actions_adddup2(&actions,fd[3],DEVICE))!=0)) goto done;
+        (fd[3]>=0&&(cause=posix_spawn_file_actions_adddup2(&actions,fd[3],DEVICE))!=0)||
+        (fd[4]>=0&&(cause=posix_spawn_file_actions_adddup2(&actions,fd[4],CACHE))!=0)) goto done;
     if (guard&&!guard(context,error)) goto done;
     cause=posix_spawnp(&child,binary,&actions,&attr,args,environ);
     if (cause) {child=-1;goto done;}
@@ -171,7 +175,7 @@ bool vr_extract_asr_window(const vr_config *config,int input,int output,double s
         "-vn","-ac","1","-ar","16000","-c:a",flac?"flac":"pcm_s16le","-f",flac?"flac":"wav",
         "/proc/self/fd/5",NULL};
     vr_local_render_progress progress={.operation="ASR audio window"};
-    return run_encoder(config->ffmpeg_binary,(char *const *)args,input,-1,output,-1,
+    return run_encoder(config->ffmpeg_binary,(char *const *)args,input,-1,output,-1,-1,
         &progress,guard,NULL,context,error);
 }
 
@@ -181,7 +185,7 @@ bool vr_extract_subtitle_wav(const vr_config *config,int input,int output,
         "-protocol_whitelist","file","-i","/proc/self/fd/3","-vn","-ac","1","-ar","16000",
         "-c:a","pcm_s16le","-f","wav","/proc/self/fd/5",NULL};
     vr_local_render_progress progress={.operation="subtitle audio extraction"};
-    return run_encoder(config->ffmpeg_binary,(char *const *)args,input,-1,output,-1,
+    return run_encoder(config->ffmpeg_binary,(char *const *)args,input,-1,output,-1,-1,
         &progress,guard,NULL,context,error);
 }
 
@@ -194,6 +198,10 @@ typedef struct {
     unsigned quantizer;
     uint64_t bitrate;
     double wait,estimate,preflight;
+    uint32_t overlay_height;
+    size_t cache_states,cache_textures;
+    uint64_t cache_bytes;
+    double cache_build_seconds,cache_ratio;
 } encode_metrics;
 
 typedef struct {
@@ -293,7 +301,7 @@ static bool software_encode(const vr_config *config,int raw,int subtitle,int out
     metrics->decode_mode="software";
     metrics->pipeline=soft?"soft_sub_mkv":"cpu-ass-software-encoder-fallback";
     vr_local_render_progress progress={.duration=duration,.operation=soft?"soft subtitle mux":"software render"};
-    return run_encoder(config->ffmpeg_binary,(char *const *)args,raw,subtitle,output,-1,
+    return run_encoder(config->ffmpeg_binary,(char *const *)args,raw,subtitle,output,-1,-1,
                        &progress,guard,report,context,error);
 }
 
@@ -314,22 +322,226 @@ static bool vaapi_preflight(const vr_config *config,int raw,int drm,bool ten_bit
         "-protocol_whitelist","file","-format_whitelist",INPUT_FORMATS,"-i","/proc/self/fd/3",
         "-map","0:v:0","-frames:v","1","-an","-sn","-dn","-vf",filter,"-f","null","-",NULL};
     vr_local_render_progress progress={.operation="VAAPI decode preflight"};
-    return run_encoder(config->ffmpeg_binary,(char *const *)args,raw,-1,-1,drm,&progress,guard,NULL,context,error);
+    return run_encoder(config->ffmpeg_binary,(char *const *)args,raw,-1,-1,drm,-1,&progress,guard,NULL,context,error);
+}
+
+typedef struct {
+    int band_fd,cache_fd;
+    char directory[sizeof("/tmp/videoroll-ass-XXXXXX")];
+    uint32_t height;
+    bool cached;
+    size_t states,textures;
+    uint64_t bytes;
+    double seconds,ratio;
+} subtitle_overlay;
+
+static void overlay_close(subtitle_overlay *overlay) {
+    if (overlay->band_fd>=0) close(overlay->band_fd);
+    if (overlay->cache_fd>=0) {
+        DIR *dir=fdopendir(overlay->cache_fd);
+        if (dir) {
+            struct dirent *entry;
+            while ((entry=readdir(dir))) {
+                if (strcmp(entry->d_name,".")&&strcmp(entry->d_name,".."))
+                    (void)unlinkat(dirfd(dir),entry->d_name,0);
+            }
+            closedir(dir);
+        } else close(overlay->cache_fd);
+    }
+    if (*overlay->directory) (void)rmdir(overlay->directory);
+}
+
+static char *read_ass(int fd,size_t *size) {
+    struct stat st;
+    if (fstat(fd,&st)||st.st_size<=0||st.st_size>VR_RENDER_ASS_LIMIT) return NULL;
+    *size=(size_t)st.st_size;
+    char *text=malloc(*size+1U);
+    if (!text) return NULL;
+    for (size_t offset=0;offset<*size;) {
+        ssize_t n=pread(fd,text+offset,*size-offset,(off_t)offset);
+        if (n<0&&errno==EINTR) continue;
+        if (n<=0) {free(text);return NULL;}
+        offset+=(size_t)n;
+    }
+    text[*size]='\0';
+    if (memchr(text,'\0',*size)||!strstr(text,"[V4+ Styles]")) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+static int write_band(const char *script,size_t size) {
+    int fd=memfd_create("videoroll-ass-band",MFD_CLOEXEC);
+    if (fd<0) return -1;
+    for (size_t offset=0;offset<size;) {
+        ssize_t n=write(fd,script+offset,size-offset);
+        if (n<0&&errno==EINTR) continue;
+        if (n<=0) {close(fd);return -1;}
+        offset+=(size_t)n;
+    }
+    return fd;
+}
+
+static FILE *cache_open(int dir,const char *name) {
+    int fd=openat(dir,name,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
+    if (fd<0) return NULL;
+    FILE *file=fdopen(fd,"w");
+    if (!file) close(fd);
+    return file;
+}
+
+static bool concat_frame(FILE *file,const char *name,uint64_t duration) {
+    if (fprintf(file,"file %s\noption framerate 1000\n",name)<0) return false;
+    return !duration||fprintf(file,"duration %" PRIu64 ".%06" PRIu64 "\n",
+        duration/1000000U,duration%1000000U)>=0;
+}
+
+static uint64_t cache_budget(void) {
+    const char *value=getenv("VIDEOROLL_V2_ASS_CACHE_MIB");
+    uint64_t mib=512;
+    if (value&&*value=='+') ++value;
+    if (value&&*value&&strspn(value,"0123456789")==strlen(value)) {
+        errno=0;
+        uint64_t requested=strtoull(value,NULL,10);
+        if (!errno) mib=requested<64U?64U:requested>1024U?1024U:requested;
+    }
+    return mib*1024U*1024U;
+}
+
+typedef struct {char digest[65];size_t texture;uint64_t time;} cache_frame;
+
+static bool build_event_cache(const vr_config *config,int sub,const vr_video_probe *media,
+    const vr_render_cache_plan *plan,subtitle_overlay *overlay,vr_storage_digest_guard guard,
+    void *context,vr_error *error) {
+    const double start=monotonic();
+    strcpy(overlay->directory,"/tmp/videoroll-ass-XXXXXX");
+    if (!mkdtemp(overlay->directory)) {overlay->directory[0]='\0';return false;}
+    int dir=overlay->cache_fd=open(overlay->directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if (dir<0) return false;
+    cache_frame *frames=calloc(plan->count,sizeof(*frames));
+    if (!frames) return false;
+    bool okay=false;
+    const uint64_t budget=cache_budget();
+    vr_local_render_progress progress={.operation="ASS event cache blank frame"};
+    char canvas[96];
+    snprintf(canvas,sizeof(canvas),"color=c=black@0.0:s=%ux%u:r=1,format=rgba",media->width,overlay->height);
+    const char *blank[]={config->ffmpeg_binary,"-nostdin","-v","error","-y","-f","lavfi","-i",canvas,
+        "-frames:v","1","-threads","1","-update","1","/proc/self/fd/7/blank.png",NULL};
+    if (!run_encoder(config->ffmpeg_binary,(char *const *)blank,-1,-1,-1,-1,dir,&progress,
+            guard,NULL,context,error)) goto done;
+    /* Bound the transient PNGs in addition to the retained cache. All batch
+     * clocks restore their absolute PTS before libass sees the frames. */
+    enum { BATCH=16 };
+    progress.operation="ASS event cache rasterization";
+    for (size_t first=0;first<plan->count;first+=BATCH) {
+        size_t end=first+BATCH<plan->count?first+BATCH:plan->count;
+        if (plan->boundaries_us[first]%1000U) goto done;
+        FILE *clock=cache_open(dir,"clock.ffconcat");
+        if (!clock) goto done;
+        bool written=fputs("ffconcat version 1.0\n",clock)>=0;
+        for (size_t i=first;written&&i<end;++i) {
+            if (plan->boundaries_us[i]%1000U) {written=false;break;}
+            written=concat_frame(clock,"blank.png",i+1U<end?
+                plan->boundaries_us[i+1U]-plan->boundaries_us[i]:0U);
+        }
+        if (fclose(clock)||!written) goto done;
+        char filter[128],number[16],count[16];
+        snprintf(filter,sizeof(filter),"setpts=PTS+%" PRIu64 ",ass=/proc/self/fd/4:alpha=1,format=rgba",
+            plan->boundaries_us[first]/1000U);
+        snprintf(number,sizeof(number),"%u",(unsigned)first);
+        snprintf(count,sizeof(count),"%u",(unsigned)(end-first));
+        const char *raster[]={config->ffmpeg_binary,"-nostdin","-v","error","-y","-protocol_whitelist","file",
+            "-format_whitelist","concat,png_pipe","-f","concat","-safe","0","-i","/proc/self/fd/7/clock.ffconcat",
+            "-filter_threads","1","-vf",filter,"-fps_mode","passthrough","-frames:v",count,"-threads","1",
+            "-start_number",number,"/proc/self/fd/7/state_%06d.png",NULL};
+        if (!run_encoder(config->ffmpeg_binary,(char *const *)raster,-1,sub,-1,-1,dir,&progress,
+                guard,NULL,context,error)) goto done;
+        for (size_t i=first;i<end;++i) {
+            char name[32];
+            snprintf(name,sizeof(name),"state_%06u.png",(unsigned)i);
+            int fd=openat(dir,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+            if (fd<0) goto done;
+            uint64_t bytes;
+            bool hashed=vr_storage_fd_sha256_controlled(fd,frames[i].digest,&bytes,guard,context,error);
+            close(fd);
+            if (!hashed||!bytes) goto done;
+            size_t previous=0;
+            while (previous<i&&strcmp(frames[previous].digest,frames[i].digest)) ++previous;
+            frames[i].texture=previous;
+            frames[i].time=plan->boundaries_us[i];
+            if (previous<i) {
+                if (unlinkat(dir,name,0)) goto done;
+            } else {
+                if (bytes>budget-overlay->bytes) goto done;
+                overlay->bytes+=bytes;
+                ++overlay->textures;
+            }
+        }
+    }
+    FILE *timeline=cache_open(dir,"overlay.ffconcat");
+    if (!timeline) goto done;
+    bool written=fputs("ffconcat version 1.0\n",timeline)>=0;
+    for (size_t i=0;written&&i<plan->count;) {
+        size_t next=i+1U;
+        while (next<plan->count&&frames[i].texture==frames[next].texture) ++next;
+        char name[32];
+        snprintf(name,sizeof(name),"state_%06u.png",(unsigned)frames[i].texture);
+        written=concat_frame(timeline,name,next<plan->count?frames[next].time-frames[i].time:0U);
+        ++overlay->states;
+        i=next;
+    }
+    okay=fclose(timeline)==0&&written;
+ done:
+    free(frames);
+    overlay->seconds=monotonic()-start;
+    overlay->ratio=(double)overlay->states/(double)plan->output_frame_count;
+    return okay;
+}
+
+static bool overlay_prepare(const vr_config *config,int sub,const vr_video_probe *media,
+    subtitle_overlay *overlay,vr_storage_digest_guard guard,void *context,vr_error *error) {
+    if (guard&&!guard(context,error)) return false;
+    size_t size;
+    char *text=read_ass(sub,&size);
+    if (!text) return true;
+    char *script=NULL;
+    size_t script_size;
+    uint32_t band;
+    if (vr_render_band_nonoverlapping(text,size)&&
+        vr_render_prepare_band(text,size,media->width,media->height,&script,&script_size,&band)==200&&script) {
+        overlay->band_fd=write_band(script,script_size);
+        if (overlay->band_fd>=0) overlay->height=band;
+    }
+    free(script);
+    vr_render_cache_plan plan;
+    if (vr_render_plan_event_cache(text,size,media->frame_rate_rational,strlen(media->frame_rate_rational),
+            media->duration_seconds,&plan)==200&&plan.count) {
+        vr_error ignored={0};
+        overlay->cached=build_event_cache(config,overlay->band_fd>=0?overlay->band_fd:sub,media,&plan,
+            overlay,guard,context,&ignored);
+    }
+    free(plan.boundaries_us);
+    free(text);
+    return !guard||guard(context,error);
 }
 
 static bool vaapi_encode(const vr_config *config,int raw,int subtitle,int output,int drm,
-    const vr_video_probe *media,const encode_profile *p,bool ten_bit,bool hw_decode,bool overlay,uint64_t adaptive,
+    const vr_video_probe *media,const encode_profile *p,bool ten_bit,bool hw_decode,
+    const subtitle_overlay *overlay,bool cached,uint64_t adaptive,
     vr_storage_digest_guard guard,vr_local_render_report report,void *context,encode_metrics *metrics,vr_error *error) {
     const char *fmt=ten_bit?"p010le":"nv12";
-    char filter[256],canvas[104],qp[12],quality[12],rate[24],maxrate[24],buffer[24];
+    char filter[320],canvas[104],qp[12],quality[12],rate[24],maxrate[24],buffer[24];
     if (overlay) {
         char main[48];
         if (hw_decode) snprintf(main,sizeof(main),"scale_vaapi=format=%s",ten_bit?"p010":"nv12");
         else snprintf(main,sizeof(main),"format=%s,hwupload",fmt);
         snprintf(canvas,sizeof(canvas),"color=c=black@0.0:s=%ux%u:r=%s,format=yuva420p",
-            media->width,media->height,media->frame_rate_rational);
-        snprintf(filter,sizeof(filter),"[0:v]%s[main];[1:v]subtitles=/proc/self/fd/4:alpha=1,format=bgra,hwupload[sub];"
-            "[main][sub]overlay_vaapi=x=0:y=0:shortest=1[out]",main);
+            media->width,overlay->height,media->frame_rate_rational);
+        snprintf(filter,sizeof(filter),"[0:v]%s[main];[1:v]%sformat=bgra,hwupload[sub];"
+            "[main][sub]overlay_vaapi=x=0:y=%u:%s[out]",main,
+            cached?"":overlay->band_fd>=0?"ass=/proc/self/fd/4:alpha=1,":"subtitles=/proc/self/fd/4:alpha=1,",
+            media->height-overlay->height,cached?"shortest=0:repeatlast=1:eof_action=repeat":"shortest=1");
     } else if (hw_decode) snprintf(filter,sizeof(filter),
         "scale_vaapi=format=%s,hwdownload,format=%s,subtitles=/proc/self/fd/4,format=%s,hwupload",
         ten_bit?"p010":"nv12",fmt,fmt);
@@ -344,7 +556,10 @@ static bool vaapi_encode(const vr_config *config,int raw,int subtitle,int output
         ARG("-hwaccel");ARG("vaapi");ARG("-hwaccel_device");ARG("va");ARG("-hwaccel_output_format");ARG("vaapi");
     }
     ARG("-protocol_whitelist");ARG("file");ARG("-format_whitelist");ARG(INPUT_FORMATS);ARG("-i");ARG("/proc/self/fd/3");
-    if (overlay) {ARG("-f");ARG("lavfi");ARG("-i");ARG(canvas);}
+    if (cached) {
+        ARG("-protocol_whitelist");ARG("file");ARG("-format_whitelist");ARG("concat,png_pipe");
+        ARG("-f");ARG("concat");ARG("-safe");ARG("0");ARG("-i");ARG("/proc/self/fd/7/overlay.ffconcat");
+    } else if (overlay) {ARG("-f");ARG("lavfi");ARG("-i");ARG(canvas);}
     ARG(overlay?"-filter_complex":"-vf");ARG(filter);ARG("-c:v");ARG(p->vaapi_encoder);ARG("-rc_mode");
     bool cbr=p->bitrate&&p->rate&&!strcmp(p->rate,"cbr");
     bool vbr=p->bitrate&&p->rate&&!strcmp(p->rate,"vbr");
@@ -367,12 +582,22 @@ static bool vaapi_encode(const vr_config *config,int raw,int subtitle,int output
 #undef ARG
     vr_local_render_progress progress={.duration=media->duration_seconds,
         .operation=overlay?"VAAPI subtitle overlay":"VAAPI legacy subtitle render"};
-    if (!run_encoder(config->ffmpeg_binary,(char *const *)args,raw,subtitle,output,drm,
+    int sub=overlay&&overlay->band_fd>=0?overlay->band_fd:subtitle;
+    if (!run_encoder(config->ffmpeg_binary,(char *const *)args,raw,sub,output,drm,cached?overlay->cache_fd:-1,
         &progress,guard,report,context,error)) return false;
     metrics->encoder=p->vaapi_encoder;
     metrics->decode_mode=hw_decode?"vaapi":"software-upload";
     metrics->pipeline=overlay?"vaapi-overlay":"vaapi-legacy";
-    metrics->overlay=overlay?"live-full-frame":"legacy-full-frame-fallback";
+    metrics->overlay=cached?"event-vfr":overlay?(overlay->band_fd>=0?"live-band":"live-full-frame"):
+        "legacy-full-frame-fallback";
+    if (overlay) metrics->overlay_height=overlay->height;
+    if (cached) {
+        metrics->cache_states=overlay->states;
+        metrics->cache_textures=overlay->textures;
+        metrics->cache_bytes=overlay->bytes;
+        metrics->cache_build_seconds=overlay->seconds;
+        metrics->cache_ratio=overlay->ratio;
+    }
     metrics->rate_control=mode;metrics->bitrate=target;metrics->quantizer=p->quantizer;
     return true;
 }
@@ -408,18 +633,29 @@ static bool try_vaapi(const vr_config *config,int raw,int sub,int output,int drm
      * directly into decoded frames for incompatible drivers and inputs. */
     bool can_overlay=media->frame_rate_rational[0]&&media->frame_rate<=240.0&&
         !(media->width%2U)&&!(media->height%2U)&&media->width<=8192U&&media->height<=8192U;
+    subtitle_overlay overlay={.band_fd=-1,.cache_fd=-1,.height=media->height};
+    bool okay=false;
+    if (can_overlay&&!overlay_prepare(config,sub,media,&overlay,guard,context,error)) goto done;
     for (;;) {
         if (can_overlay) {
-            if (vaapi_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,true,adaptive,
-                    guard,report,context,metrics,error)) return true;
-            if (!ffmpeg_rejected(error)||!reset_output(output,guard,context,error)) return false;
+            if (overlay.cached) {
+                if (vaapi_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,&overlay,true,adaptive,
+                        guard,report,context,metrics,error)) {okay=true;break;}
+                if (!ffmpeg_rejected(error)||!reset_output(output,guard,context,error)) break;
+            }
+            if (vaapi_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,&overlay,false,adaptive,
+                    guard,report,context,metrics,error)) {okay=true;break;}
+            if (!ffmpeg_rejected(error)||!reset_output(output,guard,context,error)) break;
         }
-        if (vaapi_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,false,adaptive,
-                guard,report,context,metrics,error)) return true;
-        if (!ffmpeg_rejected(error)||!vr_local_render_retry(&hw,&adaptive,original)) return false;
-        if (!reset_output(output,guard,context,error)) return false;
+        if (vaapi_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,NULL,false,adaptive,
+                guard,report,context,metrics,error)) {okay=true;break;}
+        if (!ffmpeg_rejected(error)||!vr_local_render_retry(&hw,&adaptive,original)) break;
+        if (!reset_output(output,guard,context,error)) break;
         metrics->rate_fallback=original&&!adaptive;
     }
+ done:
+    overlay_close(&overlay);
+    return okay;
 }
 
 static unsigned render_slots(void) {
@@ -556,7 +792,7 @@ bool vr_local_render_run(const vr_config *config,const vr_native_stage_lease *le
     if (!vr_storage_fd_sha256_controlled(fd,out->digest,&out->size,guard,context,error)) return false;
     char bitrate[32]="null";
     if (media.video_bitrate) snprintf(bitrate,sizeof(bitrate),"\"%" PRIu64 "\"",media.video_bitrate);
-    char timing[896]="";
+    char timing[1280]="";
     if (!soft) {
         size_t used=(size_t)snprintf(timing,sizeof(timing),
             ",\"decode_mode\":\"%s\",\"gpu_requested\":%s,\"gpu_auto_enabled\":%s,\"audio_mode\":\"copy\","
@@ -577,6 +813,16 @@ bool vr_local_render_run(const vr_config *config,const vr_native_stage_lease *le
                 metrics.device,metrics.estimate,metrics.preflight,source_bit_depth,media.bit_depth,
                 metrics.rate_control,target,qp,metrics.rate_fallback?",\"rate_control_fallback\":\"VBR failed; original CQP\"":"");
         }
+        used=strlen(timing);
+        if (metrics.overlay_height&&used<sizeof(timing))
+            snprintf(timing+used,sizeof(timing)-used,",\"subtitle_overlay_height\":%u",metrics.overlay_height);
+        used=strlen(timing);
+        if (metrics.cache_states&&used<sizeof(timing))
+            snprintf(timing+used,sizeof(timing)-used,
+                ",\"subtitle_event_cache_states\":%zu,\"subtitle_event_cache_unique_textures\":%zu,"
+                "\"subtitle_event_cache_bytes\":%" PRIu64 ",\"subtitle_event_cache_build_seconds\":%.6f,"
+                "\"subtitle_event_cache_savings_ratio\":%.6f",metrics.cache_states,metrics.cache_textures,
+                metrics.cache_bytes,metrics.cache_build_seconds,metrics.cache_ratio);
     }
     int metrics_size=snprintf(out->metrics,sizeof(out->metrics),
         "{\"encoder\":\"%s\",\"pipeline\":\"%s\",\"subtitle_overlay_mode\":\"%s\","

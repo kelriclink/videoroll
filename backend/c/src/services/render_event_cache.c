@@ -1,4 +1,5 @@
 #include "videoroll/render_event_cache.h"
+#include "render_event_cache_plan.h"
 #include "yyjson.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -219,6 +220,20 @@ static bool push_boundary(boundaries *b,uint64_t x,int *status){
 static int boundary_cmp(const void *aa,const void *bb){
     uint64_t a=*(const uint64_t*)aa,b=*(const uint64_t*)bb;return a==b?0:a<b?-1:1;
 }
+bool vr_render_band_nonoverlapping(const char *ass,size_t size){
+    if(size>VR_RENDER_ASS_LIMIT)return false;
+    span text={ass,size},line,fields[10];
+    size_t pos=0U;
+    uint64_t previous_end=0U;
+    while(next_line(text,&pos,&line)){
+        if(!prefix(line,"Dialogue:"))continue;
+        uint64_t start,end;
+        if(!dialogue_fields(line,fields)||timestamp(fields[1],&start)!=VALID||
+           timestamp(fields[2],&end)!=VALID||end<=start||start<previous_end)return false;
+        previous_end=end;
+    }
+    return true;
+}
 static yyjson_mut_val *plan_result(yyjson_mut_doc *d,yyjson_mut_val *plan,const char *reason){
     yyjson_mut_val *v=yyjson_mut_obj(d);
     if(!v)return NULL;
@@ -227,9 +242,13 @@ static yyjson_mut_val *plan_result(yyjson_mut_doc *d,yyjson_mut_val *plan,const 
     if(!yyjson_mut_obj_add_strcpy(d,v,"reason",reason))return NULL;
     return v;
 }
-static int plan_cache(span text,span rate,double duration,yyjson_mut_doc *d,yyjson_mut_val **body,vr_error *e){
+int vr_render_plan_event_cache(const char *ass,size_t size,const char *rate_text,size_t rate_size,
+    double duration,vr_render_cache_plan *result){
+    *result=(vr_render_cache_plan){0};
+    if(size>VR_RENDER_ASS_LIMIT)return 503;
+    span text={ass,size},rate={rate_text,rate_size};
     const char *reason=NULL;char dynamic_reason[128];
-    yyjson_mut_val *plan=NULL;boundaries b={0};int status=200;
+    boundaries b={0};int status=200;
     if(!ass_static(text)){reason="complex-or-animated-ass";goto encode;}
     double fps;numeric rate_status=rational(rate,&fps);
     if(rate_status==HOLD){status=503;goto done;}
@@ -262,25 +281,40 @@ static int plan_cache(span text,span rate,double duration,yyjson_mut_doc *d,yyjs
     if(frames<90U){snprintf(dynamic_reason,sizeof(dynamic_reason),"too-short:%" PRIu64 "<90",frames);reason=dynamic_reason;goto encode;}
     double savings=(double)n/(double)(frames?frames:1U);
     if(savings>0.20){snprintf(dynamic_reason,sizeof(dynamic_reason),"high-churn:%.3f>0.200",savings);reason=dynamic_reason;goto encode;}
-    plan=yyjson_mut_obj(d);yyjson_mut_val *arr=yyjson_mut_arr(d);
-    if(!plan||!arr){status=500;goto done;}
-    for(size_t i=0;i<n;++i)if(!yyjson_mut_arr_add_uint(d,arr,b.v[i])){status=500;goto done;}
-    if(!yyjson_mut_obj_add_val(d,plan,"boundaries_us",arr)||
-       !yyjson_mut_obj_add_uint(d,plan,"output_frame_count",frames)||
-       !yyjson_mut_obj_add_real(d,plan,"savings_ratio",savings)){status=500;goto done;}
+    result->boundaries_us=b.v;
+    result->count=n;
+    result->output_frame_count=frames;
+    result->savings_ratio=savings;
+    b.v=NULL;
     reason="eligible";
 encode:
-    *body=plan_result(d,plan,reason);if(!*body)status=500;
-done:
+    snprintf(result->reason,sizeof(result->reason),"%s",reason);
+ done:
     free(b.v);
-    if(status==503)return fail(e,503,"synthetic event cache numerics or boundaries outside qualified bounds");
-    if(status==500)return fail(e,500,"unable to allocate event cache plan");
-    return 200;
+    return status;
 }
 
-/* Dormant pure projection of render_optimization.rs::prepare_overlay_band.
- * Borrowed spans refer only to the supplied synthetic JSON text; no file or
- * renderer is accessed. Explicit resource holds bound style/line work. */
+static int plan_cache(span text,span rate,double duration,yyjson_mut_doc *d,yyjson_mut_val **body,vr_error *e){
+    vr_render_cache_plan result;
+    int status=vr_render_plan_event_cache(text.s,text.n,rate.s,rate.n,duration,&result);
+    if(status==503)return fail(e,503,"synthetic event cache numerics or boundaries outside qualified bounds");
+    yyjson_mut_val *plan=NULL;
+    if(status==200&&result.count){
+        plan=yyjson_mut_obj(d);yyjson_mut_val *arr=yyjson_mut_arr(d);
+        if(!plan||!arr)status=500;
+        for(size_t i=0;status==200&&i<result.count;++i)
+            if(!yyjson_mut_arr_add_uint(d,arr,result.boundaries_us[i]))status=500;
+        if(status==200&&(!yyjson_mut_obj_add_val(d,plan,"boundaries_us",arr)||
+           !yyjson_mut_obj_add_uint(d,plan,"output_frame_count",result.output_frame_count)||
+           !yyjson_mut_obj_add_real(d,plan,"savings_ratio",result.savings_ratio)))status=500;
+    }
+    free(result.boundaries_us);
+    if(status==200){*body=plan_result(d,plan,result.reason);if(!*body)status=500;}
+    return status==500?fail(e,500,"unable to allocate event cache plan"):200;
+}
+
+/* Pure projection of render_optimization.rs::prepare_overlay_band.
+ * Explicit resource holds bound style/line work. */
 #define MAX_BAND_STYLES 512U
 #define MAX_BAND_LOGICAL_LINES 50000U
 typedef struct {span name;double font,outline;uint32_t margin;} band_style;
@@ -336,11 +370,15 @@ static uint32_t saturate_band_u32(double value){
 }
 static uint32_t band_max(uint32_t a,uint32_t b){return a>b?a:b;}
 static uint32_t band_min(uint32_t a,uint32_t b){return a<b?a:b;}
-static int prepare_band(span text,uint32_t width,uint32_t height,
-                        yyjson_mut_doc *d,yyjson_mut_val **body,vr_error *e){
+int vr_render_prepare_band(const char *ass,size_t size,uint32_t width,uint32_t height,
+                          char **result,size_t *script_size,uint32_t *band_height){
     band_style *styles=NULL;char *script=NULL;
     int status=200;
-    *body=NULL;
+    *result=NULL;
+    *script_size=0;
+    *band_height=height;
+    if(size>VR_RENDER_ASS_LIMIT)return 503;
+    span text={ass,size};
     if(!width||!height)goto none;
     static const char *const functions[]={"\\pos","\\move","\\org","\\clip","\\iclip"};
     for(size_t i=0U;i<sizeof(functions)/sizeof(functions[0]);++i)
@@ -448,15 +486,29 @@ static int prepare_band(span text,uint32_t width,uint32_t height,
         }
         script[used++]='\n';
     }
-    *body=yyjson_mut_obj(d);
-    if(!*body||!yyjson_mut_obj_add_uint(d,*body,"height",band)||
-       !yyjson_mut_obj_add_val(d,*body,"script",yyjson_mut_strncpy(d,script,used)))status=500;
-    goto done;
-none:
-    *body=yyjson_mut_null(d);
-    if(!*body)status=500;
-done:
+    script[used]='\0';
+    *band_height=band;
+    *script_size=used;
+    *result=script;
+    script=NULL;
+ none:
+ done:
     free(script);free(styles);
+    return status;
+}
+
+static int prepare_band(span text,uint32_t width,uint32_t height,
+                        yyjson_mut_doc *d,yyjson_mut_val **body,vr_error *e){
+    char *script=NULL;
+    size_t size;
+    uint32_t band;
+    int status=vr_render_prepare_band(text.s,text.n,width,height,&script,&size,&band);
+    if(status==200){
+        *body=script?yyjson_mut_obj(d):yyjson_mut_null(d);
+        if(!*body||(script&&(!yyjson_mut_obj_add_uint(d,*body,"height",band)||
+           !yyjson_mut_obj_add_val(d,*body,"script",yyjson_mut_strncpy(d,script,size)))))status=500;
+    }
+    free(script);
     if(status==503)return fail(e,503,"synthetic band styles, numerics or logical rows outside qualified bounds");
     if(status==500)return fail(e,500,"unable to allocate synthetic overlay band projection");
     return status;
