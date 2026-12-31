@@ -9,6 +9,16 @@
     " AND bj.lease_owner='" VR_BILI_NATIVE_OWNER "' AND isfinite(bj.lease_until)" \
     " AND bj.lease_until>clock_timestamp() AND bj.lease_token="
 
+/* YouTube is only eligible through a versioned, licensed automatic admission.
+ * Keep inherited policy live at both claim and the irreversible wire fence. */
+#define VR_BILI_SOURCE_SCOPE \
+    "(t.source_type::text<>'youtube' OR (t.runtime_origin='youtube_auto' AND t.origin_kind='auto_youtube'" \
+    " AND w.configuration->'youtube_auto_policy_v1'='true'::jsonb AND p.batch_id IS NOT NULL" \
+    " AND w.configuration->'legacy_auto_runtime_profile'='true'::jsonb" \
+    " AND COALESCE(w.configuration->'auto_publish',(SELECT value_json->'auto_publish' FROM app_settings" \
+    " WHERE key='subtitle.auto_profile'))='true'::jsonb AND p.meta_json#>>'{meta,source}'=t.source_url" \
+    " AND p.meta_json#>'{meta,copyright}'='2'::jsonb))"
+
 /* No aggregate inference: only the exact, first direct single-target batch
  * admitted by the task action. Aliases t and p are the task and its job. */
 #ifdef VR_BILI_PRODUCTION_WORKER

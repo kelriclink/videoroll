@@ -129,7 +129,7 @@ static bool current_tx(bridge *b,vr_db_transaction *tx,vr_db_result **r,vr_error
       " JOIN vr2_jobs j ON j.workflow_id=w.id AND j.task_id=t.id JOIN publish_jobs p ON p.task_id=t.id"
       " JOIN operation_inbox i ON i.operation_key='publish-job:'||p.id::text"
       " WHERE t.id=$1::uuid AND t.runtime_owner='rust' AND t.status='publishing' AND t.stopped_status IS NULL"
-      " AND t.source_license::text<>'unknown' AND t.source_type::text<>'youtube'"
+      " AND t.source_license::text<>'unknown' AND " VR_BILI_SOURCE_SCOPE
       " AND w.id=$2::uuid AND w.generation=$5::integer AND w.state='running' AND w.current_stage='publish'"
       " AND j.id=$3::uuid AND j.stage='publish' AND j.state='running' AND j.generation=$5::integer AND j.lease_token=$4::uuid"
       " AND isfinite(j.lease_until) AND j.lease_until>clock_timestamp()"
