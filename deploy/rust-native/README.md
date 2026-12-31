@@ -1,170 +1,78 @@
-# 独立 Rust 部署候选配置
+# Rust 独立部署与回滚
 
-不依赖 Python VideoRoll、Celery、Hatchet 或 Redis 调度。
-PostgreSQL/pgvector 沿用原库、原表。历史版本可通过 Git 取回；
-不提供自动停止旧服务或改生产库的命令。
+**同一个库只能由一套调度系统接管。** 构建、隔离验证不需要生产凭据。首次切换前不得让新服务连接仍有旧消费者的数据库或存储目录。
 
-Debian 构建机需安装 libssl-dev 以链接 libcrypto；数据库初始化与备份恢复步骤见 [数据库操作说明](../../migrations/README.md)。
+## 1. 构建并组装候选版本
 
-## 进程与端口（默认全部回环）
+使用干净提交，核对 `git submodule status --recursive`，确保 YouDub 子模块完整。准备 Node 22、npm、支持 Rust 2024 的工具链、OpenSSL 3 开发库（Debian：`libssl-dev`）、Nginx 和匹配的 MIME 表。在仓库根目录执行，按主机调整 Nginx 路径：
 
-| 角色 | 程序 | 端口 |
-|---|---|---|
-| Orchestrator/API | videoroll-v2 api | 18080 |
-| 工作流、Outbox、扫描、GC | videoroll-v2 worker | 无 |
-| Bilibili | videoroll-v2 service bilibili-publisher | 18082 |
-| Subtitle | videoroll-v2 service subtitle-service | 18083 |
-| YouTube | videoroll-v2 service youtube-ingest | 18084 |
-| Egress | videoroll-egress | 18086 |
-| SAU 控制及原生消费者 | videoroll-sau | 18087 |
-| Web | Nginx | 13001 |
+```bash
+set -eu
+(cd src/web && npm ci)
+bash deploy/rust-native/build-web.sh
+cargo build --release --locked --bins --manifest-path rust/Cargo.toml
+out="$PWD/release-$(git rev-parse HEAD)"
+bash deploy/rust-native/stage-release.sh "$out" "${CARGO_TARGET_DIR:-rust/target}/release" /usr/sbin/nginx /etc/nginx/mime.types
+(cd "$out" && sha256sum -c SHA256SUMS)
+```
 
-Worker 等待内部服务健康检查后才领取；Web 等待 API readiness。
-默认不开启自动扫描和真实平台投稿。原浏览器 /api/* 映射到 /api/v1/*；
-原 /api/v1/*、/render-workers/v1/* 保留 URI；实验 /api/v2/* 仅用于本机内部开发及测试，不经正式 Web 网关暴露。
-原 Hatchet 诊断入口沿用原处理队列与运维页面，正式构建关闭独立 Rust V2 测试控制台。
-外部 TLS 反代与访问控制需独立配置；内部 API/noVNC 不直接暴露公网。
+[组装脚本](stage-release.sh)要求输出为不存在的绝对路径，只生成候选目录，不安装、启动或改库。核对 `SOURCE_REVISION`，整体交付桥接脚本及同目录依赖，不能只更新 YouDub 而遗漏 `cuda_asr.py`、`gpu_cooperative.py` 等。模型和[原生推理适配器](../../rust/README.md)需另装。
 
-独占 Rust 生产切换后，必须显式启用 `VIDEOROLL_V2_ALLOW_V1_PROVIDER_WRITES=true`
-和 `VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES=true`，否则模型服务、字幕等设置页面会在保存时返回 409。
-部署模板已包含这两项；`preflight.sh` 在确认旧应用角色停止后检查它们，缺失时拒绝启动。
-升级应保留现有环境文件，并验证已认证的设置写入路径，而非仅检查 GET/health；可提交缺少必填字段的无效请求确认进入参数校验且不修改数据。
-不得因此打开测试专用回环、清理或远程渲染控制权限；这些能力独立审核。
+在隔离构建机验证（Docker、Python、Nginx、已缓存的 Cargo 依赖和脚本指定的历史参考源码；使用默认 Cargo 输出目录）：
 
-工作台使用已认证的 `GET /api/v1/system/overview` 读取原 PostgreSQL 表的全局任务统计、最新工作流代际、有效作业租约、P1/P2 共享编码准入、实时业务进度及 GPU 等待信息，而非从最近 200 条任务的截断列表推算总数。历史失败和当前 Rust 任务分别标注；任务总数与阶段作业数不必相等。今日完成按数据库服务器时区计算。`GET /api/v1/system/resources` 继续提供 CPU、内存和 Intel PMU，并增加 NVIDIA 驱动显存/利用率/温度/功耗、进程角色和磁盘容量。采样失败返回未知，NVIDIA 探测每 10 秒共享缓存；概览每 3 秒共享缓存。本机节点读取已加载 systemd Worker 服务的在线状态和实际租约，不伪造远程注册或心跳；本机调度仍由处理队列控制。
-
-## 第三方边界
-
-下载器使用上游正式发布的 `yt-dlp_linux` 独立可执行文件，安装到
-`/opt/videoroll/bin/yt-dlp`（校验发行文件 SHA-256，root 持有、0755）；
-Deno 独立安装到 `/usr/local/bin/deno`，确保服务 PATH 可发现。
-Rust 通过 `VIDEOROLL_V2_YT_DLP` 直接调用，不依赖旧 Python 虚拟环境。
-升级时先以服务用户验证 `--version` 及公开 YouTube 视频的 `--simulate`，
-确认 JavaScript 挑战使用 Deno，再原子替换可执行文件。
-保留 aria2c、FFmpeg/FFprobe、远程 RenderWorker。SAU 保留
-Python/Playwright 浏览器引擎，账号检查、登录、任务执行控制与持久
-投递由 Rust 管理；启用前独立配置 CLI、X11/noVNC/websockify 和 cookie
-目录，仍使用 scoped grant 的 auth_request。保留 YouDub 的 Python
-模型运行时、桥接、VoxCPM2/MOSS-TTS/Demucs，准备完整上游子模块及模型依赖，
-不与活跃旧 runtime 共用。保留 ffplayout 服务，原 loopback 8787
-反代与媒体导入路径。无需强制将第三方模型/浏览器引擎改写为 Rust。
-
-## 可选 MOSS-TTS-v1.5 配音 Provider
-
-YouDub 的 ASR、Demucs、人声参考切分、音频对齐/混音和视频合成流程保持不变；
-TTS 可在 VoxCPM2 与 MOSS-TTS-v1.5（8B）之间切换。
-MOSS 权重默认位于 /DATA/videoroll-moss-ab-20261203/models/MOSS-TTS-v1.5，
-Audio Tokenizer 默认位于 /DATA/videoroll-moss-ab-20261203/models/MOSS-Audio-Tokenizer；
-可通过 MOSS_TTS_MODEL_DIR 与 MOSS_TTS_CODEC_DIR 覆盖。
-启动前必须核对配置、索引文件及全部权重分片；不完整时 Provider 不可选。
-
-设置页通过 PUT /api/v1/settings/dubbing/provider 切换，
-请求体为 {"provider":"voxcpm2"} 或 {"provider":"moss-tts"}。有排队或执行中的配音任务时拒绝切换。
-新任务把 Provider 和模型指纹写入 YouDub source pin；历史任务按原 pin 恢复，
-旧版未带 Provider 的 pin 继续使用 VoxCPM2，不会因全局设置变化而换模型。
-任务详情页沿用设置页当前 Provider，重试时读取原 pin。
-
-MOSS 默认 Batch 16（V100 实测）；可在设置页调整 1–32。
-按预计语音长度分桶，参考音频按 SHA256 缓存（上限 256 MiB），OOM 时递归二分缩批，
-单条失败独立重试，生成文件原子写入；恢复时跳过有效且非静音的片段。
-MOSS 默认 Batch 16，保留 VoxCPM2 默认 Batch 32。V100 隔离基准（2026-12-04，
-三条参考语音重复构造批次，解码每组四条）：Batch 8/16/32 综合吞吐分别为
-2.16/4.05/4.75 倍实时，峰值 PyTorch 保留显存为 24.58/24.58/27.14 GiB。
-Batch 16 为默认值，Batch 32 仅建议独占显卡时选用；保留已有显式配置。
-2026-12-05 V100 共同驻留实测：主模型与 FP32 Audio Tokenizer 实际分配
-24.09 GiB；Batch 16/24/32 综合吞吐 5.96/5.59/6.06 倍实时，
-24/32 因 OOM 自动拆为 12+12/16+16。默认启用动态 Tokenizer 驻留
-（MOSS_CODEC_RESIDENCY=adaptive），保留 MOSS_CODEC_RESIDENCY=window
-作为保守回退。普通边界保留 4096 MiB，ASR 占用准入 lane 时保留
-10500 MiB；不足则卸载 Tokenizer，主模型不动。生成 OOM 先卸载
-Tokenizer 再尝试原批次，仍失败才缩批。TTS 完成后仍卸载 Tokenizer，
-主模型遵循原空闲释放配置。FP16 Autocast 的参考 Token 一致率仅
-92.67%，显存收益约 15 MiB，故保持 FP32。阶段日志记录计算等待、
-执行耗时、PyTorch 分配/保留峰值及空闲显存；YouDub 状态包含各阶段
-elapsed_seconds。上述基准是三条参考音频重复构造，不代表长视频实测。
-MOSS 可通过 MOSS_TTS_FP16_CACHE_DIR 指定离线派生 FP16 checkpoint；默认
-/ISSD/videoroll-model-cache/moss-tts-v1.5-fp16。moss_fp16_cache.py 负责构建，
-校验源文件身份、派生文件及转换后的数值，原模型不变。缓存无效时回退原权重；
-MOSS_TTS_FP16_CACHE=0 可禁用。服务运行时不创建或更新缓存。
-
-MOSS 8B 使用 FP16。冷加载前要求至少 24,000 MiB 可用显存；
-驻留模型执行时至少保留 5,000 MiB 可用显存。MOSS TTS 使用 GPU 独占协作锁，
-等待正在执行的 CUDA ASR/Demucs 计算结束后再推理。Demucs 与 MOSS 还持有
-整个显存分配生命周期的互斥锁；Demucs 可请求空闲 MOSS 释放权重。默认按需加载，
-显式开启驻留时默认空闲 60 秒释放 GPU 权重（可配置 15–600 秒），保留 CPU
-Processor/Tokenizer/参考编码缓存。已验证 ASR 与 MOSS 驻留共存及 Demucs
-等待、释放、执行和再次加载；Batch 32 不承诺与 ASR 同时驻留。
-Hugging Face 自定义模块缓存放在 runtime 的 .hf-modules，避免复用 root-owned
-用户缓存。上线后仍需通过真实任务验证 ASR、Demucs、MOSS 和 VAAPI 渲染的整体调度。
-
-## 构建与组装
-
-正式发布使用受支持的 Node 22 和 lockfile 安装依赖，运行 build-web.sh。
-Rust 原生历史 Fernet 认证解密依赖系统 OpenSSL 3 libcrypto；构建需
-libssl-dev，部署需对应 libcrypto.so.3。原密钥仅在配置绝对路径后读取，
-必须属于 videoroll 服务用户、权限 0600，不复制或写回生产历史密文。
-Cargo 使用 cargo build --release --locked --bins；CARGO_TARGET_DIR 可设到
-空间充足的磁盘。stage-release.sh 接受新绝对目录、Cargo 二进制目录、
-Nginx 二进制与 mime.types，生成源码版本及 SHA256SUMS，不安装、不启动。
-组装时按 stage-release.sh 的清单复制模型桥接脚本及同目录依赖，
-包括 cuda_asr.py 与 gpu_cooperative.py；不要只复制 YouDub 桥接脚本，
-否则新 Rust 版本可能调用到旧 CUDA 子进程实现。
-应从干净提交构建，确保源码版本与产物一致；YouDub 子模块完整性需核实。
-候选 release 放入 /opt/videoroll-rust/releases/<revision>，
-审核后由运维设置 /opt/videoroll-rust/current。config/videoroll.env
-按模板填写实际数据库/存储/密钥，root-owned 0600，不提交密钥。
-创建专用 videoroll 用户/组，确认文件访问权限，复制 nginx.conf
-和 systemd/ 下 units 及 worker drop-in。不要覆盖旧 target。
-Nginx/MIME 包含在候选 release；系统依赖及 FFmpeg 仍需预先配置。
-
-## 首次切换与日常启动
-
-备份数据库/媒体、保留旧程序与配置；暂停所有旧、新任务生产者、消费者、
-远程执行器并核查未完成外部操作。Rust migrate 必须显式执行，不在
-systemd 启动时自动改库。通过 task-ownership-audit/adopt 与
-outbox-audit/adopt 完成历史迁移。
-在同一 native-only 环境下手动运行 standalone-preflight（无 --startup），
-校验 migration 版本/checksum、历史所有权、旧工作流、投递账本、未知投稿、
-存储目录与内部密钥配置。此检查只读，不证明真实平台回执或外部进程状态。
-实际生产还需真实模型、平台和 GPU 测试；之后由运维启动独立 target。
-systemd preflight 检查已知旧业务 unit、路径权限、执行文件，
-运行 standalone-preflight --startup。日常重启时 Rust 未知投稿保持
-隔离，不阻断全局恢复；旧所有权及旧投递仍阻止启动。
-不要以 --startup 替代首次切换验收。无法自动探测所有手工启动、
-容器或远程旧消费者。回滚前需停止 Rust 并核对外部副作用，依据验证过的
-数据库恢复/逆向切换方案操作，不能直接启动旧队列导致重复投稿。
-
-## NVIDIA CUDA 启动与异常恢复
-
-NVIDIA 主机使用 `nvidia-device-preinit.sh` 和
-`systemd/nvidia-device-preinit.service`。将脚本安装到
-`/usr/local/libexec/videoroll/nvidia-device-preinit.sh`（0755），unit 安装到
-`/etc/systemd/system/nvidia-device-preinit.service`（0644），执行 daemon-reload
-并 enable。同时安装 `systemd/nvidia-device-preinit.timer` 到
-`/etc/systemd/system/`，enable --now 该 timer，启动失败后也会每 60 秒重试。
-初始化只补建缺失的计算设备节点（UVM major 从 /proc/devices 获取），不重置、
-卸载驱动或覆盖已有节点；启动顺序位于 Rust Worker 前，不阻塞显示管理器。
-以 videoroll 服务用户运行实际 PyTorch 张量计算，默认使用
-`/DATA/youdub-runtime/venv/bin/python`；其他部署通过 systemd drop-in 的
-`VIDEOROLL_GPU_PROBE_PYTHON`、`VIDEOROLL_GPU_PROBE_USER` 覆盖。
-GPU 有活动计算进程时不额外创建 CUDA context；保留最近实际探测时间，
-超过 5 分钟显示未知。探测结果原子写入 /run/videoroll-gpu-readiness.json。
-非 NVIDIA 主机不安装此可选 service/timer。
-CUDA ASR 在有语音的窗口内、GPU 锁前后进行就绪检测。YouDub 在推理进程内
-执行张量计算，结构化 CUDA 暂不可用错误经专用退出码 46 返回 Rust；常驻
-启动错误绑定本次 PID 及日志偏移。Rust 保留任务与已有断点、退还该次
-领取的尝试计数，延迟 60 秒重新调度，不累计全局同类错误暂停样本。
-其他模型错误仍按原重试和自动暂停策略处理，子进程退出时保留有限日志尾部。
-已经手动暂停或已触发旧版全局熔断的队列仍须操作员明确恢复。
-
-## 验证
-
+```bash
 VIDEOROLL_V2_TEST_NATIVE_DEPLOYMENT_ONLY=true bash rust/scripts/smoke-isolated.sh
+```
 
-仅临时 PostgreSQL 与本地进程；实际启动七个 Rust 角色及 Nginx，
-检查旧浏览器 API、V1/V2、Worker 协议、桌面授权、静态页面和切换预检。
-测试禁用真实模型与投稿；未安装 systemd 单元或绑定生产端口。
+测试用临时 PostgreSQL、七个 Rust 角色和 Nginx 检查协议、页面、授权与预检，不安装生产单元，不验证真实投稿、模型或 GPU。
 
-### Intel VAAPI local rendering
+## 2. 准备目标主机
 
-For local Intel GPU rendering, set `INTEL_GPU_RENDER_DEVICE` (for example `/dev/dri/renderD128`) in `videoroll.env`. Install the optional `systemd/videoroll-rust@worker.service.d/20-gpu-access.conf` drop-in so the worker receives the `render` and `video` supplementary groups; verify those groups exist on the host. Before enabling local render, check `vainfo --display drm --device <render-node>` and that the deployed FFmpeg exposes `ass`, `overlay_vaapi`, and the selected VAAPI encoder. The renderer preserves the profile GPU setting by default. Optionally set `VIDEOROLL_V2_RENDER_GPU_AUTO=true` to select the configured GPU even for profiles that do not request it. It probes hardware decode at runtime and safely falls back when the device/filter path is unavailable.
+- 建立 `videoroll` 用户和组，授予存储根目录读写权、程序和运行库读取执行权。部署 `libcrypto.so.3`、FFmpeg、FFprobe、aria2c、curl。将核验发行 SHA-256 的 `yt-dlp_linux` 安装到 `/opt/videoroll/bin/yt-dlp`（root、`0755`），确保服务 PATH 可找到 `/usr/local/bin/deno`。升级前以服务用户验证候选程序的 `--version` 和公开视频 `--simulate`，确认使用 Deno 后再原子替换。
+- 将候选放到 `/opt/videoroll-rust/releases/<revision>`，再次校验清单。保留旧版本和配置；停服切换时再将 `/opt/videoroll-rust/current` 指向审核通过的版本。
+- 从[模板](videoroll.env.example)创建 `/opt/videoroll-rust/config/videoroll.env`（root、`0600`），升级时逐项合并，不覆盖原配置。填写 `DATABASE_URL`、`VIDEOROLL_V2_STORAGE_ROOT`、`VIDEOROLL_V2_INTERNAL_TOKEN` 和 `INTERNAL_API_SECRET`。历史 Fernet 密钥通过 `VIDEOROLL_FERNET_KEY_PATH` 指向原普通文件的绝对路径（服务用户持有、`0600`、非符号链接），不得重写历史密文。
+- 将 [Nginx 配置](nginx.conf)放到 `/opt/videoroll-rust/config/nginx.conf`。将 [systemd](systemd/) 下的 `videoroll-rust.target`、预检、Web、角色模板和 Worker 的 `10-dependencies.conf` 按相对层级安装到 `/etc/systemd/system/`，执行 `systemctl daemon-reload`，此时不要启动。GPU 单元按需安装，不覆盖旧 target。
+
+## 3. 首次切换与日常启动
+
+1. 暂停新旧任务生产者、消费者和远程执行器，人工排查容器及手工进程。记录未完成外部操作，备份数据库、媒体、配音状态、原程序和配置，确认恢复方案可用。
+2. 指向候选版本，核对 `VIDEOROLL_V2_STANDALONE=true` 和 `VIDEOROLL_V2_NATIVE_OUTBOX_ONLY=true`。独占接管时必须设置 `VIDEOROLL_V2_ALLOW_V1_PROVIDER_WRITES=true`、`VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES=true`，缺失时预检拒绝启动，设置保存会返回 409。不要连带开启扫描、投稿、清理、测试回环或远程渲染权限。
+3. 按[数据库手册](../../migrations/README.md)显式迁移、核查并接管历史任务及投递。使用同一服务配置和身份运行 `videoroll-v2 standalone-preflight`，确认版本、校验和、所有权、旧工作流、投递、未知投稿、存储与密钥检查通过。只读预检无法证明平台回执或外部进程状态。
+4. 通过后由运维执行 `systemctl start videoroll-rust.target`。日常启动的[预检脚本](preflight.sh)只识别已知旧单元，使用 `--startup` 隔离 Rust 未知投稿，旧所有权或未解决的旧投递仍阻断启动。**不可用该模式代替首次验收。**
+
+## 4. 验收与回滚
+
+[角色脚本](run-role.sh)固定监听回环。Worker 无监听端口，须等下列内部服务全部就绪才领取；Web 等 API 就绪。
+
+| 服务 | 回环端口 | 检查 |
+|---|---|---|
+| API | 18080 | `/ready` |
+| Bilibili、字幕、YouTube | 18082、18083、18084 | `/health` |
+| Egress、SAU | 18086、18087 | `/health` |
+| Nginx | 13001 | 页面和认证接口 |
+
+```bash
+systemctl status videoroll-rust.target videoroll-rust@worker.service
+curl -fsS http://127.0.0.1:18080/ready
+for port in 18082 18083 18084 18086 18087; do curl -fsS "http://127.0.0.1:$port/health" || break; done
+```
+
+- 外层单独配置 TLS 和访问控制，仅信任受控代理。旧 `/api/*` 映射至 `/api/v1/*`，`/api/v1/*` 和 `/render-workers/v1/*` 保留原 URI。禁止对公网直接开放内部服务、noVNC 或实验 `/api/v2/*`。
+- 登录后查看 `/api/v1/system/overview` 的租约、队列和 GPU 等待，以及 `/api/v1/system/resources` 的资源采样；采样未知不等于空闲。用缺少必填字段的无效请求确认模型、字幕设置进入参数校验而非返回写入门禁 409。经授权逐项验收真实模型、GPU 和平台流程，再按需放开自动化。
+- **回滚**：先停生产者，再停 Rust target 和远程执行器。核对平台已接收操作、投递账本与租约；不明回执先查平台。按已验证的数据库恢复或逆向切换方案恢复匹配的程序、配置和媒体，确认唯一消费者后再启动。不能仅切换 `current` 或直接重启旧队列。
+
+## 可选组件
+
+### Intel VAAPI 与 NVIDIA CUDA
+
+- Intel：设置 `INTEL_GPU_RENDER_DEVICE`（如 `/dev/dri/renderD128`）。确认主机有 `render`、`video` 组，安装 [Worker GPU 权限配置](systemd/videoroll-rust@worker.service.d/20-gpu-access.conf)。以服务用户执行 `vainfo --display drm --device /dev/dri/renderD128`，确认 FFmpeg 提供 `ass`、`overlay_vaapi` 和目标 VAAPI 编码器。默认尊重渲染配置；仅需自动选卡时设 `VIDEOROLL_V2_RENDER_GPU_AUTO=true`。
+- 仅 NVIDIA 主机：安装[初始化脚本](nvidia-device-preinit.sh)到 `/usr/local/libexec/videoroll/nvidia-device-preinit.sh`（`0755`），将同名 `.service`、`.timer` 装到 `/etc/systemd/system/`（`0644`）。执行 `systemctl daemon-reload`、`systemctl enable nvidia-device-preinit.service` 和 `systemctl enable --now nvidia-device-preinit.timer`。每 60 秒补建缺失节点，不重置驱动。
+- CUDA 探测默认以 `videoroll` 使用 `/DATA/youdub-runtime/venv/bin/python`，可用 systemd 覆盖 `VIDEOROLL_GPU_PROBE_USER`、`VIDEOROLL_GPU_PROBE_PYTHON`。查看 `/run/videoroll-gpu-readiness.json`；有活动计算时不另建上下文，超过 5 分钟未探测视为未知。暂不可用（退出码 46）保留断点、退还尝试次数，60 秒后重调度；已暂停队列须人工恢复。
+
+### 浏览器、播放与配音
+
+- SAU 独立配置 Python/Playwright、CLI、X11、noVNC、websockify 和 Cookie 目录，各角色共用同一 SAU 存储根。保留限定授权范围的 `auth_request`。ffplayout 维持回环 8787 反代及既有媒体导入路径。
+- YouDub 独立配置 Python、桥接、模型和运行目录，不与活跃旧运行时共用。启用 Index-Echo 前按[模板](index-echo.env.example)完成真实语音到语音验收，保留历史任务所需的 YouDub 环境。
+- 有排队或执行中的配音任务时不能切换 YouDub 语音模型，须等任务完成。通过 `PUT /api/v1/settings/dubbing/provider` 提交 `{"provider":"voxcpm2"}` 或 `{"provider":"moss-tts"}`。重试沿用任务固定的模型和指纹，未指定模型的旧任务使用 VoxCPM2。
+- MOSS-TTS-v1.5：用 `MOSS_TTS_MODEL_DIR`、`MOSS_TTS_CODEC_DIR` 指定模型和音频分词器，核对配置、索引和全部权重分片。默认批量 16（范围 1–32），独占显卡才考虑 32；模型 FP16、分词器 FP32。冷加载至少需 24,000 MiB 可用显存，驻留执行至少保留 5,000 MiB。保留与 CUDA ASR、Demucs 的互斥锁；显存不足先卸载分词器再缩批。`MOSS_CODEC_RESIDENCY=adaptive` 可改为 `window` 保守运行。
+- 可用 `moss_fp16_cache.py` 离线构建派生权重，`MOSS_TTS_FP16_CACHE_DIR` 指定目录，`MOSS_TTS_FP16_CACHE=0` 禁用。运行时不生成缓存，校验失败回退原权重。上线前用真实任务验证 ASR、Demucs、配音和渲染的联合调度。
