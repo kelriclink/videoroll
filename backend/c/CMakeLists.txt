@@ -313,6 +313,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/subtitle_worker_memory.c
         src/services/subtitle_translation_plan.c
         src/services/subtitle_translation_checkpoint.c
+        src/services/subtitle_translation_trace.c
         src/services/subtitle_caption_selection.c
         src/services/subtitle_worker_captions.c
         src/services/subtitle_external_transcript.c
@@ -722,6 +723,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
         configure_file(../../scripts/native/${script} scripts/native/${script} COPYONLY)
     endforeach()
     add_dependencies(vr_services videoroll-c-inference)
+    add_executable(vr_subtitle_translation_trace_test EXCLUDE_FROM_ALL tests/subtitle_translation_trace.c)
+    target_include_directories(vr_subtitle_translation_trace_test PRIVATE src/services)
+    target_link_libraries(vr_subtitle_translation_trace_test PRIVATE vr_services vr_crypto)
+    target_compile_options(vr_subtitle_translation_trace_test PRIVATE -UNDEBUG -Wall -Wextra)
+    target_link_options(vr_subtitle_translation_trace_test PRIVATE
+        "LINKER:--wrap=vr_subtitle_check" "LINKER:--wrap=vr_subtitle_guard")
     add_executable(vr_subtitle_asr_worker_test EXCLUDE_FROM_ALL tests/subtitle_asr_worker.c)
     target_include_directories(vr_subtitle_asr_worker_test PRIVATE src/services)
     target_link_libraries(vr_subtitle_asr_worker_test PRIVATE vr_services vr_crypto)

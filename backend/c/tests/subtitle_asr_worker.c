@@ -403,9 +403,9 @@ bool __wrap_vr_subtitle_remember(vr_subtitle_execution *s,const char *domain,con
     const vr_asr_overlap_cue *target,size_t count,vr_error *e){
     (void)domain;assert(count==2&&source&&target);return __wrap_vr_subtitle_guard(s,e);
 }
-bool __wrap_vr_subtitle_chat_request(vr_db_pool *db,const char *task,const vr_model_provider *p,
+bool __wrap_vr_subtitle_chat_request(vr_db_pool *db,const vr_native_subtitle_lease *lease,const vr_model_provider *p,
     const char *operation,const char *payload,vr_storage_digest_guard guard,void *ctx,vr_model_result *result,vr_error *e){
-    (void)db;(void)task;assert(guard(ctx,e)&&!strcmp(p->api_type,"index_translate"));
+    (void)db;(void)lease;assert(guard(ctx,e)&&!strcmp(p->api_type,"index_translate"));
     yyjson_doc *d=parse(payload);
     yyjson_val *messages=yyjson_obj_get(yyjson_doc_get_root(d),"messages");
     const char *raw=yyjson_get_str(yyjson_obj_get(yyjson_arr_get_last(messages),"content"));
