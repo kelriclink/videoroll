@@ -5,6 +5,8 @@
 
 bool vr_subtitle_translation_model(vr_subtitle_execution *s,const char *provider_id,
     const char *model_id,vr_model_provider *model,vr_error *e);
+bool vr_subtitle_translation_options(const vr_model_provider *model,yyjson_mut_doc *d,
+    yyjson_mut_val *body,vr_error *e);
 bool vr_subtitle_translation_chat(vr_subtitle_execution *s,const vr_model_provider *model,
     const char *operation,yyjson_mut_doc *payload,vr_model_result *result,vr_error *e);
 yyjson_val *vr_subtitle_translation_content(yyjson_doc *reply);

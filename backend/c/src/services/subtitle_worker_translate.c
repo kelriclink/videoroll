@@ -44,14 +44,9 @@ static bool wait_guard(vr_subtitle_execution *s,uint64_t ms,vr_error *e){
     return true;
 }
 
-bool vr_subtitle_translation_chat(vr_subtitle_execution *s,const vr_model_provider *model,
-    const char *operation,yyjson_mut_doc *payload,vr_model_result *result,vr_error *e){
-    *result=(vr_model_result){.outcome=VR_MODEL_LOCAL_ERROR};
-    yyjson_mut_doc *d=yyjson_mut_doc_mut_copy(payload,NULL);
-    if(!d)return fail(e,VR_ERROR_OUT_OF_MEMORY,"cannot copy translation request");
-    yyjson_mut_val *body=yyjson_mut_doc_get_root(d);
+bool vr_subtitle_translation_options(const vr_model_provider *model,yyjson_mut_doc *d,
+    yyjson_mut_val *body,vr_error *e){
     bool cerebras=!strcmp(model->api_type,"cerebras");
-    bool ok=false;
     if(model->enable_thinking){
         if(!yyjson_mut_obj_put(body,yyjson_mut_str(d,"stream"),yyjson_mut_true(d)))goto oom;
         if(cerebras){
@@ -62,7 +57,20 @@ bool vr_subtitle_translation_chat(vr_subtitle_execution *s,const vr_model_provid
                 !yyjson_mut_obj_put(body,yyjson_mut_str(d,"reasoning_format"),yyjson_mut_str(d,"parsed")))goto oom;
         }else if(!yyjson_mut_obj_put(body,yyjson_mut_str(d,"enable_thinking"),yyjson_mut_true(d)))goto oom;
     }
-    if(!strcmp(model->api_type,"index_translate")||vr_model_provider_apply_openai_options(model,d,body,e)){
+    return vr_model_provider_apply_openai_options(model,d,body,e);
+oom:
+    return fail(e,VR_ERROR_OUT_OF_MEMORY,"cannot encode translation options");
+}
+
+bool vr_subtitle_translation_chat(vr_subtitle_execution *s,const vr_model_provider *model,
+    const char *operation,yyjson_mut_doc *payload,vr_model_result *result,vr_error *e){
+    *result=(vr_model_result){.outcome=VR_MODEL_LOCAL_ERROR};
+    yyjson_mut_doc *d=yyjson_mut_doc_mut_copy(payload,NULL);
+    if(!d)return fail(e,VR_ERROR_OUT_OF_MEMORY,"cannot copy translation request");
+    yyjson_mut_val *body=yyjson_mut_doc_get_root(d);
+    bool cerebras=!strcmp(model->api_type,"cerebras");
+    bool ok=false;
+    if(vr_subtitle_translation_options(model,d,body,e)){
         for(unsigned i=0;i<2;i++){
             if(!vr_subtitle_check(s,true,e))break;
             char *raw=yyjson_mut_write(d,0,NULL);

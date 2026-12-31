@@ -4,7 +4,7 @@
 
 typedef enum { VR_ASR_TRANSCRIBE, VR_ASR_SCREEN, VR_ASR_TIMING } vr_asr_operation;
 
-bool vr_asr_local_prepare(vr_subtitle_execution *s, int wav, const char *path, vr_error *error);
+bool vr_asr_local_prepare(vr_subtitle_execution *s, int wav, const char *path, int *lease, vr_error *error);
 bool vr_asr_admit(vr_subtitle_execution *s,const char *device,bool cuda,bool cold,int *slot,int *lane,vr_error *e);
 bool vr_asr_guard(void *ctx,vr_error *e);
 bool vr_asr_infer(vr_subtitle_execution *s, const char *path, vr_asr_operation operation, yyjson_doc **out, vr_error *error);

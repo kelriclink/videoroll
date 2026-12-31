@@ -195,6 +195,10 @@ bool vr_local_asr_prepare(vr_local_asr_engine engine,const vr_local_asr_artifact
     }
     if(!revision(key,k,"directory_revision",a->directory_dev,a->directory_ino,0,a->directory_mtime,a->directory_mtime_ns,false)||
        !yyjson_mut_obj_add_strcpy(key,k,"runtime_identity",a->runtime_identity))goto done;
+    if(a->content_sha256[0]&&(!sha(a->content_sha256)||
+       !yyjson_mut_obj_add_strcpy(key,k,"content_sha256",a->content_sha256)||
+       !yyjson_mut_obj_add_uint(key,k,"preprocessing_revision",1)||
+       !yyjson_mut_obj_add_uint(key,k,"output_schema_revision",8)))goto done;
     p->identity=yyjson_mut_write(key,0,NULL);p->request=yyjson_mut_write(d,0,&p->request_length);
     if(!p->identity||!p->request||!p->request_length||p->request_length>256U*1024U)goto done;
     *out=p;p=NULL;ok=true;

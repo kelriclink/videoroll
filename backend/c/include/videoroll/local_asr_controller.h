@@ -17,6 +17,7 @@ typedef struct {
     uint64_t directory_dev,directory_ino,model_dev,model_ino,model_size,audio_dev,audio_ino;
     int64_t directory_mtime,directory_mtime_ns,model_mtime,model_mtime_ns;
     bool runtime_qualified,model_qualified,audio_qualified,checkpoint_qualified;
+    char content_sha256[65]; /* weights, configuration and tokenizer tree */
 } vr_local_asr_artifacts;
 typedef struct {
     const char *compute_type; /* configured OpenVINO compute type, default int8 */

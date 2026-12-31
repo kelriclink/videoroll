@@ -27,6 +27,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <zip.h>
+#include "vr_model_registry.h"
+#include <openssl/evp.h>
+#include <sys/xattr.h>
 
 /* C model writers agree on a lock on the open root directory, allowing
  * model readers to continue while replacement content is staged. */
@@ -37,6 +40,86 @@ static bool model_writes_enabled(void) {
 static bool request_cancelled(const atomic_bool *cancel) {
     return cancel && atomic_load(cancel);
 }
+/* Installed trees carry an optional content digest in an xattr, not in an
+ * archive-controlled file. Check every member's metadata before using it.
+ * Legacy imports and filesystems without user xattrs hash once per ASR job. */
+#define REVISION_ATTR "user.videoroll.whisper.v1"
+typedef struct { unsigned char metadata[32], content[32]; } model_digest;
+typedef struct {
+    EVP_MD_CTX *metadata, *content;
+    vr_storage_digest_guard guard;
+    void *ctx;
+    vr_error *error;
+    size_t entries;
+} model_walk;
+
+static int byte_order(const struct dirent **a, const struct dirent **b) {
+    return strcmp((*a)->d_name, (*b)->d_name);
+}
+static bool digest_tree(model_walk *walk, int dir, unsigned depth) {
+    if (depth > 128U) return false;
+    struct dirent **list = NULL;
+    int n = scandirat(dir, ".", &list, NULL, byte_order);
+    if (n < 0) return false;
+    bool ok = true;
+    for (int i = 0; ok && i < n; ++i) {
+        const char *name = list[i]->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        if (++walk->entries > 1000000U || (walk->guard && !walk->guard(walk->ctx, walk->error))) {
+            ok = false; break;
+        }
+        struct stat st;
+        int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) { ok = false; break; }
+        if (fstat(fd, &st) || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))) {
+            close(fd); ok = false; break;
+        }
+        bool child = S_ISDIR(st.st_mode);
+        uint64_t meta[] = {st.st_dev, st.st_ino, (uint64_t)st.st_size, (uint64_t)st.st_mtim.tv_sec,
+            (uint64_t)st.st_mtim.tv_nsec, (uint64_t)st.st_ctim.tv_sec, (uint64_t)st.st_ctim.tv_nsec};
+        /* NUL-delimited names and explicit directory end markers. */
+        const char type = child ? 'D' : 'F';
+        ok = EVP_DigestUpdate(walk->metadata, &type, 1) && EVP_DigestUpdate(walk->metadata, name, strlen(name)+1) &&
+            EVP_DigestUpdate(walk->metadata, meta, sizeof(meta));
+        if (ok && walk->content) {
+            ok = EVP_DigestUpdate(walk->content, &type, 1) && EVP_DigestUpdate(walk->content, name, strlen(name)+1);
+            if (ok && !child) {
+                char hex[65]; uint64_t size;
+                ok = vr_storage_fd_sha256_controlled(fd, hex, &size, walk->guard, walk->ctx, walk->error) &&
+                    EVP_DigestUpdate(walk->content, hex, 64);
+            }
+        }
+        if (ok && child) ok = digest_tree(walk, fd, depth+1);
+        close(fd);
+    }
+    for (int i = 0; i < n; ++i) free(list[i]);
+    free(list);
+    return ok && EVP_DigestUpdate(walk->metadata, "E", 1) &&
+        (!walk->content || EVP_DigestUpdate(walk->content, "E", 1));
+}
+
+bool vr_model_revision(int dir, bool installing, vr_storage_digest_guard guard,
+                       void *ctx, char hex[65], vr_error *error) {
+    model_digest cached, actual;
+    bool hit = !installing && fgetxattr(dir, REVISION_ATTR, &cached, sizeof(cached)) == sizeof(cached);
+    for (;;) {
+        model_walk walk = {.metadata=EVP_MD_CTX_new(), .content=hit?NULL:EVP_MD_CTX_new(),
+                           .guard=guard, .ctx=ctx, .error=error};
+        bool ok = walk.metadata && EVP_DigestInit_ex(walk.metadata, EVP_sha256(), NULL) &&
+            (hit || (walk.content && EVP_DigestInit_ex(walk.content, EVP_sha256(), NULL))) &&
+            digest_tree(&walk, dir, 0) && EVP_DigestFinal_ex(walk.metadata, actual.metadata, NULL) &&
+            (hit || EVP_DigestFinal_ex(walk.content, actual.content, NULL));
+        EVP_MD_CTX_free(walk.metadata); EVP_MD_CTX_free(walk.content);
+        if (!ok) return false;
+        if (!hit) break;
+        if (!memcmp(actual.metadata, cached.metadata, sizeof(actual.metadata))) { actual=cached; break; }
+        hit=false;
+    }
+    if (installing) (void)fsetxattr(dir, REVISION_ATTR, &actual, sizeof(actual), 0);
+    for (size_t i=0; i<32; ++i) snprintf(hex+2*i, 3, "%02x", actual.content[i]);
+    return true;
+}
+
 static int model_reply(char **body, int status, const char *json) {
     *body = strdup(json);
     return *body ? status : 500;
@@ -216,6 +299,9 @@ int vr_subtitle_model_remove(vr_db_pool *db, pthread_mutex_t *lane, bool embeddi
     if (model < 0) goto done;
     char quarantine[64];
     if (request_cancelled(cancel)) { status = 503; reply = cancelled_error; }
+    else if (!embedding && flock(model, LOCK_EX | LOCK_NB)) {
+        if (errno == EWOULDBLOCK) { status = 503; reply = busy_error; }
+    }
     else if (!fstat(model, &identity) && identity.st_ino == named.st_ino && identity.st_dev == named.st_dev &&
              model_root_is_safe(root, path) && absent_or_same(root, name, &identity) &&
              model_private_name("model-delete", quarantine) && !rename_model(root, name, quarantine, RENAME_NOREPLACE)) {
@@ -460,6 +546,18 @@ static int64_t snapshot_ms(void) {
 static bool snapshot_live(const atomic_bool *cancel, int64_t deadline) {
     int64_t now = snapshot_ms();
     return !request_cancelled(cancel) && now >= 0 && now < deadline;
+}
+
+typedef struct { const atomic_bool *cancel; int64_t deadline; } install_control;
+static bool install_guard(void *ctx, vr_error *error) {
+    const install_control *control = ctx;
+    (void)error;
+    return snapshot_live(control->cancel, control->deadline);
+}
+static bool install_revision(int dir, const atomic_bool *cancel, int64_t deadline) {
+    char hex[65]; vr_error error={0};
+    install_control control={cancel,deadline};
+    return vr_model_revision(dir, true, install_guard, &control, hex, &error);
 }
 
 /* Redirects can reach only the fixed Hub origin and its storage hosts.
@@ -807,6 +905,16 @@ int vr_subtitle_model_download(vr_db_pool *db, pthread_mutex_t *lane, bool embed
         total += sink.used;
     }
     if (!snapshot_live(cancel, deadline)) { status = 503; goto done; }
+    if (!embedding && !install_revision(stage, cancel, deadline)) {
+        if (!snapshot_live(cancel, deadline)) status = 503;
+        goto done;
+    }
+    if (!snapshot_live(cancel, deadline)) { status = 503; goto done; }
+    /* Readers can start during staging. Only exclude them at publication. */
+    if (!embedding && existing >= 0 && flock(existing, LOCK_EX | LOCK_NB)) {
+        if (errno == EWOULDBLOCK) { status = 503; detail = "model directory is busy"; }
+        goto done;
+    }
     if (!model_receipt(path, target.name, total, body) || fchmod(stage, 0755U) || fsync(stage) ||
         !model_root_is_safe(root, path) || !absent_or_same(root, temporary, &created) ||
         !absent_or_same(root, target.name, existing >= 0 ? &previous : NULL) ||
@@ -1098,6 +1206,10 @@ int vr_model_upload_install(vr_model_upload *upload, char **body, const char **d
         }
         if (close(member) && rc == 200) { rc = 500; *detail = upload_io; }
         if (rc != 200) { status = rc; goto done; }
+    }
+    if (!install_revision(stage, upload->cancel, INT64_MAX)) {
+        if (request_cancelled(upload->cancel)) { status = 503; *detail = upload_cancelled; }
+        goto done;
     }
     if (flock(upload->root, LOCK_EX | LOCK_NB)) {
         if (errno == EWOULDBLOCK) { status = 503; *detail = "model directory is busy"; }

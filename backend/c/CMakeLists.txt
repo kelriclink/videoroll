@@ -755,7 +755,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     foreach(symbol IN ITEMS vr_subtitle_check vr_subtitle_guard vr_subtitle_save_checkpoint
             vr_subtitle_log_window vr_external_whisper_request vr_asr_infer vr_youtube_caption_fetch
             vr_subtitle_record_assignment vr_settings_youtube_runtime_input_json
-            vr_subtitle_chat_request vr_subtitle_memory_recall vr_subtitle_remember)
+            vr_subtitle_chat_request vr_subtitle_memory_recall vr_subtitle_remember vr_subtitle_rag_snapshot)
         target_link_options(vr_subtitle_asr_worker_test PRIVATE "LINKER:--wrap=${symbol}")
     endforeach()
 

@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/file.h>
+#include "vr_model_registry.h"
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -227,6 +229,7 @@ bool vr_asr_infer(vr_subtitle_execution *s,const char *path,vr_asr_operation ope
            (operation==VR_ASR_TIMING&&!yyjson_mut_obj_add_str(d,req,"purpose","timing"))||
            !yyjson_mut_obj_add_real(d,req,"threshold",yyjson_is_num(threshold)?yyjson_get_num(threshold):0.5))goto done;
     }else{
+        yyjson_mut_obj_remove_key(req,"model_registry_revision");
         if(!s->profile.local_identity||!yyjson_mut_obj_add_str(d,req,"language",p->language)||
            !yyjson_mut_obj_add_str(d,req,"job_id",s->lease.job_id))goto done;
         if(cuda)strcpy(device,"cuda");
@@ -280,7 +283,7 @@ done:
 
 bool vr_asr_is_local(const vr_external_whisper *p){return p->backend==VR_ASR_CUDA||p->backend==VR_ASR_OV;}
 
-static char *model_path(const char *model){
+static char *model_path(const char *model,int *lease,vr_error *e){
     char root[PATH_MAX],name[PATH_MAX];
     if(!realpath(setting("SUBTITLE_WHISPER_MODEL_DIR","/models/whisper"),root)||!*model)return NULL;
     size_t n=strlen(root);
@@ -298,17 +301,31 @@ static char *model_path(const char *model){
     }
     char *p=realpath(name,NULL);
     if(!p||strncmp(p,root,n)||p[n]!='/'){free(p);return NULL;}
+    /* Lock the top-level installed model even for a nested absolute path.
+     * Revalidate the name after locking: a publisher may already have swapped it. */
+    char *suffix=strchr(p+n+1,'/');
+    if(suffix)*suffix=0;
+    int fd=open(p,O_DIRECTORY|O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    struct stat held,named;
+    if(fd<0||flock(fd,LOCK_SH|LOCK_NB)||fstat(fd,&held)||lstat(p,&named)||
+       held.st_dev!=named.st_dev||held.st_ino!=named.st_ino){
+        if(fd>=0)close(fd);
+        free(p);vr_error_set(e,VR_ERROR_LOCK_BUSY,"ASR model is changing");return NULL;
+    }
+    if(suffix)*suffix='/';
+    *lease=fd;
     return p;
 }
 
-bool vr_asr_local_prepare(vr_subtitle_execution *s,int wav,const char *path,vr_error *e){
+bool vr_asr_local_prepare(vr_subtitle_execution *s,int wav,const char *path,int *lease,vr_error *e){
     vr_external_subtitle_profile *a=&s->profile;
     vr_external_whisper *p=&a->provider;
     struct stat dir,file={0},audio;
     bool cuda=p->backend==VR_ASR_CUDA;
     const char *runtime=cuda?vr_asr_cuda_bridge():vr_asr_native_path();
     char sha[65];uint64_t bytes;
-    a->model_path=model_path(p->model);
+    a->model_path=model_path(p->model,lease,e);
+    if(!a->model_path&&e->code==VR_ERROR_LOCK_BUSY)return false;
     if(!a->model_path||stat(a->model_path,&dir)||!S_ISDIR(dir.st_mode)||fstat(wav,&audio)||!S_ISREG(audio.st_mode)||*runtime!='/')goto invalid;
     struct stat executable;
     const char *program=cuda?setting("VIDEOROLL_V2_CUDA_ASR_PYTHON","/DATA/videoroll-cuda-asr/venv/bin/python"):runtime;
@@ -319,7 +336,13 @@ bool vr_asr_local_prepare(vr_subtitle_execution *s,int wav,const char *path,vr_e
     bool hashed=vr_storage_fd_sha256_controlled(fd,sha,&bytes,vr_subtitle_guard,s,e);
     close(fd);
     if(!hashed||!bytes)return false;
+    char interpreter[65];
     if(cuda){
+        fd=open(program,O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+        if(fd<0)goto invalid;
+        hashed=vr_storage_fd_sha256_controlled(fd,interpreter,&bytes,vr_subtitle_guard,s,e);
+        close(fd);
+        if(!hashed||!bytes)return false;
         int base=open(a->model_path,O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
         if(base<0)goto invalid;
         struct stat config;
@@ -328,10 +351,15 @@ bool vr_asr_local_prepare(vr_subtitle_execution *s,int wav,const char *path,vr_e
         close(base);if(!ok)goto invalid;
     }
     vr_local_asr_artifacts proof={.model_path=a->model_path,.audio_path=path,.job_id=s->lease.job_id,.language=p->language,
-        .runtime_identity=sha,.bridge_sha256=cuda?sha:NULL,.directory_dev=dir.st_dev,.directory_ino=dir.st_ino,
+        .runtime_identity=cuda?interpreter:sha,.bridge_sha256=cuda?sha:NULL,.directory_dev=dir.st_dev,.directory_ino=dir.st_ino,
         .directory_mtime=dir.st_mtim.tv_sec,.directory_mtime_ns=dir.st_mtim.tv_nsec,.model_dev=file.st_dev,
         .model_ino=file.st_ino,.model_size=(uint64_t)file.st_size,.model_mtime=file.st_mtim.tv_sec,.model_mtime_ns=file.st_mtim.tv_nsec,
         .audio_dev=audio.st_dev,.audio_ino=audio.st_ino,.runtime_qualified=true,.model_qualified=true,.audio_qualified=true};
+    int tree=open(a->model_path,O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(tree<0)goto invalid;
+    hashed=vr_model_revision(tree,false,vr_subtitle_guard,s,proof.content_sha256,e);
+    close(tree);
+    if(!hashed){if(e->code!=VR_ERROR_NONE)return false;goto invalid;}
     vr_local_asr_runtime rt={.compute_type=setting("SUBTITLE_WHISPER_COMPUTE_TYPE","int8"),
         .cpu_threads=strtol(setting("SUBTITLE_WHISPER_CPU_THREADS","0"),NULL,10),
         .num_workers=strtol(setting("SUBTITLE_WHISPER_NUM_WORKERS","1"),NULL,10)};
@@ -349,7 +377,12 @@ bool vr_asr_local_prepare(vr_subtitle_execution *s,int wav,const char *path,vr_e
     yyjson_mut_val *obj=yyjson_mut_doc_get_root(copy);
     yyjson_mut_obj_remove_key(obj,"audio");yyjson_mut_obj_remove_key(obj,"language");yyjson_mut_obj_remove_key(obj,"job_id");
     yyjson_val *lang=yyjson_obj_get(yyjson_doc_get_root(a->settings),"default_language");
-    if(!yyjson_mut_obj_add_val(copy,obj,"default_language",lang?yyjson_val_mut_copy(copy,lang):yyjson_mut_null(copy))){
+    /* Include the exact process-reuse identity in every local checkpoint,
+     * including the legacy OpenVINO comparison. Never accept unversioned hits. */
+    char revision[65];
+    if(!vr_subtitle_hash(a->local_identity,strlen(a->local_identity),revision)||
+       !yyjson_mut_obj_add_strcpy(copy,obj,"model_registry_revision",revision)||
+       !yyjson_mut_obj_add_val(copy,obj,"default_language",lang?yyjson_val_mut_copy(copy,lang):yyjson_mut_null(copy))){
         yyjson_mut_doc_free(copy);goto invalid;
     }
     if(p->automatic)p->model=a->model_path;
