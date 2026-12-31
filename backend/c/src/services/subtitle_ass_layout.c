@@ -208,9 +208,12 @@ static double limit(uint32_t w,uint32_t margin,uint32_t size){
     uint32_t available=w>2U*margin?w-2U*margin:0U;
     double x=(double)available/(double)size;return x>10.0?x:10.0;
 }
-static bool format_ass(char *s,size_t n,uint64_t ms){
+static uint64_t ass_centis(uint64_t ms){
     uint64_t whole=ms/10U,rem=ms%10U;
-    uint64_t centis=whole+(uint64_t)(rem>5U||(rem==5U&&whole%2U!=0U)),sec=centis/100U;
+    return whole+(uint64_t)(rem>5U||(rem==5U&&whole%2U!=0U));
+}
+static bool format_ass(char *s,size_t n,uint64_t ms){
+    uint64_t centis=ass_centis(ms),sec=centis/100U;
     int len=snprintf(s,n,"%" PRIu64 ":%02" PRIu64 ":%02" PRIu64 ".%02" PRIu64,sec/3600U,(sec/60U)%60U,sec%60U,centis%100U);
     return len>=0&&(size_t)len<n;
 }
@@ -295,13 +298,13 @@ alloc_error:
     return fail(error,500,"unable to allocate bounded ASS layout");
 }
 
-static bool cues_ass(yyjson_val *rows,bool bilingual,const uint32_t dimensions[2],
+static bool cues_ass(yyjson_val *rows,bool bilingual,bool require_event,const uint32_t dimensions[2],
     uint32_t primary,uint32_t secondary,bool overlay_band,char **script,size_t *bytes,vr_error *error){
     size_t n=yyjson_arr_size(rows),i,count;
     yyjson_val *row;
     cue *cues=NULL;
     buffer result={0};
-    bool okay=false;
+    bool okay=false,visible=false;
     if(!yyjson_is_arr(rows)||n>MAX_CUES)goto invalid;
     cues=calloc(n?n:1U,sizeof(*cues));
     if(!cues){vr_error_set(error,VR_ERROR_OUT_OF_MEMORY,"cannot allocate display cues");goto done;}
@@ -315,6 +318,13 @@ static bool cues_ass(yyjson_val *rows,bool bilingual,const uint32_t dimensions[2
            (!optional(confidence)&&!yyjson_is_num(confidence))||
            memchr(text.s,0,text.n)||(second.s&&memchr(second.s,0,second.n)))goto invalid;
         cues[i]=(cue){yyjson_get_uint(a),yyjson_get_uint(b),text,second};
+        if(require_event&&!visible&&ass_centis(cues[i].start)<ass_centis(cues[i].end)&&trim(text,true).n)
+            visible=true;
+    }
+    /* Only the SRT fallback requires actual dialogue. Snapshot exports can
+     * legitimately represent a no-speech result. */
+    if(require_event&&!visible){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"SRT has no visible subtitle events");goto done;
     }
     if(compose(cues,n,bilingual,dimensions[0],dimensions[1],primary,secondary,overlay_band,&result,error)!=200)goto done;
     *script=result.s;*bytes=result.n;okay=true;goto done;
@@ -333,7 +343,7 @@ bool vr_subtitle_snapshot_ass(const char *data,size_t length,const char *raw_sha
     bool okay=false;
     if(source&&!eq(string(source),raw_sha))
         vr_error_set(error,VR_ERROR_CONFLICT,"render snapshot source has changed");
-    else okay=cues_ass(last(root,"render_display"),yyjson_is_true(last(root,"render_bilingual")),
+    else okay=cues_ass(last(root,"render_display"),yyjson_is_true(last(root,"render_bilingual")),false,
         dimensions,primary,secondary,overlay_band,script,bytes,error);
     yyjson_doc_free(doc);return okay;
 }
@@ -342,7 +352,7 @@ bool vr_subtitle_cues_ass(const char *data,size_t length,const uint32_t dimensio
     uint32_t primary,uint32_t secondary,bool overlay_band,char **script,size_t *bytes,vr_error *error){
     *script=NULL;*bytes=0;
     yyjson_doc *doc=length<=OUTPUT_MAX?yyjson_read(data,length,0):NULL;
-    bool okay=cues_ass(doc?yyjson_doc_get_root(doc):NULL,false,dimensions,primary,secondary,
+    bool okay=cues_ass(doc?yyjson_doc_get_root(doc):NULL,false,true,dimensions,primary,secondary,
         overlay_band,script,bytes,error);
     yyjson_doc_free(doc);return okay;
 }
