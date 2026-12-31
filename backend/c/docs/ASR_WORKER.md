@@ -21,6 +21,16 @@ Stored provider credentials take precedence over the provider-specific environme
 
 ## Local runtime
 
+For the production OpenVINO profile follow the [C release gate](../../../deploy/c/README.md).
+Run `python3 /opt/videoroll/bin/preflight.py` as the worker user with the unit's
+environment before `subtitle-worker` (the C unit uses `ExecStartPre`). This strict
+profile requires Silero even though other standalone engines may omit it. Match
+`VIDEOROLL_C_PREFLIGHT_MODEL` and `VIDEOROLL_C_PREFLIGHT_DEVICE` to the saved
+`subtitle.asr` settings; defaults are `whisper-large-v3-int8-ov` and `GPU.0`.
+The preflight checks the bundle, model graph/weight bounds, actual device discovery,
+GenAI loading and a framed Silero inference. It does not compile a Whisper pipeline;
+use the real transcription test below before promotion.
+
 The build script enables authenticated ASR provider diagnostics by default. Set `VR_WITH_ASR_PROVIDER_TESTS=OFF` to retain preflight-only checks. Build the C backend with `sh tools/build-backend.sh /tmp/vr-c-asr-build`. Keep the following files together when copying the build. Local speech recognition needs no Rust executable, broker service or Cargo build.
 
 - `videoroll-c` runs the API and worker commands.

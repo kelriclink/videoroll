@@ -85,9 +85,10 @@ def run(binary, root, container):
         try:
             full = (200, HEALTH, str(EXPECTED_CONNECTIONS))
             wait_for(lambda: request(port, "/health") == full, "initial healthy pool", api)
-            assert request(port, "/ready")[:2] == (200, {"database": "ok"})
+            # The pool is healthy but this empty database has no business schema.
+            assert request(port, "/ready")[:2] == (503, {"status": "unavailable"})
             pid = api.pid
-            print(f"PASS PG18 before restart: API pid={pid}, /health=200, idle=12, /ready=200", flush=True)
+            print(f"PASS PG18 before restart: API pid={pid}, /health=200, idle=12, /ready=503", flush=True)
 
             # Split restart so an explicit down-state assertion cannot race startup.
             docker("stop", "--time", "5", container)
@@ -105,8 +106,8 @@ def run(binary, root, container):
             assert spread >= 10, f"refill was not rate limited: {spread:.3f}s across 12 sessions"
             assert api.poll() is None and api.pid == pid
             assert request(port, "/health") == full
-            assert request(port, "/ready")[:2] == (200, {"database": "ok"})
-            print(f"PASS PG18 restarted: same API pid={pid}, /health=200, idle=12, /ready=200; "
+            assert request(port, "/ready")[:2] == (503, {"status": "unavailable"})
+            print(f"PASS PG18 restarted: same API pid={pid}, /health=200, idle=12, /ready=503; "
                   f"12 fresh sessions established across {spread:.2f}s without HTTP traffic", flush=True)
         except BaseException:
             print(logfile.read_text(errors="replace"), flush=True)
