@@ -114,6 +114,7 @@ export default function VideosPage({ root, signal, feedback }) {
     const status = el("td");
     const source = el("td");
     const created = el("td");
+    const compactDate = el("div", { className: "vr-caption videos-date" });
     const controls = el("div", { className: "vr-actions" });
     const row = el("tr", { "data-asset-id": id }, el("td", {}, checkbox), video, taskCell, status, source, created, el("td", {}, controls));
     const slot = el("div");
@@ -128,16 +129,16 @@ export default function VideosPage({ root, signal, feedback }) {
       const key = asset.storage_key;
       if (!prev || prev.task.id !== task.id || videoTitle(prev) !== title || prev.final_asset.storage_key !== key) {
         checkbox.setAttribute("aria-label", `选择 ${title}`);
-        video.replaceChildren(Link({ to, className: "vr-title-link vr-truncate", title, children: title }),
-          el("code", { className: "vr-truncate", title: fileName(key) }, fileName(key)),
-          el("code", { className: "vr-truncate vr-muted", title: key }, key));
+        video.replaceChildren(Link({ to, className: "vr-title-link vr-truncate", title, children: title }), compactDate);
+        if (key) video.append(el("details", { className: "videos-path" },
+          el("summary", { className: "vr-truncate", title: key }, title === fileName(key) ? "查看文件路径" : fileName(key)), el("code", {}, key)));
       }
       if (prev?.task.status !== task.status || !prev) status.replaceChildren(StatusBadge({ status: task.status }));
       if (!prev || prev.task.source_type !== task.source_type || prev.task.source_url !== task.source_url) {
         source.replaceChildren(el("div", { className: "vr-caption" }, task.source_type),
           el("div", { className: "vr-truncate", title: task.source_url }, task.source_url || "—"));
       }
-      if (!prev || prev.final_asset.created_at !== asset.created_at) created.textContent = dateText(asset.created_at);
+      if (!prev || prev.final_asset.created_at !== asset.created_at) compactDate.textContent = created.textContent = dateText(asset.created_at);
       if (!prev || prev.task.id !== task.id || prev.cover_asset?.id !== cover?.id) {
         taskCell.replaceChildren(Link({ to, title: task.id, children: el("code", {}, task.id.slice(0, 8)) }));
         const stream = orchestratorUrl(`${to}/assets/${encodeURIComponent(id)}/stream`);

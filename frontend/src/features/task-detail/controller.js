@@ -116,6 +116,11 @@ export function createTaskController({ root, params: { taskId: id }, signal: pag
     }
     let next = result.data;
     if (["task", "download"].includes(key) && older(next, data[key])) next = data[key];
+    if (key === "subtitles") {
+      // A delayed replica may still report an earlier status for the same id.
+      const current = new Map(data.subtitles.map(row => [row.id, row]));
+      next = next.map(row => older(row, current.get(row.id)) ? current.get(row.id) : row);
+    }
     for (const apply of patches) next = apply(next);
     put(key, next);
     return next;

@@ -4,6 +4,7 @@ import StatusBadge from "../components/StatusBadge.js";
 import { createTaskController } from "../features/task-detail/controller.js";
 import { action, actions, button, caption, details, external, failure, pct, stack } from "../features/task-detail/ui.js";
 import { overview } from "../features/task-detail/overview.js";
+import { currentWork } from "../features/task-detail/work.js";
 import { media, logs } from "../features/task-detail/media.js";
 import { subtitle } from "../features/task-detail/subtitle.js";
 import { publish } from "../features/task-detail/publish.js";
@@ -62,17 +63,18 @@ export default function TaskDetailPage(context) {
       panels.children[i].hidden = !selected;
     });
   });
-  watch("assets jobs subtitles", () => {
-    const active = d.subtitles.filter(item => ["queued", "running"].includes(item.status)).length;
-    const counts = [0, d.assets.length, active || d.subtitles.filter(item => item.status === "failed").length, d.jobs.length, c.assets("log").length];
+  watch("task assets jobs subtitles", () => {
+    if (!d.task) return;
+    const counts = [0, d.assets.length, currentWork(d).counts || d.subtitles.filter(item => item.status === "failed").length, d.jobs.length, c.assets("log").length];
     badges.forEach((badge, i) => { badge.hidden = !counts[i]; badge.textContent = counts[i]; });
   });
   let lastStatus, lastError;
-  watch("task errors", () => {
+  watch("task errors subtitles render", () => {
     const task = d.task;
     if (!task) { status.textContent = d.errors.task ? "任务读取失败，请重试。" : "加载中…"; return; }
     title.textContent = task.display_title ? ` · ${task.display_title}` : "";
-    status.replaceChildren(StatusBadge({ status: task.status }), caption(task.source_type, " · ", task.source_license),
+    const { heading } = currentWork(d);
+    status.replaceChildren(heading ? el("strong", {}, heading) : StatusBadge({ status: task.status }), caption(task.source_type, " · ", task.source_license),
       external(task.source_url, task.source_url) ?? "", task.bilibili_upload ? caption(`B站上传 ${pct(task.bilibili_upload.progress)}`) : "");
     if (lastStatus !== task.status) {
       lastStatus = task.status;

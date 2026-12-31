@@ -241,6 +241,15 @@
       check(blocked.signal.aborted && calls("/tasks/task-0/playout-assets").length === 2, "快速翻页取消并重查，同任务去重");
       check(maxResolving <= 4 && video(0) === preserved, "播控查询并发不超过 4，保留原行");
       check($("a[href='#/playout']", video(1)) && button("加入播控", video(0)), "同一任务按成品资产区分投放状态");
+      const wrap = $(".videos-page .vr-table-wrap");
+      check(wrap.scrollWidth <= wrap.clientWidth + 1 && [0, 1, 2, 24].every(i => {
+        const right = wrap.getBoundingClientRect().right;
+        const menu = $(".vr-menu-wrap button", video(i));
+        menu.focus(); menu.click();
+        const visible = menu.getBoundingClientRect().right <= right && $(":popover-open", video(i));
+        menu.click();
+        return visible;
+      }), "首尾行、已投放和查询失败行无需横滚，更多菜单可聚焦打开");
       failPlayout = false;
       button("播控未知，重查", video(2)).click();
       await wait(() => button("加入播控", video(2)), "修复未知播控");

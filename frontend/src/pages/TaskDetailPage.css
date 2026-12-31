@@ -13,7 +13,8 @@
 }
 .task-detail .td-steps > div { border-top: 3px solid var(--vr-outline); }
 .task-detail .td-steps [data-state=完成] { border-top-color: var(--vr-success); }
-.task-detail .td-steps [data-state=进行中] { border-top-color: var(--vr-info); }
+.task-detail .td-steps :is([data-state=进行中], [data-state=并行]) { border-top-color: var(--vr-info); }
+.task-detail .td-steps [data-state=排队中] { border-top-color: var(--vr-warning); }
 .task-detail .td-steps [data-state=需处理] { border-top-color: var(--vr-danger); }
 .task-detail .td-steps .vr-caption { margin-top: var(--vr-space-2); }
 .task-detail .td-editor, .task-detail code, .task-detail pre { font: var(--vr-xs)/1.65 var(--vr-mono); }

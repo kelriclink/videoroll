@@ -2,7 +2,7 @@ import { DataTable, el } from "../../components/ui.js";
 
 export const PAGE_SIZE = 25;
 export const taskPath = id => `/tasks/${encodeURIComponent(id)}`;
-export const dateText = value => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : "—";
+export { dateText } from "../../lib/displayTime.js";
 export const validId = id => typeof id === "string" && Boolean(id.trim()) && id !== "." && id !== "..";
 export const validTask = task => validId(task?.id) && [task.source_url, task.source_type, task.status, task.display_title]
   .every(value => value == null || typeof value === "string");

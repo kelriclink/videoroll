@@ -15,7 +15,7 @@ export const check = (label, node) => el("label", { className: "vr-actions" }, n
 export const button = (children, onClick, attrs) => Button({ children, onClick, ...attrs });
 export const pretty = value => JSON.stringify(value, null, 2);
 export const details = (value, summary) => TechnicalDetails({ summary, children: el("pre", {}, typeof value === "string" ? value : pretty(value)) });
-export const date = value => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : "—";
+export { dateText as date } from "../../lib/displayTime.js";
 export const pct = value => Number.isFinite(value) ? `${Math.max(0, Math.min(100, Math.round(value)))}%` : "—";
 export const progress = (label, value) => actions(label, Number.isFinite(value) && el("progress", { max: 100, value, "aria-label": label }), pct(value));
 export const download = (id, asset, children = "下载") => asset && ButtonLink({ href: tasksApi.assetDownloadUrl(id, asset.id), children, size: "xs" });
