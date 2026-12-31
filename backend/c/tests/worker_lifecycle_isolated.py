@@ -159,6 +159,8 @@ def skips(f, binary, env):
         e, j, w, key = item
         t = key.split('/')[2]
         config = {'auto_dub_p2': case == 'silent', 'auto_publish': case == 'publish-enabled'}
+        if case == 'publish-enabled':
+            config['auto_publish_platforms'] = ['bilibili']
         f.sql(f"""UPDATE pipeline_runs SET request_json='{json.dumps(config)}' WHERE id='{w}';
             UPDATE operation_inbox SET operation_key='vr2:{w}:render:1' WHERE id='{j}'""")
         if case == 'silent':
@@ -192,10 +194,36 @@ def skips(f, binary, env):
     ids = ','.join(f"'{item[2]}'" for case, item, _ in ready if case in ('silent', 'disabled'))
     with resident(binary, 'publish-worker', env, f.root / 'publish.log') as p:
         wait_for(p, lambda: f.sql(f"SELECT count(*) FROM pipeline_runs WHERE id IN ({ids}) AND state='succeeded'") == '2')
+        enabled = next(item[2] for case, item, _ in ready if case == 'publish-enabled')
+        wait_for(p, lambda: f.sql(f"SELECT starts_with(COALESCE(last_error,''),'auto_publish_blocked:remote_p1_skip_only:') "
+                                 f"FROM operation_inbox WHERE workflow_id='{enabled}' AND stage='publish'") == 't')
     for case, item, previous in ready:
-        if case in ('bad-publish', 'publish-enabled'):
+        if case == 'bad-publish':
             assert snapshot(f, item) == previous
             continue
+        if case == 'publish-enabled':
+            w = item[2]
+            assert f.sql(f"""SELECT w.current_stage,j.status,j.attempt_count,j.lease_token IS NULL,
+                j.available_at>now(),j.last_error FROM pipeline_runs w JOIN operation_inbox j
+                ON j.workflow_id=w.id AND j.stage='publish' WHERE w.id='{w}'""").startswith(
+                'publish|pending|0|t|t|auto_publish_blocked:remote_p1_skip_only:')
+            assert 'auto_publish to false' in f.sql(
+                f"SELECT last_error FROM operation_inbox WHERE workflow_id='{w}' AND stage='publish'")
+            assert f.sql(f"SELECT count(*) FROM workflow_events e JOIN operation_inbox j ON j.id=e.job_id "
+                         f"WHERE j.workflow_id='{w}' AND j.stage='publish'") == '0'
+            # Backoff does not spin or emit duplicate claims/receipts.
+            blocked = snapshot(f, item)
+            with resident(binary, 'publish-worker', env, f.root / 'blocked.log') as p:
+                wait_for(p, lambda: f.sql("SELECT count(*) FROM pg_stat_activity WHERE pid<>pg_backend_pid() "
+                                         "AND state='idle' AND query='COMMIT'") == '1')
+            assert snapshot(f, item) == blocked
+            # Following the stored action resumes the existing skip-only flow.
+            f.sql(f"UPDATE pipeline_runs SET request_json=jsonb_set(request_json,'{{auto_publish}}','false') WHERE id='{w}';"
+                  f"UPDATE operation_inbox SET available_at=now() WHERE workflow_id='{w}' AND stage='publish'")
+            with resident(binary, 'publish-worker', env, f.root / 'resume.log') as p:
+                wait_for(p, lambda: f.sql(f"SELECT state FROM pipeline_runs WHERE id='{w}'") == 'succeeded')
+            assert f.sql(f"SELECT count(*) FROM workflow_events e JOIN operation_inbox j ON j.id=e.job_id "
+                         f"WHERE j.workflow_id='{w}' AND j.stage='publish' AND e.kind='job.claimed'") == '1'
         e, j, w, key = item
         assert f.sql(f"""SELECT w.current_stage,w.state,r.external_ticket=e.id::text,r.result_json=e.output_json,
             (SELECT count(*) FROM vr2_jobs WHERE workflow_id=w.id AND stage IN ('publish','cleanup')
@@ -203,7 +231,7 @@ def skips(f, binary, env):
             JOIN render_executions e ON e.job_id=r.id WHERE e.id='{e}'""") == 'cleanup|succeeded|t|t|2'
         assert (f.root / key).is_file()
     assert f.sql('SELECT (SELECT count(*) FROM publish_jobs),(SELECT count(*) FROM publish_batches)') == '0|0'
-    print('PASS remote P1 -> disabled/silent P2 -> publish-worker -> cleanup, enabled and corrupted evidence held')
+    print('PASS remote P1 skips to cleanup; enabled auto publish has actionable block/no attempts/no events, then resumes when disabled; corrupted evidence held')
 
 
 def main():
