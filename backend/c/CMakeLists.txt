@@ -1879,7 +1879,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         string(APPEND migration_rows "    {INT64_C(${previous_version}), \"${checksum}\"},\n")
     endforeach()
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/vr_migrations.inc" CONTENT "${migration_rows}")
-    target_sources(videoroll-c PRIVATE src/app/standalone_preflight.c)
+    target_sources(videoroll-c PRIVATE src/app/standalone_preflight.c src/app/task_ownership.c)
     target_include_directories(videoroll-c PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_definitions(videoroll-c PRIVATE VR_HAVE_SQLX_MANIFEST=1)
     add_library(vr_http STATIC src/http/server.c src/http/realtime.c src/http/dictionary_http_stream.c src/http/model_upload_stream.c

@@ -17,7 +17,7 @@ static const char page_sql[] =
 static const char note[] = "database preflight only; file verification and stopped-runtime "
                            "confirmation required for adoption";
 
-static const char *stage_for(const char *status, const char *source) {
+const char *vr_ownership_stage(const char *status, const char *source) {
     if ((!strcmp(status, "created") || !strcmp(status, "ingested")) && !strcmp(source, "youtube"))
         return "download";
     if (!strcmp(status, "downloaded") || !strcmp(status, "audio_extracted") ||
@@ -49,7 +49,7 @@ static bool add_item(vr_db_transaction *tx, const vr_db_result *page, size_t row
     const char *stage = NULL;
     if (!*reasons && !has_history) {
         if (!license) return false;
-        if (strcmp(license, "unknown")) stage = stage_for(status, source);
+        if (strcmp(license, "unknown")) stage = vr_ownership_stage(status, source);
     }
 
     yyjson_mut_val *item = yyjson_mut_arr_add_obj(doc, items);

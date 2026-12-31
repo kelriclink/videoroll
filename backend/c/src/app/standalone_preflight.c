@@ -224,6 +224,33 @@ done:
     return output;
 }
 
+/* A cutover expects legacy rows. Check configuration and the two schema
+ * prerequisites, not the standalone startup readiness checks. */
+bool vr_ownership_bulk_preflight(vr_db_pool *db, const vr_config *cfg) {
+    if (!allowed(cfg)) return false;
+    vr_db_transaction *tx = NULL;
+    vr_db_result *r = NULL;
+    vr_error error;
+    bool valid = false, ok = false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    if (root && vr_db_transaction_begin_read_only(db, &tx, &error)) {
+        ok = query(tx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", &r) &&
+             query(tx, "SET LOCAL row_security=off", &r) &&
+             query(tx, "SET LOCAL statement_timeout='10s'", &r) &&
+             query(tx, "SET LOCAL lock_timeout='500ms'", &r) &&
+             check_schema(tx, doc, root, &valid) && valid &&
+             query(tx, "SELECT datcollversion IS NOT DISTINCT FROM pg_database_collation_actual_version(oid)"
+                       " FROM pg_database WHERE datname=current_database()", &r);
+        const char *compatible = ok && vr_db_result_rows(r) == 1 ? vr_db_result_value(r, 0, 0, NULL) : NULL;
+        ok = compatible && !strcmp(compatible, "t");
+        ok = vr_db_transaction_rollback_checked(tx) && ok;
+    }
+    vr_db_result_free(r);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
 int vr_standalone_preflight(bool startup) {
     vr_config cfg;
     vr_db_pool *db = NULL;

@@ -119,6 +119,8 @@ static void print_usage(const char *program) {
     (void)printf("  %s outbox-audit [--require-ready]\n", program);
     (void)printf("  %s standalone-preflight [--startup]\n", program);
     (void)printf("  %s outbox-adopt --quiesced [--sau-ready]\n", program);
+    (void)printf("  %s task-ownership-bulk [--after UUID] [--limit N] [--apply --quiesced --plan-token TOKEN]\n", program);
+    (void)printf("  %s task-ownership-adopt --task UUID --quiesced [--resume] [--stopped-run UUID]...\n", program);
     (void)printf("  %s task-ownership-audit [--after <UUID>] [--limit <LIMIT>]\n", program);
     (void)printf("  %s worker-reboot-recovery-tick\n", program);
     (void)printf("  %s recover-failed-subtitle JOB_ID\n", program);
@@ -1128,6 +1130,14 @@ int main(int argc, char **argv) {
         return vr_outbox_adopt(argc, argv);
 #else
         (void)fprintf(stderr, "outbox-adopt requires a build with backend libraries\n");
+        return 2;
+#endif
+    }
+    if (!strcmp(argv[1], "task-ownership-bulk") || !strcmp(argv[1], "task-ownership-adopt")) {
+#ifdef VR_HAVE_SQLX_MANIFEST
+        return vr_task_ownership_main(argc, argv);
+#else
+        fputs("task ownership cutover requires a full CMake build\n", stderr);
         return 2;
 #endif
     }
