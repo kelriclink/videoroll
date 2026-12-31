@@ -81,11 +81,13 @@ static bool renew_recovery(void *opaque,vr_error *e){
 
 static bool record_youdub(vr_db_transaction *tx,const vr_terminal_cleanup_lease *lease,
                           const vr_terminal_youdub_candidate *candidate,
-                          const vr_youdub_bridge_result *result,vr_error *error){
+                          const vr_youdub_bridge_result *result,const char *kind,vr_error *error){
     char dirs[32],bytes[32];
     snprintf(dirs,sizeof(dirs),"%" PRIu64,result->deleted_dirs);
     snprintf(bytes,sizeof(bytes),"%" PRIu64,result->deleted_bytes);
-    const char *params[]={candidate->flow,candidate->job,candidate->native,dirs,bytes,lease->owner};
+    bool unknown=!strcmp(kind,"storage.youdub_cache_unknown");
+    const char *params[]={candidate->flow,candidate->job,candidate->native,
+                          unknown?NULL:dirs,unknown?NULL:bytes,lease->owner,kind};
     unsigned long affected=0;
     /* Keep ownership locked from the receipt write through its commit. */
     if(!command(tx,
@@ -93,9 +95,9 @@ static bool record_youdub(vr_db_transaction *tx,const vr_terminal_cleanup_lease 
         " WHERE key='orchestrator.storage_resource_cleanup' AND value_json->>'lock_owner'=$6"
         " AND (value_json->>'lock_until')::timestamptz>clock_timestamp() FOR UPDATE)"
         " INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
-        " SELECT gen_random_uuid(),$1::uuid,$2::uuid,'storage.youdub_cache_cleaned',"
+        " SELECT gen_random_uuid(),$1::uuid,$2::uuid,$7::text,"
         " jsonb_build_object('native_id',$3::text,'deleted_dirs',$4::numeric,'deleted_bytes',$5::numeric)"
-        " FROM owned",6,params,&affected,error))return false;
+        " FROM owned",7,params,&affected,error))return false;
     if(affected==1U)return true;
     vr_error_set(error,VR_ERROR_CONFLICT,"terminal cleanup lease lost before YouDub receipt");
     return false;
@@ -118,17 +120,33 @@ static bool cleanup_youdub(vr_db_pool *db,const vr_config *config,const atomic_b
         vr_youdub_bridge_result result={0};
         vr_youdub_bridge_status status=vr_terminal_youdub_bridge(config,candidate,cancel,
             renew_recovery,&guard,YOUDUB_TIMEOUT_MS,&result,error);
-        if(status==VR_YOUDUB_BRIDGE_SKIPPED||(status==VR_YOUDUB_BRIDGE_OK&&!result.eligible)){
+        if(status==VR_YOUDUB_BRIDGE_NOT_ELIGIBLE){
             if(!vr_db_transaction_rollback_checked(locked))return false;
             continue;
         }
-        if(status!=VR_YOUDUB_BRIDGE_OK||!alive(cancel)||
-           !vr_terminal_cleanup_renew(db,lease,error)||!alive(cancel)||
-           !record_youdub(locked,lease,candidate,&result,error)||!alive(cancel)){
+        if(status==VR_YOUDUB_BRIDGE_NOT_STARTED||status==VR_YOUDUB_BRIDGE_CANCELLED||
+           status==VR_YOUDUB_BRIDGE_LEASE_LOST){
+            vr_db_transaction_rollback(locked);
+            if(status==VR_YOUDUB_BRIDGE_NOT_STARTED)
+                vr_error_set(error,VR_ERROR_UNAVAILABLE,"YouDub cleanup could not start");
+            return false;
+        }
+        /* Only the completed event excludes a job from future scans. Persist
+         * known effects even if cancellation raced the final receipt. */
+        const char *kind=status==VR_YOUDUB_BRIDGE_COMPLETED?"storage.youdub_cache_cleaned":
+                         status==VR_YOUDUB_BRIDGE_PARTIAL?"storage.youdub_cache_partial":
+                         status==VR_YOUDUB_BRIDGE_FAILED?"storage.youdub_cache_failed":
+                         "storage.youdub_cache_unknown";
+        if(!vr_terminal_cleanup_renew(db,lease,error)||
+           !record_youdub(locked,lease,candidate,&result,kind,error)){
             vr_db_transaction_rollback(locked);
             return false;
         }
         if(!vr_db_transaction_commit(locked,error))return false;
+        if(status!=VR_YOUDUB_BRIDGE_COMPLETED){
+            vr_error_set(error,VR_ERROR_UNAVAILABLE,kind);
+            return false;
+        }
 
         sum->youdub_tasks++;
         sum->youdub_dirs=plus(sum->youdub_dirs,result.deleted_dirs);

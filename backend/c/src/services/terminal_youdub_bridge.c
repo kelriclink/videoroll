@@ -60,8 +60,8 @@ static yyjson_val *last(yyjson_val *object,const char *name){
     }
     return result;
 }
-static bool parse(const char *data,size_t n,vr_youdub_bridge_result *out){
-    if(!utf8(data,n))return false;
+static vr_youdub_bridge_status parse(const char *data,size_t n,int code,vr_youdub_bridge_result *out){
+    if(!utf8(data,n))return VR_YOUDUB_BRIDGE_UNKNOWN;
     size_t end=n;
     while(end){
         while(end&&(data[end-1]=='\n'||data[end-1]=='\r'))end--;
@@ -86,18 +86,28 @@ static bool parse(const char *data,size_t n,vr_youdub_bridge_result *out){
             yyjson_val *eligible=last(value,"eligible");
             yyjson_val *dirs=last(value,"deleted_dirs");
             yyjson_val *bytes=last(value,"deleted_bytes");
-            out->eligible=yyjson_is_bool(eligible)&&yyjson_get_bool(eligible);
-            if(out->eligible){
-                out->deleted_dirs=yyjson_is_uint(dirs)?yyjson_get_uint(dirs):0U;
-                out->deleted_bytes=yyjson_is_uint(bytes)?yyjson_get_uint(bytes):0U;
+            yyjson_val *status=last(value,"cleanup_status");
+            vr_youdub_bridge_status result=VR_YOUDUB_BRIDGE_UNKNOWN;
+            if(yyjson_is_bool(eligible)&&yyjson_is_uint(dirs)&&yyjson_is_uint(bytes)){
+                out->eligible=yyjson_get_bool(eligible);
+                out->deleted_dirs=yyjson_get_uint(dirs);
+                out->deleted_bytes=yyjson_get_uint(bytes);
+                bool empty=!out->deleted_dirs&&!out->deleted_bytes;
+                if(!code&&!status){
+                    if(out->eligible)result=VR_YOUDUB_BRIDGE_COMPLETED;
+                    else if(empty)result=VR_YOUDUB_BRIDGE_NOT_ELIGIBLE;
+                }else if(code==45&&out->eligible){
+                    if(yyjson_equals_str(status,"partial"))result=VR_YOUDUB_BRIDGE_PARTIAL;
+                    else if(empty&&yyjson_equals_str(status,"failed"))result=VR_YOUDUB_BRIDGE_FAILED;
+                }
             }
-            yyjson_doc_free(doc);return true;
+            yyjson_doc_free(doc);return result;
         }
         yyjson_doc_free(doc);
         if(!start)break;
         end=start-1;
     }
-    return false;
+    return VR_YOUDUB_BRIDGE_UNKNOWN;
 }
 static char **environment(const char *runtime,char **owned){
     *owned=NULL;
@@ -120,25 +130,25 @@ static char **environment(const char *runtime,char **owned){
 vr_youdub_bridge_status vr_terminal_youdub_bridge(const vr_config *config,
     const vr_terminal_youdub_candidate *candidate,const atomic_bool *cancel,
     vr_youdub_bridge_guard guard,void *context,int timeout_ms,vr_youdub_bridge_result *out,vr_error *e){
-    if(!out||!e)return VR_YOUDUB_BRIDGE_SKIPPED;
+    if(!out||!e)return VR_YOUDUB_BRIDGE_NOT_STARTED;
     memset(out,0,sizeof(*out));vr_error_clear(e);
     if(!config||!config->youdub_runtime||!config->youdub_python||!config->youdub_bridge||
        !vr_terminal_youdub_identity(candidate)||timeout_ms<1||timeout_ms>90000)
-        return VR_YOUDUB_BRIDGE_SKIPPED;
+        return VR_YOUDUB_BRIDGE_NOT_STARTED;
     if(cancel&&atomic_load(cancel))return VR_YOUDUB_BRIDGE_CANCELLED;
     if(guard&&!guard(context,e))return VR_YOUDUB_BRIDGE_LEASE_LOST;
     struct sigaction action;
     if(sigaction(SIGCHLD,NULL,&action)||action.sa_handler!=SIG_DFL||(action.sa_flags&SA_NOCLDWAIT))
-        return VR_YOUDUB_BRIDGE_SKIPPED;
+        return VR_YOUDUB_BRIDGE_NOT_STARTED;
     int pipefd[2];
-    if(pipe2(pipefd,O_CLOEXEC))return VR_YOUDUB_BRIDGE_SKIPPED;
+    if(pipe2(pipefd,O_CLOEXEC))return VR_YOUDUB_BRIDGE_NOT_STARTED;
     int flags=fcntl(pipefd[0],F_GETFL);
     if(pipefd[0]<3||pipefd[1]<3||flags<0||fcntl(pipefd[0],F_SETFL,flags|O_NONBLOCK)){
-        close(pipefd[0]);close(pipefd[1]);return VR_YOUDUB_BRIDGE_SKIPPED;
+        close(pipefd[0]);close(pipefd[1]);return VR_YOUDUB_BRIDGE_NOT_STARTED;
     }
     char *runtime_env=NULL;
     char **env=environment(config->youdub_runtime,&runtime_env);
-    if(!env){close(pipefd[0]);close(pipefd[1]);return VR_YOUDUB_BRIDGE_SKIPPED;}
+    if(!env){close(pipefd[0]);close(pipefd[1]);return VR_YOUDUB_BRIDGE_NOT_STARTED;}
     char *args[]={(char*)config->youdub_python,(char*)config->youdub_bridge,
         "--cleanup-completed","--task-id",(char*)candidate->native,
         "--job-id",(char*)candidate->job,NULL};
@@ -164,11 +174,11 @@ vr_youdub_bridge_status vr_terminal_youdub_bridge(const vr_config *config,
     free(env);free(runtime_env);close(pipefd[1]);
     if(rc||pid<=1){
         close(pipefd[0]);free(bytes);
-        return cancelled?VR_YOUDUB_BRIDGE_CANCELLED:VR_YOUDUB_BRIDGE_SKIPPED;
+        return cancelled?VR_YOUDUB_BRIDGE_CANCELLED:VR_YOUDUB_BRIDGE_NOT_STARTED;
     }
     size_t used=0;bool eof=false;
     int64_t next_guard=start+HEARTBEAT_MS;
-    vr_youdub_bridge_status result=VR_YOUDUB_BRIDGE_SKIPPED;
+    vr_youdub_bridge_status result=VR_YOUDUB_BRIDGE_UNKNOWN;
     for(;;){
         if(cancel&&atomic_load(cancel)){result=VR_YOUDUB_BRIDGE_CANCELLED;break;}
         int64_t now=now_ms();
@@ -189,8 +199,7 @@ vr_youdub_bridge_status vr_terminal_youdub_bridge(const vr_config *config,
             siginfo_t info;
             if(observe(pid,&info)){pid=-1;break;}
             if(info.si_pid==pid){
-                if(info.si_code==CLD_EXITED&&info.si_status==0&&parse(bytes,used,out))
-                    result=VR_YOUDUB_BRIDGE_OK;
+                if(info.si_code==CLD_EXITED)result=parse(bytes,used,info.si_status,out);
                 break;
             }
         }
@@ -202,9 +211,9 @@ vr_youdub_bridge_status vr_terminal_youdub_bridge(const vr_config *config,
     close(pipefd[0]);free(bytes);
     if(pid<=1||!reap(pid)){
         vr_error_set(e,VR_ERROR_UNAVAILABLE,"YouDub bridge process could not be safely reaped");
-        result=VR_YOUDUB_BRIDGE_UNCERTAIN;
+        result=VR_YOUDUB_BRIDGE_UNKNOWN;
     }
-    if(result==VR_YOUDUB_BRIDGE_OK&&cancel&&atomic_load(cancel))result=VR_YOUDUB_BRIDGE_CANCELLED;
-    if(result!=VR_YOUDUB_BRIDGE_OK)memset(out,0,sizeof(*out));
+    if(result!=VR_YOUDUB_BRIDGE_COMPLETED&&result!=VR_YOUDUB_BRIDGE_PARTIAL)
+        memset(out,0,sizeof(*out));
     return result;
 }

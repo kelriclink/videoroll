@@ -46,7 +46,7 @@ def main():
     with ExitStack() as stack:
         base=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="vr-terminal-http-")))
         db=init(base)
-        roots=[base/name for name in ("rust","c","locked","youdub-rust","youdub-c","youdub-rollback")]
+        roots=[base/name for name in ("rust","c","locked","youdub-rust","youdub-c","youdub-rollback","youdub-partial")]
         for root in roots:root.mkdir()
 
         keys=seed(roots[0])
@@ -105,8 +105,15 @@ def main():
         print("PASS C deferred receipt failure and retry without double counting",flush=True)
 
 
-def compare_youdub(binary,base,storage,db,fail_commit=False):
+        compare_youdub(f.C,base,roots[6],db,partial=True)
+        print("PASS C partial deletion receipt and retry of remaining directories",flush=True)
+
+
+def compare_youdub(binary,base,storage,db,fail_commit=False,partial=False):
     keys=seed(storage)
+    # seed() gives T1 a manual hold, which correctly blocks native cleanup.
+    f.sql(f"UPDATE storage_object_refs SET owner_id='a0000000-0000-4000-8000-000000000002' "
+          f"WHERE storage_key='{keys['held']}'")
     flow="b0000000-0000-4000-8000-000000000006"
     job="c0000000-0000-4000-8000-000000000006"
     native=str(uuid5(NAMESPACE_OID,f"VideoRoll-v2-YouDub:{flow}"))
@@ -124,10 +131,33 @@ def compare_youdub(binary,base,storage,db,fail_commit=False):
     ledger_before=ledger.read_bytes()
     extra={"VIDEOROLL_V2_YOUDUB_RUNTIME":str(runtime),
            "VIDEOROLL_V2_YOUDUB_BRIDGE":str(BRIDGE),"VIDEOROLL_V2_YOUDUB_PYTHON":sys.executable}
+    if partial:
+        prefix_bytes=sum((cache/"fixture").stat().st_blocks*512 for cache in caches[:2])
+        wrapper=base/"fail_third.py"
+        wrapper.write_text(f"""import runpy, shutil
+from pathlib import Path
+original=shutil.rmtree
+def fail_third(path):
+    if Path(path)==Path({str(caches[2])!r}) and not Path(__file__).with_suffix('.retry').exists():
+        Path(__file__).with_suffix('.retry').touch()
+        raise OSError('injected third deletion failure')
+    original(path)
+shutil.rmtree=fail_third
+runpy.run_path({str(BRIDGE)!r}, run_name='__main__')
+""")
+        extra["VIDEOROLL_V2_YOUDUB_BRIDGE"]=str(wrapper)
     service=start(binary,base,storage,db,extra=extra)
     event_filter=f"FROM workflow_events WHERE workflow_id='{flow}' AND kind='storage.youdub_cache_cleaned'"
     settings="FROM app_settings WHERE key='orchestrator.storage_resource_cleanup'"
     try:
+        if partial:
+            status,result=rust_call(service)
+            assert status==500,(status,result)
+            assert [p.exists() for p in caches]==[False,False,True,True,True]
+            assert f.sql("SELECT count(*) "+event_filter)=="0"
+            receipt=json.loads(f.sql("SELECT details "+event_filter.replace("cache_cleaned","cache_partial")))
+            assert receipt=={"native_id":native,"deleted_dirs":2,"deleted_bytes":prefix_bytes},receipt
+            assert json.loads(f.sql("SELECT value_json->'manual_progress' "+settings))["phase"]=="failed"
         if fail_commit:
             f.sql("""CREATE FUNCTION fixture_youdub_receipt_fail() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN RAISE EXCEPTION 'fixture deferred receipt failure'; END; $$;
@@ -147,6 +177,7 @@ def compare_youdub(binary,base,storage,db,fail_commit=False):
         status,result=rust_call(service)
         assert status==200 and result["youdub_cleaned_tasks"]==1,(status,result)
         dirs,bytes_=(0,0) if fail_commit else (len(caches),reclaimed)
+        if partial: dirs,bytes_=dirs-2,bytes_-prefix_bytes
         assert result["youdub_deleted_dirs"]==dirs,result
         assert not any(p.exists() for p in caches) and neighbor.read_bytes()==b"keep"
         assert ledger.read_bytes()==ledger_before
@@ -156,7 +187,7 @@ def compare_youdub(binary,base,storage,db,fail_commit=False):
         assert progress["phase"]=="done" and progress["youdub_cleaned_tasks"]==1,progress
         assert progress["youdub_deleted_dirs"]==dirs and progress["youdub_bytes"]==bytes_,progress
         assert result["deleted_bytes"]==progress["deleted_bytes"]+bytes_,(result,progress)
-        if not fail_commit:
+        if not fail_commit and not partial:
             assert result["matched_tasks"]==1 and result["deleted_objects"]==4,result
         after=state(storage,keys)
         status,repeat=rust_call(service)

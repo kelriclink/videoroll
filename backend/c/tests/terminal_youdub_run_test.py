@@ -48,6 +48,10 @@ for mode in ("normal", "lost-owner", "commit-fails", "ineligible", "unconfigured
             assert second["body"]["youdub_cleaned_tasks"] == 1, events
             assert second["body"]["youdub_deleted_dirs"] == second["body"]["deleted_bytes"] == 0, events
             assert attempts == [removed, empty], events
+        elif mode == "bridge-fails":
+            for i, result in enumerate((first, second), 1):
+                assert result["status"] == 500 and result["commits"] == i, events
+            assert not attempts, events
         else:
             for i, result in enumerate((first, second), 1):
                 assert result["status"] == 200 and result["commits"] == 0, events
@@ -55,7 +59,7 @@ for mode in ("normal", "lost-owner", "commit-fails", "ineligible", "unconfigured
                 assert result["body"]["youdub_cleaned_tasks"] == 0, events
             assert not attempts, events
         assert phases == ["shared", "youdub", "done" if first["status"] == 200 else "failed",
-                          "shared", "youdub", "done"], events
+                          "shared", "youdub", "done" if second["status"] == 200 else "failed"], events
         if attempts:
             confirmed = attempts[-1]
             assert counts == [{"youdub_cleaned_tasks": 1, "youdub_deleted_dirs": confirmed["dirs"],
