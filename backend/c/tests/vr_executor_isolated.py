@@ -48,7 +48,7 @@ def check(f, binary):
         tasks = '/api/v1/tasks?limit=50'
         assert call(tasks)[1] == 200
         with cf.ThreadPoolExecutor(6) as ex:
-            for index, path in enumerate((tasks, '/ready', tasks)):
+            for index, path in enumerate((tasks, '/ready', tasks, tasks)):
                 lock = subprocess.Popen(f.docker('exec', '-i', f.container, 'psql', '-Atq', '-U',
                                         'postgres', '-v', 'ON_ERROR_STOP=1'), env=f.env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -57,6 +57,29 @@ def check(f, binary):
                                      "LOCK tasks IN ACCESS EXCLUSIVE MODE; SELECT 'locked';\n")
                     lock.stdin.flush()
                     assert lock.stdout.readline().strip() == 'locked'
+
+                    def wait_blocked(expected):
+                        deadline = time.monotonic() + .35
+                        while True:
+                            lock.stdin.write("SELECT count(*) FROM pg_locks WHERE relation='tasks'::regclass AND NOT granted;\n")
+                            lock.stdin.flush()
+                            count = int(lock.stdout.readline())
+                            if count == expected:
+                                return
+                            assert time.monotonic() < deadline, (expected, count)
+                            time.sleep(.005)
+
+                    if index == 3:
+                        c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                        c.request('GET', tasks, headers={API_HEADER: f.token})
+                        wait_blocked(1)
+                        start = time.monotonic()
+                        c.close()
+                        wait_blocked(0)
+                        print('disconnect to cancellation ms', round((time.monotonic()-start)*1000, 2))
+                        lock.communicate('ROLLBACK;\n', timeout=4)
+                        assert lock.returncode == 0 and call(tasks)[1] == 200
+                        continue
                     pending = ex.submit(call, path)
                     time.sleep(.06)
                     controls = [ex.submit(call, '/health') for _ in range(4)]
@@ -66,7 +89,11 @@ def check(f, binary):
                     health = [h.result() for h in controls]
                     assert all(ms < 50 and status == 200 for ms, status in health), health
                     if index == 2:
+                        wait_blocked(1)
                         assert pending.result()[1] == 504
+                        start = time.monotonic()
+                        wait_blocked(0)  # Still holding the exclusive lock: the DB query must have stopped.
+                        print('504 to cancellation ms', round((time.monotonic()-start)*1000, 2))
                     lock.communicate('ROLLBACK;\n', timeout=4)
                     assert lock.returncode == 0
                     print(path, pending.result(), 'health', health)

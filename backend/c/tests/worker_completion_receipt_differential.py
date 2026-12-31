@@ -4,14 +4,22 @@
 Seed the already committed file/asset/ledger evidence; do not invoke ffmpeg,
 real upload, external publication or production. Simulate failure in the
 second transaction and legal post-GC retirement state in disposable PG18.
+Use --large-file with VIDEOROLL_C_TEST_BINARY for the C-only executor check.
 """
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import sys
+import time
 from uuid import uuid4
+
+if __name__ == '__main__' and sys.argv[1:] == ['--large-file']:
+    # The shared differential fixture resolves this path at import time.
+    os.environ.setdefault('VIDEOROLL_RUST_TEST_BINARY', '/bin/false')
 import worker_report_uuid_differential as report
 
 f=report.f
@@ -176,6 +184,50 @@ def check_path_errors(ports):
     print('PASS 36 exact malformed complete UUID diagnostics before malformed body and bearer, 16 legacy alternate-form authorization refusals unchanged',flush=True)
 
 
+def large_file(instance, root):
+    proc, _, port = instance
+    v = seed(root, 'burn_in')
+    size = 256 * 1024 * 1024
+    with v['path'].open('wb') as stream:
+        stream.truncate(size)
+    digest = hashlib.sha256()
+    chunk = bytes(1024 * 1024)
+    for _ in range(256):
+        digest.update(chunk)
+    sha = digest.hexdigest()
+    f.sql(f"UPDATE assets SET sha256='{sha}',size_bytes={size} WHERE id='{v['asset']}';"
+          f"UPDATE storage_objects SET checksum_sha256='{sha}',size_bytes={size} WHERE storage_key='{v['key']}';")
+    path = f"/render-workers/v1/executions/{v['e']}/complete"
+    body = dict(fence_token=FENCE, output={}, output_asset_id=v['asset'])
+
+    def hashing():
+        for fd in Path(f'/proc/{proc.pid}/fd').iterdir():
+            try:
+                if fd.readlink() == v['path']:
+                    return True
+            except FileNotFoundError:
+                pass
+        return False
+
+    with ThreadPoolExecutor(1) as pool:
+        start = time.monotonic()
+        pending = pool.submit(report.call, port, path, v['token'], body)
+        while not hashing():
+            assert not pending.done(), pending.result()
+            time.sleep(.001)
+        timings = []
+        for _ in range(5):
+            assert not pending.done()
+            now = time.monotonic()
+            assert f.request(port, '/health')[0] == 200
+            timings.append(round((time.monotonic() - now) * 1000, 2))
+        result = pending.result()
+        elapsed = (time.monotonic() - start) * 1000
+        assert result[0] == 200 and projection(v)['job'] == 'succeeded', result
+        print('256 MiB completion ms', round(elapsed, 2), 'health ms', timings)
+        assert max(timings) < 50, timings
+
+
 def main():
     alternate=sys.argv[1:]==['--alternate-uuid']
     try:
@@ -183,6 +235,10 @@ def main():
         with tempfile.TemporaryDirectory(prefix='vr-completion-receipt-') as d:
             root=Path(d); instances=[]
             try:
+                if sys.argv[1:]==['--large-file']:
+                    instances.append(f.start(f.C,root,db))
+                    large_file(instances[0],root)
+                    return
                 for binary in (f.RUST,f.C): instances.append(f.start(binary,root,db))
                 n=0
                 for alias in ('/render-workers/v1','/api/render-workers/v1'):

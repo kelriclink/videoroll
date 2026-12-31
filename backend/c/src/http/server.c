@@ -223,6 +223,7 @@ typedef struct {
     vr_http_queue_job *queue_job;
     vr_exec_ticket *ticket;
     struct task_read_job *completed_read;
+    struct completion_job *completed_worker;
     bool storage_include_capabilities, storage_ttl_changed;
     int64_t storage_ttl_days;
 } vr_http_session;
@@ -1130,9 +1131,11 @@ static void release_upload_reservation(vr_http_session *session) {
 }
 
 static void clear_task_read(struct task_read_job *job);
+static void clear_completion(struct completion_job *job);
 static void reset_session(vr_http_session *session) {
     vr_executor_cancel(session->ticket);
     clear_task_read(session->completed_read);
+    clear_completion(session->completed_worker);
     release_upload_reservation(session);
     vr_dictionary_http_stream_cancel(&session->dictionary_stream);
     vr_model_upload_stream_cancel(&session->model_upload_stream);
@@ -7052,6 +7055,72 @@ static int sau_native_dispatch(struct lws *wsi, vr_http_session *session, vr_htt
     return queue_header_only(wsi,405U,0U,NULL,"POST,DELETE");
 }
 
+static int worker_reply(struct lws *wsi, vr_http_session *session, int code, char *response) {
+    if (!response && code == 200) code = 500;
+    int queued = code == 200 ? queue_response(wsi, session, 200, response) :
+        queue_render_management_detail(wsi, session, (unsigned)code,
+            code == 401 ? "not authorized" : code == 409 ? "render worker control conflict" :
+            code == 500 ? "internal server error" : "invalid render worker request");
+    if (response) vr_crypto_clear(response, strlen(response));
+    free(response);
+    return queued;
+}
+
+/* Keep verification and settlement together, including the file identity
+ * checks around hashing. Only the owner accesses session and wsi. */
+struct completion_job {
+    struct lws *wsi;
+    vr_http_session *session;
+    const vr_http_context *context;
+    char id[37], authorization[VR_HTTP_HEADER_CAPACITY];
+    char *body, *response;
+    size_t length;
+    bool writes;
+    int code;
+};
+static void clear_completion(struct completion_job *job) {
+    if (!job) return;
+    vr_crypto_clear(job->authorization, sizeof(job->authorization));
+    vr_crypto_clear(job->body, job->length);
+    free(job->body);
+    if (job->response) vr_crypto_clear(job->response, strlen(job->response));
+    free(job->response);
+    free(job);
+}
+static void *run_completion(void *arg) {
+    struct completion_job *job = arg;
+    job->code = vr_worker_wire(job->context->database, "complete", job->id, job->authorization,
+        job->context->config->storage_root, job->body, job->length, job->writes, &job->response);
+    return NULL;
+}
+static void finish_completion(void *arg, bool cancelled) {
+    struct completion_job *job = arg;
+    if (cancelled) { clear_completion(job); return; }
+    job->session->ticket = NULL;
+    job->session->completed_worker = job;
+    lws_set_timer_usecs(job->wsi, 1);
+}
+static int submit_completion(struct lws *wsi, vr_http_session *session,
+                             const vr_http_context *ctx, const char *id, const char *auth) {
+    struct completion_job *job = calloc(1, sizeof(*job));
+    if (job) {
+        job->wsi = wsi;
+        job->session = session;
+        job->context = ctx;
+        job->writes = render_management_writes_enabled(false);
+        strcpy(job->id, id);
+        strcpy(job->authorization, auth);
+        job->body = session->request_body;
+        job->length = session->request_body_length;
+        session->request_body = NULL;
+        session->request_body_length = 0;
+        session->ticket = vr_executor_submit(ctx->executor, VR_EXEC_FILE, run_completion, job, finish_completion);
+        if (session->ticket) return 0;
+        clear_completion(job);
+    }
+    return queue_response(wsi, session, 503U, "{\"detail\":\"file capacity exhausted\"}");
+}
+
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
                            vr_http_context *context) {
     const bool internal_service = strcmp(context->service_role, "orchestrator_api") != 0;
@@ -7555,22 +7624,17 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                                strlen(secret)))
                 return queue_render_management_detail(wsi, session, 401, "not authorized");
         }
+        if (!strcmp(route->handler, "complete")) {
+            int queued = submit_completion(wsi, session, context, id, authorization);
+            vr_crypto_clear(authorization, sizeof(authorization));
+            return queued;
+        }
         int code = vr_worker_wire(context->database, route->handler, id, authorization,
                                   context->config->storage_root, session->request_body,
                                   session->request_body_length,
                                   render_management_writes_enabled(false), &response);
         vr_crypto_clear(authorization, sizeof(authorization));
-        if (response == NULL && code == 200) code = 500;
-        if (code != 200)
-            return queue_render_management_detail(wsi, session, (unsigned int)code,
-                                                  code == 401   ? "not authorized"
-                                                  : code == 409 ? "render worker control conflict"
-                                                  : code == 500 ? "internal server error"
-                                                                : "invalid render worker request");
-        int queued = queue_response(wsi, session, 200, response);
-        vr_crypto_clear(response, strlen(response));
-        free(response);
-        return queued;
+        return worker_reply(wsi, session, code, response);
     }
     if (!public_auth_endpoint(route)) {
         const bool headers_ok = copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization) &&
@@ -8788,6 +8852,14 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             vr_executor_cancel(session->ticket);
             session->ticket = NULL;
             return queue_response(wsi, session, 504U, "{\"detail\":\"read deadline exceeded\"}");
+        }
+        if (session->completed_worker) {
+            struct completion_job *job = session->completed_worker;
+            session->completed_worker = NULL;
+            int rc = worker_reply(wsi, session, job->code, job->response);
+            job->response = NULL;
+            clear_completion(job);
+            return rc;
         }
         if (session->completed_read) {
             struct task_read_job *job = session->completed_read;

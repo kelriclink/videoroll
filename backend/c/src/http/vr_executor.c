@@ -65,7 +65,12 @@ static void *worker(void *arg) {
         if (!t) break;
         pthread_mutex_unlock(&e->lock);
         uint64_t start = now_us();
-        if (!atomic_load(&t->cancelled)) t->run(t->arg);
+        if (!atomic_load(&t->cancelled)) {
+            bool read = t->finish && (t->kind == VR_EXEC_DB || t->kind == VR_EXEC_READY);
+            if (read) vr_db_bind_read_cancel(&t->cancelled);
+            t->run(t->arg);
+            if (read) vr_db_bind_read_cancel(NULL);
+        }
         uint64_t end = now_us();
         pthread_mutex_lock(&e->lock);
         l->stats.wait_us += start - t->queued;
