@@ -40,7 +40,7 @@ static bool valid(const vr_json_document *doc,vr_json_value value,field_kind typ
 }
 
 static bool apply(vr_json_document *out,const vr_json_document *doc,vr_json_value object,
-    bool required,vr_error *error){
+    bool required,bool *invalid_override,vr_error *error){
     if(!vr_json_value_is_object(doc,object)){
         if(required) vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid render profile object");
         return !required;
@@ -48,6 +48,7 @@ static bool apply(vr_json_document *out,const vr_json_document *doc,vr_json_valu
     for(size_t i=0;i<sizeof(fields)/sizeof(*fields);++i){
         vr_json_value v=vr_json_object_get_value(doc,object,fields[i].key);
         if(!valid(doc,v,fields[i].kind)){
+            if(invalid_override)*invalid_override=true;
             if(required) vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid render profile field %s",fields[i].key);
             return !required; /* Ignore the complete saved profile on a type mismatch. */
         }
@@ -59,8 +60,8 @@ static bool apply(vr_json_document *out,const vr_json_document *doc,vr_json_valu
     return true;
 }
 
-bool vr_dispatch_profile_resolve(const char *saved,const char *workflow,const char *frozen,
-    vr_dispatch_profile *out,vr_error *error){
+static bool resolve(const char *saved,const char *workflow,const char *frozen,
+    vr_dispatch_profile *out,bool *invalid_override,vr_error *error){
     memset(out,0,sizeof(*out));
     vr_json_document *settings=NULL,*config=NULL,*profile=NULL;
     char *normalized=NULL;
@@ -68,7 +69,7 @@ bool vr_dispatch_profile_resolve(const char *saved,const char *workflow,const ch
     bool okay=false,standalone=false,legacy=false;
     if(!parse(workflow,&config,error)||!parse(defaults,&profile,error)) goto done;
     if(frozen){
-        if(!parse(frozen,&settings,error)||!apply(profile,settings,vr_json_root_value(settings),true,error)) goto done;
+        if(!parse(frozen,&settings,error)||!apply(profile,settings,vr_json_root_value(settings),true,NULL,error)) goto done;
     }else{
         (void)vr_json_object_bool(config,"standalone_subtitle_runtime_profile",&standalone);
         (void)vr_json_object_bool(config,"legacy_auto_runtime_profile",&legacy);
@@ -77,9 +78,9 @@ bool vr_dispatch_profile_resolve(const char *saved,const char *workflow,const ch
             if(!vr_subtitle_auto_profile_normalize(saved,strlen(saved),&normalized,error)) goto done;
             saved=normalized;
         }
-        if(!parse(saved,&settings,error)||!apply(profile,settings,vr_json_root_value(settings),false,error)) goto done;
+        if(!parse(saved,&settings,error)||!apply(profile,settings,vr_json_root_value(settings),false,NULL,error)) goto done;
         vr_json_value overrides=vr_json_object_get_value(config,vr_json_root_value(config),"render");
-        if(vr_json_value_is_object(config,overrides)&&!apply(profile,config,overrides,true,error)) goto done;
+        if(vr_json_value_is_object(config,overrides)&&!apply(profile,config,overrides,true,invalid_override,error)) goto done;
     }
     okay=vr_json_object_bool(profile,"burn_in",&out->burn_in)&&
         vr_json_object_bool(profile,"soft_sub",&out->soft_sub)&&vr_json_write(profile,&out->json,&n,error);
@@ -88,7 +89,13 @@ done:
     return okay;
 }
 
-bool vr_render_font_scales(const char *saved,const char *workflow,uint32_t scales[2],vr_error *error){
+bool vr_dispatch_profile_resolve(const char *saved,const char *workflow,const char *frozen,
+    vr_dispatch_profile *out,vr_error *error){
+    return resolve(saved,workflow,frozen,out,NULL,error);
+}
+
+static bool font_scales(const char *saved,const char *workflow,uint32_t scales[2],
+    bool *invalid_override,vr_error *error){
     static const char *const keys[]={"primary_font_scale_percent","secondary_font_scale_percent"};
     vr_json_document *global=NULL,*config=NULL;
     bool okay=false;
@@ -103,6 +110,7 @@ bool vr_render_font_scales(const char *saved,const char *workflow,uint32_t scale
         const vr_json_document *source=config;
         if(!v){source=global;v=vr_json_object_get_value(global,vr_json_root_value(global),keys[i]);}
         if((v&&!vr_json_value_i64(source,v,&n))||n<25||n>300){
+            if(invalid_override&&source==config)*invalid_override=true;
             vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"subtitle font scales must be 25..300");goto done;
         }
         scales[i]=(uint32_t)n;
@@ -110,4 +118,15 @@ bool vr_render_font_scales(const char *saved,const char *workflow,uint32_t scale
     okay=true;
 done:
     vr_json_document_free(config);vr_json_document_free(global);return okay;
+}
+
+bool vr_render_font_scales(const char *saved,const char *workflow,uint32_t scales[2],vr_error *error){
+    return font_scales(saved,workflow,scales,NULL,error);
+}
+
+bool vr_subtitle_render_profile_resolve(const char *saved,const char *workflow,
+    vr_dispatch_profile *out,uint32_t scales[2],bool *invalid_override,vr_error *error){
+    *invalid_override=false;
+    return resolve(saved,workflow,NULL,out,invalid_override,error)&&
+        font_scales(saved,workflow,scales,invalid_override,error);
 }
