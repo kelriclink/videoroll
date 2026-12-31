@@ -1,6 +1,7 @@
 #include "videoroll/ai_usage.h"
 
 #include "videoroll/json.h"
+#include "../infra/serde_number.h"
 
 #include <errno.h>
 #include <math.h>
@@ -79,36 +80,57 @@ bool vr_ai_usage_pricing_json(vr_db_pool *database, char **json,
     return query_json(database, query, 0, NULL, json, json_length, error);
 }
 
-/* operations_v1::pricing_get -> pricing_read -> settings::effective:
- * serde first decodes the whole settings Value, including unused fields.
- * Qualify that root in the same snapshot as the projection. For emitted
- * model numbers, accept exact i64/u64 integers and short decimal spellings
- * (<=15 digits, no exponent); these have an exact integer significand and
- * denominator <=10^15 before one f64 division. Hold larger opaque numbers
- * rather than present a different JSON number/type from serde. Neither
- * accounting, PUT nor the summary queries call this GET-only function. */
+/* Rust decodes the entire stored Value, including unused fields, before
+ * projecting models. Use the shared serde-compatible number codec rather
+ * than rejecting valid long decimals (including rates written by old C). */
 bool vr_ai_usage_pricing_get_json(vr_db_pool *database, char **json,
                                   size_t *json_length, vr_error *error) {
     static const char query[] =
-        "WITH raw AS MATERIALIZED (SELECT COALESCE((SELECT value_json "
-        "FROM app_settings WHERE key='ai.usage.pricing'),'{}'::jsonb) AS value),"
-        "candidate AS MATERIALIZED (SELECT value,CASE WHEN jsonb_typeof(value->'models')='object' "
-        "THEN value->'models' ELSE '{}'::jsonb END AS models FROM raw) "
-        "SELECT CASE WHEN octet_length(value::text)>2097152 THEN NULL "
-        "WHEN jsonb_path_exists(value,'strict $.**{127} ? (@.type() == \"array\" || @.type() == \"object\")') "
-        "OR jsonb_path_exists(value,'strict $.** ? (@.type() == \"number\" && (@ > 1e308 || @ < -1e308))') THEN NULL "
-        "WHEN EXISTS (SELECT 1 FROM jsonb_path_query(models,'strict $.** ? (@.type() == \"number\")') AS n(v) "
-        "WHERE NOT (CASE WHEN n.v::text ~ '^-?[0-9]+$' "
-        "THEN n.v::numeric BETWEEN -9223372036854775808::numeric AND 18446744073709551615::numeric "
-        "ELSE n.v::text ~ '^-?[0-9]+[.][0-9]+$' AND length(translate(n.v::text,'-.',''))<=15 END)) "
-        "THEN NULL ELSE jsonb_build_object('models',models)::text END FROM candidate";
+        "SELECT COALESCE((SELECT value_json FROM app_settings"
+        " WHERE key='ai.usage.pricing'),'{}'::jsonb)::text";
+    static const char prefix[] = "{\"models\":";
+    char *raw = NULL, *canonical = NULL, *models_json = NULL, *output = NULL;
+    size_t raw_len = 0U, canonical_len = 0U, models_len = 0U;
+    vr_json_document *document = NULL;
+    bool ok = false;
     if (database == NULL || json == NULL || json_length == NULL) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid AI pricing GET query");
         return false;
     }
     *json = NULL;
     *json_length = 0U;
-    return query_json(database, query, 0, NULL, json, json_length, error);
+    if (!query_json(database, query, 0, NULL, &raw, &raw_len, error) ||
+        !vr_json_canonicalize_serde(raw, raw_len, VR_AI_USAGE_REQUEST_LIMIT,
+                                     &canonical, &canonical_len, error) ||
+        !vr_json_parse(canonical, canonical_len, VR_AI_USAGE_REQUEST_LIMIT, &document, error))
+        goto done;
+    vr_json_value models = vr_json_object_get_value(document, vr_json_root_value(document), "models");
+    /* Canonical output is compact and object keys are sorted. Serialize the
+     * subobject without re-decoding its floating-point tokens. */
+    if (vr_json_value_is_object(document, models) &&
+        !vr_json_value_write(document, models, VR_AI_USAGE_JSON_LIMIT,
+                             &models_json, &models_len, error)) goto done;
+    if (models_json == NULL) models_len = 2U;
+    output = malloc(sizeof(prefix) + models_len + 1U);
+    if (output == NULL) {
+        vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to allocate AI pricing response");
+        goto done;
+    }
+    memcpy(output, prefix, sizeof(prefix) - 1U);
+    memcpy(output + sizeof(prefix) - 1U, models_json ? models_json : "{}", models_len);
+    output[sizeof(prefix) - 1U + models_len] = '}';
+    output[sizeof(prefix) + models_len] = '\0';
+    *json = output;
+    *json_length = sizeof(prefix) + models_len;
+    ok = true;
+done:
+    free(raw);
+    free(canonical);
+    free(models_json);
+    vr_json_document_free(document);
+    if (!ok && error->code == VR_ERROR_INVALID_ARGUMENT)
+        vr_error_set(error, VR_ERROR_INTERNAL, "invalid persisted AI pricing JSON");
+    return ok;
 }
 
 static bool buffer_reserve(ai_json_buffer *buffer, size_t additional,
@@ -264,12 +286,13 @@ invalid:
 
 static bool append_price(ai_json_buffer *buffer, double value, vr_error *error) {
     char number[64];
-    int written = snprintf(number, sizeof(number), "%.17g", value);
-    if (written < 0 || (size_t)written >= sizeof(number)) {
+    yyjson_val real = {0};
+    size_t written = yyjson_set_real(&real, value) ? vr_serde_write_number(&real, number) : 0U;
+    if (written == 0U) {
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to serialize AI model pricing");
         return false;
     }
-    return buffer_append(buffer, number, (size_t)written, error);
+    return buffer_append(buffer, number, written, error);
 }
 
 bool vr_ai_usage_pricing_update_json(vr_db_pool *database,

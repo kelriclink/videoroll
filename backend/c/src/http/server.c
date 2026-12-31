@@ -2233,22 +2233,46 @@ static bool cleanup_flag_enabled(const char *name) {
     return value != NULL && (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
 }
 
+static int query_deserialization_error(struct lws *wsi, vr_http_session *session,
+                                       const char *detail) {
+    char message[192];
+    (void)snprintf(message, sizeof(message), "Failed to deserialize query string%s%s",
+                   detail ? ": " : "", detail ? detail : "");
+    return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, message,
+                                    "text/plain; charset=utf-8", NULL, NULL);
+}
+
 static int get_storage_settings(struct lws *wsi, vr_http_session *session,
                                 const vr_http_context *context) {
-    char raw[16] = {0};
     char *response = NULL;
     size_t response_length = 0U;
-    const int raw_length = lws_get_urlarg_by_name_safe(
-        wsi, "include_capabilities", raw, (int)sizeof(raw));
     bool include_capabilities = false;
+    bool found = false;
     vr_error error;
 
-    if (raw_length >= 0) {
-        if (strcmp(raw, "true") == 0) {
+    for (int i = 0;; ++i) {
+        static const char key[] = "include_capabilities";
+        const size_t key_len = sizeof(key) - 1U;
+        char fragment[VR_HTTP_HEADER_CAPACITY];
+        const int len = lws_hdr_copy_fragment(wsi, fragment, (int)sizeof(fragment),
+                                              WSI_TOKEN_HTTP_URI_ARGS, i);
+        if (len < 0) {
+            if (lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, i) > 0)
+                return query_deserialization_error(wsi, session, NULL);
+            break;
+        }
+        if ((size_t)len < key_len || memcmp(fragment, key, key_len) ||
+            ((size_t)len > key_len && fragment[key_len] != '=')) continue;
+        if (found)
+            return query_deserialization_error(wsi, session, "duplicate field `include_capabilities`");
+        found = true;
+        const char *raw = fragment + ((size_t)len > key_len ? key_len + 1U : key_len);
+        const size_t raw_len = (size_t)len - (size_t)(raw - fragment);
+        if (raw_len == 4U && !memcmp(raw, "true", 4U)) {
             include_capabilities = true;
-        } else if (strcmp(raw, "false") != 0) {
-            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                  "{\"detail\":\"include_capabilities must be a boolean\"}");
+        } else if (raw_len != 5U || memcmp(raw, "false", 5U)) {
+            return query_deserialization_error(wsi, session,
+                "include_capabilities: provided string was not `true` or `false`");
         }
     }
     if (!vr_settings_storage_json(
