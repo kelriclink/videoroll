@@ -40,6 +40,8 @@
 
 [媒体链进程回归](../tests/native_media_pipeline.py) 覆盖双 Publish 进程、全局暂停、写事件失败时不留状态及解除故障后原子完成；[Outbox 进程回归](../tests/outbox_dispatch_native_isolated.py) 覆盖三道门禁、断开专用 DB 会话后重连、仅消费白名单及 SIGINT。两者均只用合成数据。
 
+[字幕队列隔离回归](../tests/subtitle_queue_isolation.py) 使用独立 PG18 和常驻字幕进程。准入发现任务自身的渲染字段或字体比例无效时，不领取、不扣尝试次数，原子写入 `last_error` 和 `job.configuration_deferred` 事件，将该任务延期 60 秒并继续扫描；修正配置后可重试。共享配置或数据库错误仍沿原错误路径处理，不作为单个任务的配置错误吞掉。
+
 ### 指定混合批次结算（单步，不是 Worker）
 
 完整构建的 `publish-batch-settle TASK_ID BATCH_ID` 要求两个带连字符的 UUID；以下四个变量都须为字面 `true`，门禁和参数检测在连接数据库前完成：

@@ -278,6 +278,37 @@ done:
     return ok;
 }
 
+/* Admission already holds the claim gate and the task and current workflow
+ * locks. Recheck that the job is due and has no live lease before deferring
+ * it. Zero rows (e.g. a concurrent job lock) is an ordinary no-claim result. */
+static bool defer_invalid_override(vr_db_transaction *tx,const vr_external_subtitle_profile *p,vr_error *error){
+    static const char sql[]=
+        "WITH candidate AS (SELECT j.id FROM operation_inbox j JOIN vr2_workflows w ON w.id=j.workflow_id"
+        " WHERE j.task_id=$1::uuid AND j.workflow_id=$2::uuid AND w.task_id=j.task_id"
+        " AND j.runtime_engine='rust-v2' AND j.stage='subtitle' AND j.generation=w.generation"
+        " AND w.state='running' AND w.current_stage=j.stage AND j.attempt_count<j.max_attempts"
+        " AND ((j.status='pending' AND j.available_at<=now()) OR"
+        " (j.status='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))"
+        " FOR UPDATE OF j SKIP LOCKED),"
+        " deferred AS (UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_owner=NULL,"
+        " lease_until=NULL,heartbeat_at=NULL,available_at=clock_timestamp()+interval '60 seconds',"
+        " last_error=$3::text,updated_at=now() FROM candidate c WHERE j.id=c.id"
+        " RETURNING j.id,j.task_id,j.workflow_id,j.operation_key,j.available_at),"
+        " mirrored AS (UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,"
+        " heartbeat_at=NULL,updated_at=now() FROM deferred d WHERE s.id=d.id AND s.task_id=d.task_id"
+        " AND s.operation_key=d.operation_key AND s.status='running'"
+        " AND (s.lease_until IS NULL OR s.lease_until<=clock_timestamp()))"
+        " INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),workflow_id,id,'job.configuration_deferred',"
+        " jsonb_build_object('stage','subtitle','reason',$3::text,'available_at',available_at) FROM deferred";
+    const vr_error reason=*error;
+    vr_error_clear(error);
+    vr_db_result *row=NULL;
+    bool ok=vr_db_transaction_query(tx,sql,3,(const char *const[]){p->task,p->workflow,reason.message},&row,error);
+    vr_db_result_free(row);
+    return ok;
+}
+
 bool vr_external_subtitle_admit(vr_db_transaction *tx,void *context,bool *eligible,vr_error *error) {
     vr_external_subtitle_profile *p=context;
     *eligible=false;
@@ -335,9 +366,14 @@ bool vr_external_subtitle_admit(vr_db_transaction *tx,void *context,bool *eligib
         const char *lang=str(yyjson_obj_get(yyjson_doc_get_root(p->settings),"default_language"));
         if(lang&&*lang)p->provider.language=lang;
     }
-    ok=vr_dispatch_profile_resolve(saved,flow_json,NULL,&render,error)&&
-        vr_render_font_scales(saved,flow_json,p->scales,error);
-    if(!ok)goto done;
+    bool invalid_override=false;
+    ok=vr_subtitle_render_profile_resolve(saved,flow_json,&render,p->scales,&invalid_override,error);
+    if(!ok){
+        /* Commit the deferral as an ineligible, unclaimed candidate; DB
+         * errors still abort this transaction and the resident iteration. */
+        if(invalid_override)ok=defer_invalid_override(tx,p,error);
+        goto done;
+    }
     render_json=json(render.json);
     ok=request(p,configuration,profile,mode,yyjson_doc_get_root(render_json),error);
     *eligible=ok;
