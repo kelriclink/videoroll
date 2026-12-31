@@ -103,8 +103,8 @@ static bool put_part(yyjson_mut_doc *d,yyjson_mut_val *parts,vr_p2_edit_text fil
         put_text(d,obj,"desc",desc)&&yyjson_mut_obj_add_int(d,obj,"cid",cid)&&
         yyjson_mut_arr_append(parts,obj);
 }
-int vr_bili_p2_edit_payload(vr_p2_edit_text raw,int64_t aid,vr_p2_edit_text filename,int64_t cid,
-    vr_p2_edit_text title,vr_p2_edit_text token,char **json,const char **detail){
+static int edit_payload(vr_p2_edit_text raw,int64_t aid,vr_p2_edit_text filename,int64_t cid,
+    vr_p2_edit_text title,vr_p2_edit_text token,bool inject,char **json,const char **detail){
     if(!json||!detail)return 500;
     *json=NULL;*detail="owner edit Value exceeds qualified bounds";
     yyjson_doc *d=owner_doc(raw);yyjson_mut_doc *out=NULL;
@@ -123,11 +123,11 @@ int vr_bili_p2_edit_payload(vr_p2_edit_text raw,int64_t aid,vr_p2_edit_text file
         *detail="P1 cid/filename missing or duplicate";goto done;
     }
     size_t unused=0,chars=0;bool control=false;
-    if(!scalars(filename,&unused,NULL)||!scalars(title,&chars,NULL)||!scalars(token,&unused,&control)){
+    if(!scalars(filename,&unused,NULL)||!scalars(title,&chars,NULL)||(inject&&!scalars(token,&unused,&control))){
         status=501;*detail="P2 edit text exceeds qualified bounds";goto done;
     }
     if(cid<=0||!trim(filename).length||filename.length>256U||!trim(title).length||
-       chars>80U||trim(token).length<12U||control){
+       chars>80U||(inject&&trim(token).length<12U)||control){
         status=400;*detail="invalid native P2 edit input";goto done;
     }
     static const struct{const char *key,*error;} required[]={
@@ -195,7 +195,7 @@ int vr_bili_p2_edit_payload(vr_p2_edit_text raw,int64_t aid,vr_p2_edit_text file
     yyjson_mut_val *videos=yyjson_mut_arr(out);
     if(!videos||!put_part(out,videos,p1_filename,p1_title,string(yyjson_obj_get(part,"desc")),p1_cid)||
        !put_part(out,videos,filename,title,(vr_p2_edit_text){"",0},cid)||
-       !yyjson_mut_obj_add_int(out,body,"aid",aid)||!put_text(out,body,"csrf",token)||
+       !yyjson_mut_obj_add_int(out,body,"aid",aid)||(inject&&!put_text(out,body,"csrf",token))||
        !yyjson_mut_obj_add_val(out,body,"videos",videos))goto memory;
     yyjson_mut_doc_set_root(out,body);size_t bytes=0;
     *json=yyjson_mut_write(out,0,&bytes);if(!*json)goto memory;
@@ -205,4 +205,12 @@ memory:
     status=500;*detail="P2 edit core allocation failed";
 done:
     yyjson_mut_doc_free(out);yyjson_doc_free(d);return status;
+}
+int vr_bili_p2_edit_payload(vr_p2_edit_text raw,int64_t aid,vr_p2_edit_text filename,int64_t cid,
+    vr_p2_edit_text title,vr_p2_edit_text token,char **json,const char **detail){
+    return edit_payload(raw,aid,filename,cid,title,token,true,json,detail);
+}
+int vr_bili_p2_edit_without_csrf(vr_p2_edit_text raw,int64_t aid,vr_p2_edit_text filename,int64_t cid,
+    vr_p2_edit_text title,char **json,const char **detail){
+    return edit_payload(raw,aid,filename,cid,title,(vr_p2_edit_text){0},false,json,detail);
 }

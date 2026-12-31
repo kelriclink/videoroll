@@ -40,7 +40,22 @@ class Platform(BaseHTTPRequestHandler):
         q = parse_qs(u.query, keep_blank_values=True)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         status = 200
-        if u.path == "/x/vupre/web/topic/search":
+        if u.path == "/x/web-interface/view":
+            assert self.headers["Cookie"] == COOKIE and q["aid"] == ["12345"]
+            s.calls.append("view")
+            response = {"code": 0, "data": {"aid": 12345, "bvid": "BV_fixture", "pages": [{"cid": 41001}]}}
+        elif u.path == "/x/upload/web/image":
+            assert self.headers["Cookie"] == COOKIE and q["csrf"] == [CSRF]
+            assert b'filename="videoroll.' in body and b"00:00:00,000 --> 00:00:00,500" in body
+            s.calls.append("upload-srt")
+            response = {"code": 0, "data": {"location": "/bfs/subtitle/sample.srt"}}
+        elif u.path == "/x/v2/dm/subtitle/draft/preSave":
+            form = parse_qs(body.decode())
+            assert form["csrf"] == [CSRF] and form["oid"] == ["41001"]
+            lan = json.loads(form["files"][0])[0]["lan"]
+            s.calls.append("preSave-" + lan)
+            response = {"code": 0}
+        elif u.path == "/x/vupre/web/topic/search":
             assert self.headers["Cookie"] == COOKIE
             s.calls.append("activity")
             response = {"code": 0, "data": {"result": {"topics": [
@@ -133,12 +148,17 @@ def seed_native(root, media, with_options):
     if with_options:
         cover, srt = f"v2/artifacts/{task}/cover.png", f"v2/sub/{task}/subtitle.srt"
         patch = {"desc": "X" * 1800, "topic_id": 19, "mission_id": 20, "activity_name": "Fixture topic"}
+        timeline = json.dumps({"source_language": "en", "target_language": "zh", "translation": True,
+                               "source": [{"start_ms": 0, "end_ms": 500, "text": "sample"}],
+                               "translated": [{"start_ms": 0, "end_ms": 500, "text": "测试"}]}).encode()
         for path, kind, raw in [(cover, "cover_image", b"\x89PNG\r\n\x1a\nsynthetic"),
+                                (srt.replace("subtitle.srt", "segments.json"), "segments_json", timeline),
                                 (srt, "subtitle_srt", b"1\n00:00:00,000 --> 00:00:00,500\nfixture\n")]:
             file = root / path
-            file.parent.mkdir(parents=True)
+            file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(raw)
-            f.sql(f"""INSERT INTO assets(id,task_id,kind,storage_key) VALUES(gen_random_uuid(),'{task}','{kind}','{path}');
+            f.sql(f"""INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes)
+                VALUES(gen_random_uuid(),'{task}','{kind}','{path}','{hashlib.sha256(raw).hexdigest()}',{len(raw)});
               INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)
                 VALUES('{path}','{hashlib.sha256(raw).hexdigest()}',{len(raw)},'live',now()+interval '1 hour');
               INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role) VALUES('{path}','task','{task}','{kind}');""")
@@ -210,6 +230,20 @@ def run(binary, root, db):
                 assert s.calls.count("create") == (2 if mode == "shorten" else 1)
                 if mode == "shorten":
                     assert s.calls.count("activity") == 2 and s.calls.count("cover") == 1
+                    f.sql("ALTER DATABASE postgres SET log_statement='all'")
+                    f.sql(f"UPDATE vr2_bilibili_subtitle_syncs SET next_attempt_at=now() WHERE publish_job_id='{job}'")
+                    args.append("subtitles")
+                    child = tick()
+                    result = f.sql(f"SELECT state,last_error FROM vr2_bilibili_subtitle_syncs WHERE publish_job_id='{job}'")
+                    if result != "submitted|":
+                        log = subprocess.run(["docker", "logs", "--tail", "60", f.CONTAINER], capture_output=True, text=True, check=True)
+                        for line in log.stderr.splitlines():
+                            if "LOG:" in line:
+                                print(line[:120])
+                    assert child.returncode == 0 and result == "submitted|", (result, child.stderr, s.calls, s.errors)
+                    assert s.calls.count("preSave-zh") == 1 and s.calls.count("preSave-en") == 1
+                    assert tick().stdout.strip() == "0"
+                    args.pop()
                 if mode == "task-action":
                     assert s.calls.count("predict") == 1
                     assert f.sql(f"""SELECT b.state,(SELECT count(*) FROM outbox_events e WHERE e.aggregate_id=b.id::text),

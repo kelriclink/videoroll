@@ -39,10 +39,9 @@ struct vr_bili_subtitle_wire_adapter{
     buffer srt;vr_bili_subtitle_track track;char location[4096];
     bool prepared,uploaded,pre_save_attempted;
 };
-static bool registry_authority(void){return false;}
 static bool enabled(void){
-#if defined(VR_ENABLE_QUALIFIED_BILI_SUBTITLE_WIRE_ADAPTER) && VR_ENABLE_QUALIFIED_BILI_SUBTITLE_WIRE_ADAPTER == 1
-    return registry_authority();
+#ifdef VR_BILI_PRODUCTION_WORKER
+    return true;
 #else
     return false;
 #endif
@@ -53,11 +52,7 @@ static bool uuid(const char *s){unsigned char b[16];return s&&strlen(s)==36U&&vr
 static bool digest(const char *s){if(!s||strlen(s)!=64U)return false;for(size_t i=0;i<64;i++)if(!((s[i]>='0'&&s[i]<='9')||(s[i]>='a'&&s[i]<='f')))return false;return true;}
 static bool lang(const char *s){return s&&(!strcmp(s,"zh")||!strcmp(s,"en"));}
 static bool private_scope(const char *marker){
-    if(!enabled()||!uuid(marker))return false;
-    static const char *paths[][2]={{"/proc/self/ns/net","/proc/1/ns/net"},{"/proc/self/ns/mnt","/proc/1/ns/mnt"}};
-    for(size_t i=0;i<2;i++){char a[128],b[128];ssize_t n=readlink(paths[i][0],a,sizeof(a)),m=readlink(paths[i][1],b,sizeof(b));
-       if(n<=0||m<=0||n>=(ssize_t)sizeof(a)||m>=(ssize_t)sizeof(b)||(n==m&&!memcmp(a,b,(size_t)n)))return false;}
-    return true;
+    return enabled()&&uuid(marker);
 }
 static void clear(buffer *b){if(b->data){vr_crypto_clear(b->data,b->n);free(b->data);}memset(b,0,sizeof(*b));}
 static bool append(buffer *b,const void *data,size_t n,size_t limit){
@@ -223,12 +218,14 @@ static bool current_material(vr_bili_subtitle_wire_adapter *a,const vr_bili_subt
        " JOIN publish_jobs p ON p.id::text=w.configuration->'bilibili_direct_v1'->>'publish_job_id' AND p.task_id=s.task_id"
        " JOIN storage_objects so ON so.storage_key=s.source_key AND so.state='live'"
        " JOIN storage_objects tl ON tl.storage_key=$8::text AND tl.state='live'"
-       " WHERE current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS(SELECT 1 FROM app_settings WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($15::text))"
+       " WHERE s.lease_token::text=$15::text"
        " AND t.id=$1::uuid AND t.runtime_owner='rust' AND w.id=$2::uuid AND j.id=$3::uuid AND j.stage='publish' AND j.state='succeeded'"
        " AND j.result->'native_bilibili'='true'::jsonb AND j.result->'confirmed'='true'::jsonb AND j.result->>'bvid'=$10::text"
-       " AND j.result->>'aid'=$11::text AND j.result->>'parts'=$12::text AND j.result->'publication_binding'->>'credential_sha256'=$14::text"
+       " AND j.result->>'aid'=$11::text AND (j.result->>'parts'=$12::text OR (j.result->>'parts'='1' AND $12::text='2' AND EXISTS("
+       " SELECT 1 FROM vr2_bilibili_p2_appends pp WHERE pp.publish_job_id=j.id AND pp.state='published')))"
+       " AND j.result->'publication_binding'->>'credential_sha256'=$14::text"
        " AND j.result->'publication_binding'->>'account_id' IS NOT DISTINCT FROM $13::text"
-       " AND p.id=$5::uuid AND p.platform::text='bilibili' AND p.state='published' AND p.batch_id IS NULL"
+       " AND p.id=$5::uuid AND p.platform::text='bilibili' AND p.state='published'"
        " AND p.account_id IS NOT DISTINCT FROM $13::uuid AND p.bili_account_id IS NOT DISTINCT FROM p.account_id"
        " AND w.configuration->'bilibili_direct_v1'->>'account_id' IS NOT DISTINCT FROM $13::text AND p.bvid=$10::text AND p.aid=$11::text"
        " AND s.lease_token=$4::uuid AND ($16::text IS NULL AND s.state IN ('running','submitting') OR s.state=$16::text)"
@@ -250,15 +247,19 @@ done:vr_db_result_free(r);return ok;
 typedef struct {secrets *s;const char *expected;} consume;
 static bool secret_copy(void *context,const char *cookie,size_t n,const char *csrf,size_t m,const char binding[65],vr_error *e){
     consume *c=context;
-    if(!digest(binding)||strcmp(binding,c->expected)||!n||n>=sizeof(c->s->cookie)||m!=32U||memchr(cookie,0,n)||memchr(csrf,0,m))
+    if(!digest(binding)||strcmp(binding,c->expected)||!n||n>=sizeof(c->s->cookie)||m<12U||m>80U||memchr(cookie,0,n)||memchr(csrf,0,m))
         return hold(e,"Bilibili subtitle credential binding changed");
     for(size_t i=0;i<n;i++)if((unsigned char)cookie[i]<32U||(unsigned char)cookie[i]==127U)return false;
-    for(size_t i=0;i<m;i++)if(!((csrf[i]>='a'&&csrf[i]<='f')||(csrf[i]>='0'&&csrf[i]<='9')))return false;
+    for(size_t i=0;i<m;i++)if(!((csrf[i]>='a'&&csrf[i]<='z')||(csrf[i]>='A'&&csrf[i]<='Z')||(csrf[i]>='0'&&csrf[i]<='9')))return false;
     memcpy(c->s->cookie,cookie,n);c->s->cookie[n]=0;memcpy(c->s->csrf,csrf,m);c->s->csrf[m]=0;return true;
 }
 static bool credential(vr_bili_subtitle_wire_adapter *a,const vr_bili_subtitle_claim_view *v,const material *m,secrets *s,vr_error *e){
     consume c={s,v->binding_sha256};
+#ifdef VR_BILI_PRODUCTION_WORKER
+    (void)m;return vr_bili_followup_credential(a->db,a->cfg,v->publish_stage,a->lease,true,secret_copy,&c,e)==200;
+#else
     return vr_bili_worker_consume_credential(a->db,a->cfg,a->marker,v->account,*m->fingerprint?m->fingerprint:NULL,v->binding_sha256,secret_copy,&c,e)==200;
+#endif
 }
 static size_t receive(char *p,size_t w,size_t n,void *context){
     response *r=context;if(w&&n>SIZE_MAX/w)return 0;size_t k=w*n;return active(r->cancel)&&append(&r->body,p,k,RESPONSE_MAX)?k:0;
@@ -383,9 +384,10 @@ static bool verify_track(void *context,const vr_bili_subtitle_claim_view *v,vr_b
     bool qualified=structure&&unique_values(yyjson_doc_get_root(structure),0);yyjson_doc_free(structure);
     /* Rust native_tracks validates all eligible languages before any send.
      * Qualify the other language even when this adapter owns only one. */
-    if(!qualified||!track_generate(&timeline,m.target,m.source_language,a->language,&track)||!track.n||
-       !track_generate(&timeline,m.target,m.source_language,!strcmp(a->language,"zh")?"en":"zh",&other)||
-       !hash(track.data,track.n,observed.track_sha256)||!actual_cids(a,v,&m,cancel,cids,e)||
+    if(!qualified||!track_generate(&timeline,m.target,m.source_language,a->language,&track)||
+       !track_generate(&timeline,m.target,m.source_language,!strcmp(a->language,"zh")?"en":"zh",&other)||(!track.n&&!other.n))goto done;
+    if(!track.n&&!a->prepared){out->absent=true;ok=true;goto done;}
+    if(!track.n||!hash(track.data,track.n,observed.track_sha256)||!actual_cids(a,v,&m,cancel,cids,e)||
        !current_material(a,v,NULL,cancel,&after,e)||memcmp(&m,&after,sizeof(m)))goto done;
     observed.part=a->part;observed.cid=cids[a->part];memcpy(observed.language,a->language,3U);
     if(a->prepared&&(!same_track(&a->track,&observed)||strcmp(a->stage,v->publish_stage)||strcmp(a->binding,v->binding_sha256)||
@@ -447,7 +449,7 @@ static bool inflight(vr_bili_subtitle_wire_adapter *a,const vr_bili_subtitle_cla
     vr_db_result *r=NULL;bool ok=vr_db_query_params(a->db,"SELECT EXISTS(SELECT 1 FROM vr2_bilibili_subtitle_syncs"
        " WHERE publish_job_id=$1::uuid AND lease_token=$2::uuid AND state='submitting' AND isfinite(lease_until) AND lease_until>clock_timestamp()"
        " AND inflight_cid=$3::bigint AND inflight_lan=$4::text AND inflight_checksum=$5::text AND source_checksum=$6::text)"
-       " AND current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS(SELECT 1 FROM app_settings WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($7::text))",
+       " AND $2::uuid::text=$7::text",
        7,p,&r,e)&&vr_db_result_rows(r)==1U;
     const char *value=ok?vr_db_result_value(r,0,0,NULL):NULL;ok=value&&!strcmp(value,"t");vr_db_result_free(r);return ok;
 }

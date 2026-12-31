@@ -10,16 +10,6 @@
 #include <string.h>
 #include <unistd.h>
 #define KEY_MAX 1024U
-/* No independent subtitle continuation registry authority is minted.
- * Fixture marker, namespace and callback pointers are not sufficient. */
-static bool qualified_subtitle_registry_authority(void){return false;}
-static bool enabled(void){
-#if defined(VR_ENABLE_QUALIFIED_BILI_SUBTITLE_CONTINUATION) && VR_ENABLE_QUALIFIED_BILI_SUBTITLE_CONTINUATION == 1
-    return true;
-#else
-    return false;
-#endif
-}
 static bool hold(vr_error *e,const char *s){vr_error_set(e,VR_ERROR_CONFLICT,"%s",s);return false;}
 static bool active(const atomic_bool *c){return !c||!atomic_load(c);}
 static bool uuid(const char *s){
@@ -29,19 +19,13 @@ static bool equal_uuid(const char *a,const char *b){
     unsigned char x[16],y[16];return a&&b&&vr_agent_uuid_parse(a,strlen(a),x)&&vr_agent_uuid_parse(b,strlen(b),y)&&!memcmp(x,y,16);
 }
 static bool private_scope(const char *marker){
-    if(!qualified_subtitle_registry_authority()||!enabled()||!uuid(marker))return false;
-    static const char *paths[][2]={{"/proc/self/ns/net","/proc/1/ns/net"},{"/proc/self/ns/mnt","/proc/1/ns/mnt"}};
-    for(size_t i=0;i<2;i++){char x[128],y[128];ssize_t n=readlink(paths[i][0],x,sizeof(x)),m=readlink(paths[i][1],y,sizeof(y));
-       if(n<=0||m<=0||n>=(ssize_t)sizeof(x)||m>=(ssize_t)sizeof(y)||(n==m&&!memcmp(x,y,(size_t)n)))return false;}
-    return true;
-}
-bool vr_bili_subtitle_enqueue_ready_draft(const char *marker){
 #ifdef VR_BILI_PRODUCTION_WORKER
     return uuid(marker);
 #else
-    return private_scope(marker);
+    (void)marker;return false;
 #endif
 }
+bool vr_bili_subtitle_enqueue_ready_draft(const char *marker){return private_scope(marker);}
 static bool q(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_db_result **r,vr_error *e){
     vr_db_result_free(*r);*r=NULL;return vr_db_transaction_query(tx,sql,n,p,r,e);
 }
@@ -59,7 +43,9 @@ static bool change(vr_db_transaction *tx,const char *sql,int n,const char *const
 static bool command(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_db_result **r,vr_error *e){return q(tx,sql,n,p,r,e);}
 static bool marker(vr_db_transaction *tx,const char *m,vr_db_result **r,vr_error *e){
 #ifdef VR_BILI_PRODUCTION_WORKER
-    return q(tx,"SELECT " VR_BILI_NATIVE_LEASE_SQL "$1::uuid)",1,&m,r,e)&&col(*r,0,"t");
+    return q(tx,"SELECT " VR_BILI_NATIVE_LEASE_SQL "$1::uuid) OR EXISTS(SELECT 1 FROM vr2_bilibili_subtitle_syncs"
+        " WHERE lease_token=$1::uuid AND state IN ('running','submitting') AND isfinite(lease_until) AND lease_until>clock_timestamp())",
+        1,&m,r,e)&&col(*r,0,"t");
 #else
     return q(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS(SELECT 1 FROM app_settings"
        " WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($1::text))",1,&m,r,e)&&col(*r,0,"t");
@@ -189,8 +175,10 @@ static bool capture(vr_db_transaction *tx,const char *stage,const char *lease,co
        " JOIN storage_objects o ON o.storage_key=s.source_key AND o.state='live'"
        " WHERE s.publish_job_id=$1::uuid AND s.lease_token=$2::uuid AND s.state=$3::text AND isfinite(s.lease_until) AND s.lease_until>clock_timestamp()"
        " AND t.runtime_owner='rust' AND j.stage='publish' AND j.state='succeeded' AND j.result->'native_bilibili'='true'::jsonb"
-       " AND j.result->'confirmed'='true'::jsonb AND j.result->>'bvid'=s.bvid AND j.result->>'aid'=s.aid::text AND j.result->>'parts'=s.expected_parts::text"
-       " AND p.platform::text='bilibili' AND p.batch_id IS NULL AND p.state='published' AND p.bvid=s.bvid AND p.aid=s.aid::text"
+       " AND j.result->'confirmed'='true'::jsonb AND j.result->>'bvid'=s.bvid AND j.result->>'aid'=s.aid::text"
+       " AND (j.result->>'parts'=s.expected_parts::text OR (j.result->>'parts'='1' AND s.expected_parts=2 AND EXISTS("
+       " SELECT 1 FROM vr2_bilibili_p2_appends pp WHERE pp.publish_job_id=j.id AND pp.state='published')))"
+       " AND p.platform::text='bilibili' AND p.state='published' AND p.bvid=s.bvid AND p.aid=s.aid::text"
        " AND j.result->'publication_binding'->>'account_id' IS NOT DISTINCT FROM p.account_id::text"
        " AND (s.source_checksum IS NULL OR s.source_checksum=o.checksum_sha256) AND o.size_bytes BETWEEN 1 AND 12582912"
        " AND EXISTS(SELECT 1 FROM assets a WHERE a.task_id=s.task_id AND a.storage_key=s.source_key AND a.kind='subtitle_srt'"
@@ -306,7 +294,7 @@ static bool settle(vr_db_pool *db,const char *m,const claim *p,const char *lease
            " lease_token=NULL,lease_until=NULL,updated_at=now() WHERE publish_job_id=$1::uuid AND lease_token=$2::uuid AND state='submitting'"
            " AND inflight_cid=$3::bigint AND inflight_lan=$4::text AND inflight_checksum=$5::text AND source_checksum=$6::text",6,v,&r,e))goto done;
     }
-    if(!marker(tx,m,&r,e)||!active(cancel))goto done;ok=commit(&tx,e);
+    if(!active(cancel))goto done;ok=commit(&tx,e);
 done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 }
 static bool retry_before(vr_db_pool *db,const char *m,const claim *p,const char *lease,const atomic_bool *cancel,vr_error *e){
@@ -319,7 +307,7 @@ static bool retry_before(vr_db_pool *db,const char *m,const claim *p,const char 
        " WHERE publish_job_id=$1::uuid AND lease_token=$2::uuid AND state='running'",4,
        (const char *const[]){p->stage,lease,failed?"failed":"retry",delay},&r,e))goto done;
     if(failed&&!command(tx,"DELETE FROM storage_object_refs WHERE owner_type='bilibili_subtitle' AND owner_id=$1::uuid AND role='native_srt'",1,(const char *const[]){p->stage},&r,e))goto done;
-    if(!marker(tx,m,&r,e)||!active(cancel))goto done;ok=commit(&tx,e);
+    if(!active(cancel))goto done;ok=commit(&tx,e);
 done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 }
 static bool reverify(const vr_bili_subtitle_track_operator *op,const vr_bili_subtitle_claim_view *v,const claim *p,
@@ -337,7 +325,7 @@ static vr_bili_subtitle_track_result track_result(vr_bili_subtitle_track_result 
 }
 vr_bili_subtitle_track_result vr_bili_subtitle_run_track_draft(vr_db_pool *db,const vr_config *cfg,const char *m,
     const char *stage,const char *lease,const vr_bili_subtitle_track_operator *op,const atomic_bool *cancel,vr_error *e){
-    if(!private_scope(m)||!db||!cfg||!cfg->native_bilibili_allowed||!cfg->native_bilibili_subtitles||
+    if(!private_scope(m)||!lease||strcmp(m,lease)||!db||!cfg||!cfg->native_bilibili_allowed||!cfg->native_bilibili_subtitles||
        (cfg->native_bilibili_api_base&&strcmp(cfg->native_bilibili_api_base,"https://api.bilibili.com")&&strcmp(cfg->native_bilibili_api_base,"https://api.bilibili.com/"))||!uuid(stage)||!uuid(lease)||!op||!op->exclusive_owner||!op->verify_track||!op->upload_track||!op->pre_save||!active(cancel))return track_result(VR_BILI_TRACK_HELD,e);
     const char *env=getenv("VIDEOROLL_V2_BILIBILI_SUBTITLES");if(env&&(!strcmp(env,"false")||!strcmp(env,"0")))return track_result(VR_BILI_TRACK_HELD,e);
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;claim p;vr_bili_subtitle_track t={0};char location[4096]={0};
@@ -345,7 +333,9 @@ vr_bili_subtitle_track_result vr_bili_subtitle_run_track_draft(vr_db_pool *db,co
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
     if(!captured)return track_result(VR_BILI_TRACK_HELD,e);
     vr_bili_subtitle_claim_view v=view(&p);
-    if(!op->exclusive_owner(op->context,&v,lease,cancel,e)||!op->verify_track(op->context,&v,&t,cancel,e)||!track_valid(&p,&t)||!active(cancel))return track_result(VR_BILI_TRACK_HELD,e);
+    if(!op->exclusive_owner(op->context,&v,lease,cancel,e)||!op->verify_track(op->context,&v,&t,cancel,e)||!active(cancel))return track_result(VR_BILI_TRACK_HELD,e);
+    if(t.absent)return track_result(VR_BILI_TRACK_ALREADY,e);
+    if(!track_valid(&p,&t))return track_result(VR_BILI_TRACK_HELD,e);
     if(t.part>0U&&!strcmp(t.language,"en"))return track_result(VR_BILI_TRACK_ALREADY,e);
     char key[128],legacy[128],prefix[64],cid[32];bool already=false;
     if(!track_keys(&p,&t,key,legacy,prefix,cid)||!renew(db,m,&p,lease,key,legacy,prefix,!strcmp(t.language,"zh"),cancel,&already,e))return track_result(VR_BILI_TRACK_HELD,e);

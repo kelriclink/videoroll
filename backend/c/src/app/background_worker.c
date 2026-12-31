@@ -79,7 +79,9 @@ static bool idle(unsigned seconds, const sigset_t *signals) {
 int vr_background_worker_main(bool outbox) {
     const char *role=outbox?"outbox-worker":"publish-worker";
     bool bili=!outbox&&enabled("VIDEOROLL_V2_C_BILIBILI_WORKER");
-    const char *flag=outbox?"VIDEOROLL_V2_C_OUTBOX_WORKER":bili?"VIDEOROLL_V2_C_BILIBILI_WORKER":"VIDEOROLL_V2_C_PUBLISH_SKIP_WORKER";
+    bool subs=!outbox&&enabled("VIDEOROLL_V2_C_BILIBILI_SUBTITLE_WORKER");
+    const char *flag=outbox?"VIDEOROLL_V2_C_OUTBOX_WORKER":bili?"VIDEOROLL_V2_C_BILIBILI_WORKER":
+        subs?"VIDEOROLL_V2_C_BILIBILI_SUBTITLE_WORKER":"VIDEOROLL_V2_C_PUBLISH_SKIP_WORKER";
     vr_config config;
     vr_error error={0};
     if (!enabled(flag) || !enabled("VIDEOROLL_V2_STANDALONE") ||
@@ -91,8 +93,12 @@ int vr_background_worker_main(bool outbox) {
         (void)fprintf(stderr,"%s configuration: %s\n",role,error.message);
         return 2;
     }
-    if(bili&&!config.native_bilibili_allowed){
+    if((bili||subs)&&!config.native_bilibili_allowed){
         (void)fprintf(stderr,"%s requires VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI=true for Bilibili execution\n",role);
+        return 2;
+    }
+    if(subs&&!config.native_bilibili_subtitles){
+        (void)fprintf(stderr,"%s requires native Bilibili subtitles enabled\n",role);
         return 2;
     }
     sigset_t signals;
@@ -106,13 +112,16 @@ int vr_background_worker_main(bool outbox) {
     }
     vr_db_pool *db=NULL;
     int status=0;
-    (void)fprintf(stderr,"%s started (%s)\n",role,outbox?"batch-finished allowlist":bili?"direct Bilibili executor":"disabled automatic publishing only");
+    (void)fprintf(stderr,"%s started (%s)\n",role,outbox?"batch-finished allowlist":bili?"direct Bilibili executor":
+        subs?"Bilibili subtitle executor":"disabled automatic publishing only");
     while (!stopping) {
         bool worked=false;
         unsigned delay=config.worker_poll_seconds;
         bool ok=db || vr_db_pool_open(config.database_url,1U,5U,&db,&error);
-        if (ok && !stopping) ok=outbox?vr_outbox_dispatch_native_tick_until_stopped(db,&stopping,&worked,&error):
-                                      bili?vr_bilibili_native_tick(db,&config,&bili_stopping,&worked,&error):vr_publish_skip_tick(db,&worked,&error);
+        if(ok&&!stopping&&outbox)ok=vr_outbox_dispatch_native_tick_until_stopped(db,&stopping,&worked,&error);
+        if(ok&&!stopping&&!outbox&&!bili&&!subs)ok=vr_publish_skip_tick(db,&worked,&error);
+        if(ok&&!stopping&&subs)ok=vr_bili_subtitle_native_tick(db,&config,&bili_stopping,&worked,&error);
+        if(ok&&!stopping&&bili&&!worked)ok=vr_bilibili_native_tick(db,&config,&bili_stopping,&worked,&error);
         if (!ok) {
             /* A failed delivery can be a rejected row, not a broken DB
              * session. Keep a healthy pool so the bounded sweep can resume. */

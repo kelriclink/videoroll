@@ -736,6 +736,41 @@ int vr_bili_worker_consume_credential(vr_db_pool *db,const vr_config *cfg,const 
 #endif
 }
 
+#ifdef VR_BILI_PRODUCTION_WORKER
+int vr_bili_followup_credential(vr_db_pool *db,const vr_config *cfg,const char *stage,const char *claim,bool subtitle,
+    vr_bili_worker_credential_consumer consumer,void *ctx,vr_error *e){
+    if(!db||!cfg||!cfg->native_bilibili_allowed||!consumer||!canonical_account(stage)||!claim||!*claim||
+       (subtitle&&(!cfg->native_bilibili_subtitles||!canonical_account(claim))))return fail(e,409,"Bilibili continuation claim missing");
+    static const char sql[]=
+        "SELECT p.account_id::text,w.configuration#>>'{bilibili_direct_v1,cookie_fingerprint}',"
+        " j.result_json#>>'{publication_binding,credential_sha256}' FROM operation_inbox j"
+        " JOIN vr2_workflows w ON w.id=j.workflow_id AND w.task_id=j.task_id"
+        " JOIN tasks t ON t.id=j.task_id AND t.runtime_owner='rust' AND t.stopped_status IS NULL"
+        " JOIN publish_jobs p ON p.task_id=j.task_id AND p.id::text=w.configuration#>>'{bilibili_direct_v1,publish_job_id}'"
+        " WHERE j.id=$1::uuid AND j.runtime_engine='rust-v2' AND j.stage='publish' AND j.status='succeeded'"
+        " AND j.result_json @> '{\"confirmed\":true,\"native_bilibili\":true}'::jsonb"
+        " AND t.status<>'canceled' AND p.state='published' AND p.platform='bilibili'"
+        " AND p.bvid=j.result_json->>'bvid' AND p.aid=j.result_json->>'aid'"
+        " AND p.account_id IS NOT DISTINCT FROM p.bili_account_id"
+        " AND p.account_id::text IS NOT DISTINCT FROM w.configuration#>>'{bilibili_direct_v1,account_id}'"
+        " AND p.account_id::text IS NOT DISTINCT FROM j.result_json#>>'{publication_binding,account_id}'"
+        " AND NOT COALESCE((SELECT value_json->'bilibili'='false'::jsonb FROM app_settings WHERE key='publish.platforms'),false)"
+        " AND CASE WHEN $3::boolean THEN j.bili_sync_state IN ('running','submitting') AND j.bili_sync_lease_token::text=$2::text"
+        " AND isfinite(j.bili_sync_lease_until) AND j.bili_sync_lease_until>clock_timestamp()"
+        " AND j.bili_sync_aid::text=p.aid AND j.bili_sync_bvid=p.bvid"
+        " ELSE j.p2_state IN ('uploading','submitting') AND j.p2_claimed_at::text=$2::text AND j.p2_aid::text=p.aid"
+        " AND j.p2_claimed_at>clock_timestamp()-interval '30 minutes' END";
+    vr_db_result *r=NULL;int status=409;
+    if(!vr_db_query_params(db,sql,3,(const char *const[]){stage,claim,subtitle?"true":"false"},&r,e)||vr_db_result_rows(r)!=1U)goto done;
+    const char *account=vr_db_result_value(r,0,0,NULL),*fp=vr_db_result_value(r,0,1,NULL),*binding=vr_db_result_value(r,0,2,NULL);
+    if(!binding||strlen(binding)!=64U||(account&&(!canonical_account(account)||!fp))||(!account&&fp))goto done;
+    sink target={fp,binding,consumer,ctx,false};char digest[65]={0};
+    status=account?selected_credential(db,NULL,false,account,digest,NULL,NULL,&target,NULL,e):default_credential(db,NULL,cfg,&target,NULL,e);
+    vr_crypto_clear(digest,sizeof(digest));
+done:
+    vr_db_result_free(r);return status;
+}
+#endif
 int vr_bili_prepared_credential_fingerprint_bound_draft(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
     const char *task,const char *account,bool *has,char output[65],char bound[65],const atomic_bool *cancel,vr_error *e){
     if(!output||!bound||output[0]||bound[0]||!has)return fail(e,501,"Bilibili bound credential output must be empty");
