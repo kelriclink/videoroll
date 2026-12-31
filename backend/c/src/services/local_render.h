@@ -15,8 +15,8 @@ typedef void (*vr_local_render_report)(void *context,const vr_local_render_progr
 
 typedef struct {
     vr_storage_new_stream *stream,*subtitle;
-    vr_render_asset existing;
-    char key[128],digest[65],metrics[1536];
+    vr_render_asset existing,existing_subtitle;
+    char key[160],subtitle_key[128],digest[65],metrics[1536];
     uint64_t size;
     bool reused;
 } vr_local_render_output;

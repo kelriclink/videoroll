@@ -166,6 +166,40 @@ def recovery(root, env, raw):
     print("PASS local failed commit removes uncommitted files and permits recovery")
 
 
+def corrupt_cache(root, env, raw):
+    for mode in ("empty", "truncated", "no-srt", "hard-with-ass"):
+        soft = mode != "hard-with-ass"
+        render = {"burn_in": not soft, "soft_sub": soft}
+        x = seed(root, env, raw, {"render": render}, True)
+        task = x["ids"][0]
+        suffix = ".mkv" if soft else "-layout-v2.mp4"
+        poisoned = root / f"v2/render/{task}/{x['render']}{suffix}"
+        poisoned.parent.mkdir(parents=True, exist_ok=True)
+        if mode == "no-srt":
+            f.sh("ffmpeg", "-v", "error", "-i", str(raw), "-map", "0:v:0", "-c", "copy", str(poisoned))
+        else:
+            poisoned.write_bytes(b"" if mode == "empty" else b"truncated media")
+        before = poisoned.read_bytes()
+        if not soft:
+            original = seed(root, env, raw, {"render": render}, True)
+            c_tick(env, original)
+            prepared = root / x["prepared"]
+            prepared.parent.mkdir(parents=True, exist_ok=True)
+            prepared.write_bytes((root / original["prepared"]).read_bytes())
+        c_tick(env, x)
+        result, output = receipt(x, "dubbing")
+        assert output != poisoned and poisoned.read_bytes() == before and not result.get("reused")
+        assert f"{x['render']}{'' if soft else '-layout-v2'}-recovery-" in output.name
+        if soft:
+            assert any(s.get("codec_name") == "subrip" for s in media(output)[0]["streams"])
+        else:
+            assert sql(f"SELECT count(*) FROM assets WHERE task_id='{task}' AND kind='subtitle_ass' "
+                       f"AND storage_key={f.literal(x['prepared'])}") == "1"
+        c_tick(env, x, "idle")
+        assert receipt(x)[0] == result
+    print("PASS local cache recovery: empty, truncated, MKV without SRT, exact orphaned ASS")
+
+
 def gpu_media(path, raw):
     original, actual = media(raw), media(path)
     assert actual[0] == original[0], (actual[0], original[0])
@@ -401,6 +435,7 @@ def run(root, db):
     print("PASS local parallel dubbing leaves primary workflow at publication")
     latest_registered(root, env, raw)
     recovery(root, env, raw)
+    corrupt_cache(root, env, raw)
     device = os.environ.get("VIDEOROLL_C_TEST_VAAPI_DEVICE")
     if device:
         hardware(root, env, raw, device)

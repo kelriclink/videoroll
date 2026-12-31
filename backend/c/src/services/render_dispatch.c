@@ -349,7 +349,7 @@ static bool settle_local(dispatch_guard *g,const vr_config *config,const vr_rend
     vr_db_transaction *tx=NULL;
     vr_storage_new_file *ass_file=NULL,*video_file=NULL;
     bool okay=false,keep=false;
-    char generation[16],bytes[32],ass_key[128],ass_sha[65];
+    char generation[16],bytes[32],ass_sha[65];
     const char *key=out->stream?out->key:out->existing.key;
     const char *metrics=out->metrics[0]?out->metrics:NULL;
     if (!key||!out->size||!out->digest[0]) {
@@ -358,14 +358,15 @@ static bool settle_local(dispatch_guard *g,const vr_config *config,const vr_rend
     if (out->subtitle&&!subtitle_digest(input,ass_sha,error)) return false;
     snprintf(generation,sizeof(generation),"%d",lease->generation);
     snprintf(bytes,sizeof(bytes),"%" PRIu64,out->size);
-    snprintf(ass_key,sizeof(ass_key),"v2/render/%s/%s/subtitle-layout-v2.ass",lease->task_id,lease->job_id);
     const char *p[]={lease->job_id,lease->workflow_id,lease->task_id,lease->lease_token,generation,
         key,out->digest,bytes,metrics,out->reused?"true":"false"};
     if (!check_lease(g,true,error)) goto done;
     if (!vr_db_transaction_begin(g->db,&tx,error)) {vr_render_database_error(error);goto done;}
     if (!settlement_gate(g,tx,config,p,input,error)||
         (out->existing.fd>=0&&!vr_render_asset_unchanged(config,&out->existing,error))) goto done;
-    if (out->subtitle&&(!register_ass(tx,lease,ass_key,ass_sha,input->script_size,error)||
+    if (out->existing_subtitle.fd>=0&&(!vr_render_asset_unchanged(config,&out->existing_subtitle,error)||
+        !register_ass(tx,lease,out->subtitle_key,out->existing_subtitle.actual_digest,input->script_size,error))) goto done;
+    if (out->subtitle&&(!register_ass(tx,lease,out->subtitle_key,ass_sha,input->script_size,error)||
         !vr_storage_new_stream_publish(&out->subtitle,&ass_file,NULL,error))) goto done;
     if (!vr_register_workflow_asset(tx,lease,"video_final",key,out->digest,out->size,error)||
         (out->stream&&!vr_storage_new_stream_publish(&out->stream,&video_file,NULL,error))) goto done;
