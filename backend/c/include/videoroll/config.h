@@ -8,6 +8,8 @@
 #include <stdint.h>
 
 #define VR_CONFIG_HOST_CAPACITY 46U
+#define VR_CONFIG_NORMALIZED_DSN_CAPACITY 8192U
+#define VR_CONFIG_COOKIE_PATH_CAPACITY 4096U
 
 typedef struct {
     const char *database_url;
@@ -66,9 +68,14 @@ typedef struct {
     uint32_t desktop_proxy_uid;
     /* Zero disables both qualified SAU account DELETE routes. */
     uint32_t sau_account_delete_proxy_uid;
+    /* Backing storage for database_url when translating a legacy URI scheme. */
+    char normalized_database_url[VR_CONFIG_NORMALIZED_DSN_CAPACITY];
+    /* Backing storage when YOUTUBE_COOKIE_FILE has trailing whitespace. */
+    char normalized_youtube_cookie_file[VR_CONFIG_COOKIE_PATH_CAPACITY];
 } vr_config;
 
-/* Environment strings are borrowed and must not be changed after load. */
+/* Environment strings are borrowed and must not be changed after load.
+ * For a shallow copy, the originally loaded config must remain alive. */
 bool vr_config_load(vr_config *config, vr_error *error);
 /* Lexical path validation only; actual owner/permissions checked at HTTP startup. */
 bool vr_config_socket_path_valid(const char *path);

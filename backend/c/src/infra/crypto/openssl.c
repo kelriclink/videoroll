@@ -118,19 +118,24 @@ bool vr_crypto_base64url_decode(const char *input, size_t input_length,
     encoded[padded_length] = '\0';
     decoded_length = EVP_DecodeBlock(decoded, (const unsigned char *)encoded,
                                      (int)padded_length);
+    vr_crypto_clear(encoded, padded_length + 1U);
     free(encoded);
     if (decoded_length < 0 || (size_t)decoded_length < padding) {
+        vr_crypto_clear(decoded, decoded_capacity);
         free(decoded);
         return false;
     }
     *output_length = (size_t)decoded_length - padding;
     if (*output_length > output_capacity) {
+        vr_crypto_clear(decoded, decoded_capacity);
         free(decoded);
+        *output_length = 0U;
         return false;
     }
     if (*output_length != 0U) {
         memcpy(output, decoded, *output_length);
     }
+    vr_crypto_clear(decoded, decoded_capacity);
     free(decoded);
     return true;
 }
@@ -151,7 +156,7 @@ bool vr_crypto_base64url_encode(const unsigned char *input, size_t input_length,
     *output_length = 0U;
     length = ((input_length + 2U) / 3U) * 4U;
     padding = input_length % 3U == 0U ? 0U : 3U - input_length % 3U;
-    if (length < padding || length - padding + 1U > output_capacity) {
+    if (length > (size_t)INT_MAX || length < padding || length - padding + 1U > output_capacity) {
         return false;
     }
     if (input_length == 0U) {
@@ -164,6 +169,7 @@ bool vr_crypto_base64url_encode(const unsigned char *input, size_t input_length,
     }
     encoded_length = EVP_EncodeBlock((unsigned char *)encoded, input, (int)input_length);
     if (encoded_length < 0 || (size_t)encoded_length != length) {
+        vr_crypto_clear(encoded, length + 1U);
         free(encoded);
         return false;
     }
@@ -178,6 +184,7 @@ bool vr_crypto_base64url_encode(const unsigned char *input, size_t input_length,
     }
     output[length - padding] = '\0';
     *output_length = length - padding;
+    vr_crypto_clear(encoded, length + 1U);
     free(encoded);
     return true;
 }
