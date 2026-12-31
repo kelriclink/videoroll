@@ -129,8 +129,9 @@
       const add = name => form.elements.namedItem(name);
       const submit = form.querySelector("button");
       edit(add("source_url"), "   ");
-      submit.click();
-      check(form.textContent.includes("请至少输入") && !requests("POST").length, "拒绝空白输入");
+      check(submit.disabled && form.closest("details").open, "空列表展开新增，空白输入禁用添加");
+      form.requestSubmit();
+      check(form.textContent.includes("请至少输入") && !requests("POST").length && document.activeElement === add("source_url"), "拒绝空白输入并聚焦");
       edit(add("source_url"), "  @creator \n@creator\n\nPL2  ");
       edit(add("scan_limit"), "201");
       check(!form.checkValidity(), "数量上限遵守 1–200 范围");
@@ -152,7 +153,7 @@
       edit(add("source_type"), "playlist"); edit(add("proof_url"), " https://example.com/proof ");
       edit(add("license"), "cc"); edit(add("enabled"), false); edit(add("auto_process"), false);
       submit.click();
-      await wait(() => !submit.matches(":disabled"), "失败项重试");
+      await wait(() => !add("source_url").matches(":disabled") && submit.disabled, "失败项重试");
       const retry = requests("POST")[2].body;
       check(retry.source_url === "PL2" && retry.source_type === "playlist" && retry.license === "cc" && !retry.enabled &&
         !retry.auto_process && retry.proof_url === "https://example.com/proof" && !add("source_url").value, "重试传明确类型、授权证明和 false，成功清空");
@@ -164,8 +165,9 @@
       const detail = row.querySelector("details");
       detail.open = true;
       check(!detail.querySelector("b") && detail.textContent.includes("<b>异常</b>"), "异常详情以文本呈现");
-      check(document.documentElement.scrollWidth <= innerWidth && getComputedStyle(row).display ===
-        (innerWidth < 768 ? "grid" : "table-row"), "列表在窄屏使用卡片、宽屏使用局部滚动表格");
+      const wrap = row.closest(".vr-table-wrap");
+      check(document.documentElement.scrollWidth <= innerWidth && wrap.scrollWidth <= wrap.clientWidth + 1 && getComputedStyle(row).display ===
+        (wrap.clientWidth < 1080 ? "grid" : "table-row"), "列表根据内容区宽度切换卡片，管理操作无需横滚");
       document.documentElement.classList.add("dark");
       edit(field("display_name"), "草稿"); edit(field("scan_limit"), "7"); edit(field("auto_process"), false);
       field("display_name").focus();

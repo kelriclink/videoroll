@@ -1,5 +1,8 @@
 .yt-sources fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
 .yt-sources textarea { min-height: 8rem; resize: vertical; }
+.yt-sources > details summary { cursor: pointer; font-weight: 600; }
+.yt-sources > details form { margin-top: var(--vr-space-3); }
+.yt-sources .vr-table-wrap { container-type: inline-size; }
 .yt-sources .vr-field, .yt-sources td { font-size: var(--vr-xs); }
 .yt-sources .yt-options { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--vr-space-3); }
 .yt-sources .yt-check { display: flex; align-items: center; gap: var(--vr-space-2); color: var(--vr-secondary); }
@@ -26,6 +29,8 @@
 @media (max-width: 767px) {
   .yt-sources .yt-options { grid-template-columns: minmax(0, 1fr); }
   .yt-sources .vr-table-wrap { border: 0; overflow: visible; }
+}
+@container (width < 1080px) {
   .yt-sources .vr-table, .yt-sources tbody { display: block; min-width: 0; }
   .yt-sources thead { display: none; }
   .yt-sources tr {
@@ -50,4 +55,10 @@
   .yt-sources .yt-actions { grid-area: actions; }
   .yt-sources .yt-actions .vr-stack { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .yt-sources .yt-actions .vr-button { padding: 8px 3px; font-size: var(--vr-sm); }
+}
+@container (36rem <= width < 1080px) {
+  .yt-sources tr {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-areas: "creator source actions" "license schedule summary" "auto schedule summary";
+  }
 }

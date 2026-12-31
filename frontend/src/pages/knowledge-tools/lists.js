@@ -3,14 +3,14 @@ import {
   Button, DataTable, EmptyState, InlineNotice, Input, PaginationControls, Section, Select, TableToolbar, el,
 } from "../../components/ui.js";
 import { createRequestState } from "../../lib/requestState.js";
+import { dateText } from "../../lib/displayTime.js";
 
 export const option = (value, label = value) => el("option", { value }, label);
 export const choices = (name, label, values, all) => Select({ name, "aria-label": label,
-  children: [all && option("", all), values.map(value => option(value))] });
+  children: [all && option("", all), values.map(value => Array.isArray(value) ? option(...value) : option(value))] });
 export const filter = (name, placeholder, value = "") => Input({ name, placeholder, value, "aria-label": placeholder });
 export const cell = (...children) => el("td", {}, children);
-export const dateCell = value => el("td", { className: "vr-caption" },
-  Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : "-");
+export const dateCell = value => el("td", { className: "vr-caption" }, dateText(value));
 
 export function table(title, headings) {
   const body = el("tbody");

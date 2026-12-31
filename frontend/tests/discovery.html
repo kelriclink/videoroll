@@ -218,12 +218,14 @@
       await until(() => find('main tr[aria-current="true"]'), "定位知识项");
       await ready("KnowledgeBase");
       check(last(items).query.get("item") === focusId && find('main a[href="#/settings/translate"]'), "知识库深链、定位高亮和 RAG 设置链接");
+      check(!find("main form").closest("details").open && find('main form [name="term"]').required, "新增区默认折叠，术语标明必填");
+      find("main form").closest("details").open = true;
       click("添加到知识库");
-      check(text().includes("term 不能为空") && !last(items, "POST"), "术语不能为空");
+      check(text().includes("术语不能为空") && !last(items, "POST"), "术语不能为空");
       const field = name => `main form [name="${name}"]`;
       edit(field("term"), "test"); edit(field("translation"), "测试"); edit(field("confidence"), "2");
       click("添加到知识库");
-      check(text().includes("confidence 必须"), "置信度校验");
+      check(text().includes("置信度必须"), "置信度校验");
       edit(field("confidence"), "0");
       click("添加到知识库"); await done();
       check(find(field("term")).value === "test" && text().includes("暂不可用"), "写入失败保留草稿");
@@ -236,7 +238,7 @@
         find(field("confidence")).value === "1" && !find(field("term")).value, "切换主题和取消离开后仍可保存，保留零值，成功重置");
       edit(field("item_type"), "document");
       click("添加到知识库");
-      check(text().includes("至少需要 title 或 content"), "文档校验");
+      check(text().includes("至少需要标题或正文") && !find(field("content")).closest("form details"), "文档校验且正文直接可见");
       edit(field("content"), "说明"); edit(field("target_lang"), "ja"); edit(field("domain"), "测试域");
       click("添加到知识库"); await done();
       check(last(items, "POST").json.content === "说明" && !find(field("content")).value, "仅有正文的文档写入");

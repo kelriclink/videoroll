@@ -1,4 +1,6 @@
 .knowledge-base fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+.knowledge-base summary { cursor: pointer; font-weight: 600; }
+.knowledge-base form { margin-top: var(--vr-space-3); }
 .knowledge-base .kb-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--vr-space-3); }
 .knowledge-base .vr-field { font-size: var(--vr-xs); }
 .knowledge-base .vr-field:has(textarea, [name="title"]) { grid-column: 1 / -1; }

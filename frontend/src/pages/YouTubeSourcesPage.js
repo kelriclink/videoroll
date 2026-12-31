@@ -6,6 +6,7 @@ import {
 import { createRequestState } from "../lib/requestState.js";
 import { createUnsavedChangesGuard } from "../lib/unsavedChanges.js";
 import { beforeLeave } from "../router.js";
+import { dateText as formatTime } from "../lib/displayTime.js";
 
 const sourcesPath = "/youtube/sources";
 const caption = (...children) => el("div", { className: "vr-caption" }, children);
@@ -15,7 +16,7 @@ const checkbox = (input, label) => el("label", { className: "yt-check" }, input,
 function settingsFields() {
   return {
     license: Select({ name: "license", value: "authorized", "aria-label": "来源授权",
-      children: ["own", "authorized", "cc", "unknown"].map(value => el("option", { value }, value)) }),
+      children: Object.entries({ own: "自有", authorized: "已授权", cc: "知识共享 CC", unknown: "未知" }).map(([value, label]) => el("option", { value }, label)) }),
     proof_url: Input({ name: "proof_url", placeholder: "https://...", "aria-label": "授权证明链接" }),
     enabled: el("input", { name: "enabled", type: "checkbox", checked: true }),
     scan_interval_minutes: Input({ name: "scan_interval_minutes", type: "number", required: true, min: 1, max: 1440, value: 60 }),
@@ -38,12 +39,6 @@ function sourceLink(value) {
     }
   } catch { /* 无效地址只显示为文本。 */ }
   return el("span", {}, value);
-}
-
-function formatTime(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
 function scanSummary() {
@@ -86,13 +81,14 @@ function addPanel({ signal, feedback, reload, changed }) {
   const type = Select({ name: "source_type", children: [el("option", { value: "auto" }, "自动识别"),
     el("option", { value: "channel" }, "YouTube 频道"), el("option", { value: "playlist" }, "YouTube Playlist")] });
   const fields = settingsFields();
-  const submit = Button({ type: "submit", tone: "primary", children: "添加 / 更新频道或播放列表" });
+  const submit = Button({ type: "submit", tone: "primary", disabled: true, children: "添加 / 更新频道或播放列表" });
+  items.addEventListener("input", () => { submit.disabled = !items.value.trim(); });
   const notice = el("div", { hidden: true });
   const group = el("fieldset", { className: "vr-stack" },
-    Field({ label: "频道 / Playlist 链接或 ID", children: items }),
+    Field({ label: "频道 / 播放列表链接或 ID（必填，每行一个）", children: items }),
     el("div", { className: "yt-options" },
-      Field({ label: "来源类型", children: type }), Field({ label: "来源授权（license）", children: fields.license }),
-      Field({ label: "proof_url（可选）", children: fields.proof_url }),
+      Field({ label: "来源类型", children: type }), Field({ label: "来源授权", children: fields.license }),
+      Field({ label: "授权证明链接（可选）", children: fields.proof_url }),
       Field({ label: "扫描间隔（分钟）", children: fields.scan_interval_minutes }),
       Field({ label: "每次新建上限", children: fields.scan_limit })),
     el("div", { className: "vr-actions" }, checkbox(fields.enabled, "启用定时扫描"),
@@ -100,10 +96,8 @@ function addPanel({ signal, feedback, reload, changed }) {
     caption(el("p", {}, "播放列表扫描会先获取完整条目，再按“每次新建上限”创建尚未入库的视频；下次扫描会自动跳过已有视频并继续补齐。"),
       el("p", {}, "扫描间隔、单次数量和自动模式与普通 YouTube 频道来源完全相同。自动模式会继续走下载 → 字幕/翻译 → 烧录 → 投稿。")),
     notice, el("div", {}, submit));
-  const node = Section({ className: "vr-stack", children: [
-    SectionHeader({ title: "添加订阅源", description: "支持一行一个：频道主页、播放列表链接、@handle、UC...、PL...。" }),
-    el("form", { onInput: changed, onSubmit: add }, group),
-  ] });
+  const node = el("details", { className: "vr-section", open: true }, el("summary", {}, "添加订阅源"),
+    el("form", { onInput: changed, onSubmit: add }, caption("支持频道主页、播放列表链接、@handle、UC...、PL...。"), group));
   const settings = () => ({ source_type: type.value === "auto" ? null : type.value,
     license: fields.license.value, proof_url: fields.proof_url.value.trim() || null, enabled: fields.enabled.checked,
     scan_interval_minutes: fields.scan_interval_minutes.valueAsNumber, scan_limit: fields.scan_limit.valueAsNumber,
@@ -137,6 +131,7 @@ function addPanel({ signal, feedback, reload, changed }) {
       if (signal.aborted) return;
       // 重试只提交失败项，避免重复更新已成功的订阅源。
       items.value = failures.map(item => item.input).join("\n");
+      submit.disabled = !failures.length;
       if (failures.length < inputs.length) baseline = JSON.stringify(config);
       changed();
       if (failures.length) {
@@ -280,14 +275,14 @@ export default function YouTubeSourcesPage({ root, signal, feedback }) {
   const warning = el("div", { hidden: true });
   const empty = EmptyState({ children: "加载中..." });
   const body = el("tbody");
-  const table = DataTable({ "aria-label": "已订阅 Sources", children: [
-    el("thead", {}, el("tr", {}, ["Creator", "Source", "License", "Scan", "Auto", "扫描状态", "Actions"]
+  const table = DataTable({ "aria-label": "已订阅来源", children: [
+    el("thead", {}, el("tr", {}, ["名称", "来源", "授权", "扫描设置", "自动处理", "扫描状态", "管理"]
       .map(title => el("th", { scope: "col" }, title)))), body,
   ] });
   table.hidden = true;
   root.append(PageHeader({ title: "YouTube 频道 / 播放列表", actions: refresh,
     description: "订阅 YouTube 频道或 Playlist；播放列表会完整枚举，并按设置的数量分批创建任务。" }),
-    add.node, Section({ className: "vr-stack", children: [SectionHeader({ title: "已订阅 Sources" }), warning, empty, table] }),
+    add.node, Section({ className: "vr-stack", children: [SectionHeader({ title: "已订阅来源" }), warning, empty, table] }),
     Section({ className: "vr-caption", children: "启用定时扫描仅控制后台按间隔自动拉取；关闭后仍可点击“立即扫描”。新发现的视频会出现在“任务”页面的等待处理列表中。" }));
 
   function changed() {
@@ -309,7 +304,7 @@ export default function YouTubeSourcesPage({ root, signal, feedback }) {
       return data;
     });
   }
-  let timer;
+  let timer, initialized = false;
   state.subscribe(({ loading, error, data }) => {
     refresh.disabled = loading;
     if (loading) return;
@@ -321,6 +316,9 @@ export default function YouTubeSourcesPage({ root, signal, feedback }) {
       return;
     }
     if (!data) return;
+    // Only choose the initial layout. Never collapse an editor on a poll.
+    if (!initialized && data.length && !add.dirty() && !add.node.contains(document.activeElement)) add.node.open = false;
+    initialized = true;
     const ids = new Set(data.map(source => source.id));
     for (const id of rows.keys()) if (!ids.has(id)) remove(id);
     for (const [index, source] of data.entries()) {

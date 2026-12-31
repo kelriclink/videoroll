@@ -129,9 +129,9 @@ export function PaginationControls({ page, pageSize, totalItems, currentCount, h
 
 export const menuItemClass = "vr-menu-item";
 
-export function MoreMenu({ children, label = "更多操作" }) {
+export function MoreMenu({ children, label = "更多操作", trigger = "…" }) {
   const menu = el("div", { className: "vr-menu", popover: "auto" }, children);
-  const toggle = Button({ size: "xs", title: label, "aria-label": label, children: "…" });
+  const toggle = Button({ size: "xs", title: label, "aria-label": label, children: trigger });
   toggle.popoverTargetElement = menu;
   menu.addEventListener("toggle", () => {
     if (!menu.matches(":popover-open")) return;

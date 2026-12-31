@@ -183,6 +183,12 @@
       check(old.signal.aborted && !old.params.has("cursor") && !task(8) && button("上一页").disabled, "筛选重置游标、取消旧读取、忽略迟到结果");
       enter("");
       await wait(() => task(0), "恢复搜索");
+      for (const [label, value] of [["准备字幕", "AUDIO_EXTRACTED"], ["正在制作字幕", "ASR_DONE"], ["正在整理字幕", "TRANSLATED"], ["正在发布", "PUBLISHING"]]) {
+        button(label).click();
+        await wait(() => button(label).ariaPressed === "true" && !button("刷新")?.disabled, label);
+        const params = calls("/tasks").at(-1).params;
+        check(params.get("status") === value && !params.has("cursor"), `精确服务端筛选：${label}`);
+      }
       button("全部").click();
       await wait(() => button("启动自动"), "全部状态");
       check(location.hash === "#/tasks?keep=1" && !button("停止", task(3)) && !button("停止", task(4)) && button("停止", task(5)), "浅更新只变更 status，已发布和投稿中不可停止");

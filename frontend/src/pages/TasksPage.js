@@ -5,14 +5,25 @@ import {
   PaginationControls, Section, TableToolbar, TechnicalDetails, el, menuItemClass, pageStyles,
 } from "../components/ui.js";
 import { createRequestState } from "../lib/requestState.js";
-import { presentTaskError } from "../lib/taskPresentation.js";
+import { presentTaskError, taskDisplayLabel } from "../lib/taskPresentation.js";
 import { PAGE_SIZE, dateText, keyedTable, taskPath, validTask } from "./list-pages/rows.js";
 
-const filters = [
-  ["", "全部"], ["INGESTED", "等待处理"], ["DOWNLOADED", "视频已下载"], ["ASR_DONE", "制作字幕"],
-  ["SUBTITLE_READY", "字幕已完成"], ["RENDERED", "视频已生成"], ["READY_FOR_REVIEW", "等待审核"],
-  ["APPROVED", "等待发布"], ["PUBLISHED", "已发布"], ["FAILED", "需要处理"], ["CANCELED", "已停止"],
-];
+const filters = ["", "CREATED", "INGESTED", "DOWNLOADED", "AUDIO_EXTRACTED", "ASR_DONE", "TRANSLATED", "SUBTITLE_READY",
+  "RENDERED", "READY_FOR_REVIEW", "APPROVED", "PUBLISHING", "PUBLISHED", "FAILED", "CANCELED"];
+
+function taskTitle(task) {
+  const name = task.display_title?.trim();
+  if (name && name !== "未命名视频") return name;
+  try {
+    const source = new URL(task.source_url);
+    const parts = source.pathname.split("/").filter(Boolean);
+    if (task.source_type === "youtube") {
+      const video = source.searchParams.get("v") || (source.hostname === "youtu.be" || ["shorts", "live", "embed"].includes(parts[0]) ? parts.at(-1) : null);
+      if (video) return `YouTube · ${video}`;
+    } else if (parts.length) return decodeURIComponent(parts.at(-1));
+  } catch { /* No usable public URL. */ }
+  return `视频任务 · ${task.id.slice(0, 8)}`;
+}
 const stoppable = new Set(["CREATED", "INGESTED", "DOWNLOADED", "AUDIO_EXTRACTED", "ASR_DONE", "TRANSLATED",
   "SUBTITLE_READY", "RENDERED", "READY_FOR_REVIEW", "APPROVED"]);
 
@@ -107,7 +118,7 @@ function taskRow({ id }, mobile, run, isBusy) {
     const prev = task;
     task = next;
     if (!prev || prev.status !== task.status) status.replaceChildren(StatusBadge({ status: task.status }));
-    if (!prev || prev.display_title !== task.display_title) title.title = title.textContent = task.display_title?.trim() || "未命名视频";
+    if (!prev || prev.display_title !== task.display_title || prev.source_url !== task.source_url || prev.source_type !== task.source_type) title.title = title.textContent = taskTitle(task);
     if (!prev || prev.created_at !== task.created_at) created.textContent = dateText(task.created_at);
     if (!prev || prev.source_type !== task.source_type) type.textContent = task.source_type;
     if (!prev || prev.source_url !== task.source_url) url.title = url.textContent = task.source_url || "—";
@@ -146,13 +157,13 @@ export default function TasksPage({ root, query, navigate, signal, feedback }) {
   const search = Input({ type: "search", "aria-label": "搜索任务", placeholder: "搜索标题、链接、ID、错误信息",
     onCompositionstart: () => clearTimeout(timer), onCompositionend: debounce,
     onInput: event => { if (!event.isComposing) debounce(); } });
-  const statuses = filters.map(([value, label]) => Button({ children: label, size: "xs", onClick: () => changeStatus(value) }));
+  const statuses = filters.map(value => Button({ children: value ? taskDisplayLabel(value) : "全部", size: "xs", onClick: () => changeStatus(value) }));
   const notice = el("div", { hidden: true });
   const actionError = el("div", { hidden: true });
   const empty = EmptyState({ children: "没有匹配的任务" });
   const pagination = el("div");
   root.append(PageHeader({ title: "任务", description: "查看处理状态，停止或恢复单个任务，也可批量停止与恢复。", actions: [
-    MoreMenu({ label: "批量操作", children: bulkButtons }), ButtonLink({ to: "/tasks/new", tone: "primary", children: "新建任务" }),
+    MoreMenu({ label: "批量操作（全局）", trigger: "批量操作（全局）", children: bulkButtons }), ButtonLink({ to: "/tasks/new", tone: "primary", children: "新建任务" }),
   ] }), Section({ className: "vr-stack", children: [
     TableToolbar({ title: "任务列表", description: "按创建时间从新到旧排列，可搜索全部历史任务。", meta, actions: refresh,
       filters: [search, el("div", { className: "vr-actions", role: "group", "aria-label": "任务状态" }, statuses)] }),
@@ -235,7 +246,7 @@ export default function TasksPage({ root, query, navigate, signal, feedback }) {
     refresh.disabled = loading;
     refresh.textContent = loading && data ? "刷新中…" : "刷新";
     statuses.forEach((button, index) => {
-      const active = filters[index][0] === status;
+      const active = filters[index] === status;
       button.setAttribute("aria-pressed", String(active));
       button.dataset.tone = active ? "primary" : "secondary";
     });
