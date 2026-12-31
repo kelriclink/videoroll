@@ -458,8 +458,9 @@ static bool completion_settle_external(vr_db_pool *database, const char *root,
         "SELECT state,current_stage,request_json::text FROM pipeline_runs"
         " WHERE id=$1::uuid AND task_id=$2::uuid AND engine='rust-v2' FOR UPDATE";
     static const char job_lock_sql[] =
-        "SELECT status,external_ticket,COALESCE(result_json=$2::jsonb,false)::text"
-        " FROM operation_inbox WHERE id=$1::uuid AND runtime_engine='rust-v2' FOR UPDATE";
+        "SELECT j.status,j.external_ticket,COALESCE(j.result_json=$4::jsonb,false)::text"
+        VR_RENDER_JOB_PARENT " AND j.stage=$5 AND j.generation=$6::int"
+        " AND (j.status='succeeded' OR (j.status='awaiting'" VR_RENDER_CURRENT_PARENT ")) FOR UPDATE OF j";
     /* Rebind the hashed bytes to the locked parent. The upload or its pin
      * may have been replaced while SHA-256 ran outside the transaction. */
     static const char evidence_sql[] =
@@ -470,6 +471,7 @@ static bool completion_settle_external(vr_db_pool *database, const char *root,
         " AND r.owner_id=e.workflow_id AND r.role=a.kind::text"
         " WHERE e.id=$1::uuid AND e.task_id=$2::uuid AND e.workflow_id=$3::uuid AND e.job_id=$4::uuid"
         " AND e.state='completed' AND e.runtime_engine='rust-v2' AND a.storage_key=$5"
+        " AND (e.mode='dub_burn_in')=($9='dubbing')"
         " AND a.sha256=$6 AND a.size_bytes=$7::bigint AND o.checksum_sha256=$6 AND o.size_bytes=$7::bigint"
         " AND a.kind::text=CASE WHEN e.mode='dub_burn_in' THEN 'video_dubbed' ELSE 'video_final' END"
         " AND e.mode=$8::jsonb->>'mode' AND e.uploaded_asset_id IS NOT DISTINCT FROM ($8::jsonb->>'asset_id')::uuid"
@@ -485,7 +487,7 @@ static bool completion_settle_external(vr_db_pool *database, const char *root,
     static const char job_update_sql[] =
         "UPDATE operation_inbox SET status='succeeded',result_json=$1::jsonb,last_error=NULL,"
         " lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()"
-        " WHERE id=$2::uuid";
+        " WHERE id=$2::uuid AND status='awaiting' AND external_ticket=$3";
     static const char job_event_sql[] =
         "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.succeeded',"
@@ -495,20 +497,24 @@ static bool completion_settle_external(vr_db_pool *database, const char *root,
         " WHERE id=$1::uuid AND engine='rust-v2'";
     static const char workflow_success_sql[] =
         "UPDATE pipeline_runs SET state='succeeded',updated_at=now()"
-        " WHERE id=$1::uuid AND engine='rust-v2'";
+        " WHERE id=$1::uuid AND engine='rust-v2' AND generation=$2::int AND state='running' AND current_stage='dubbing'";
     static const char workflow_event_sql[] =
         "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,$3::text,'{}'::jsonb)";
-    static const char insert_next_job_sql[] =
-        "INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,"
+    /* Neither serial handoff nor parallel P1 -> publish may adopt an
+     * existing operation. A conflict or suppressed insert yields no cursor. */
+    static const char advance_sql[] =
+        "WITH next AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,"
         " request_json,max_attempts,runtime_engine)"
         " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,$3,$4::integer,"
         " 'vr2:'||$1::text||':'||$3||':'||$4,'{}'::jsonb,"
         " CASE WHEN $3='publish' THEN 1 ELSE 5 END,'rust-v2')"
-        " ON CONFLICT(operation_key) DO NOTHING";
-    static const char workflow_next_sql[] =
-        "UPDATE pipeline_runs SET current_stage=$1,updated_at=now()"
-        " WHERE id=$2::uuid AND engine='rust-v2'";
+        " ON CONFLICT(operation_key) DO NOTHING RETURNING *)"
+        " UPDATE pipeline_runs w SET current_stage=n.stage,updated_at=now() FROM next n"
+        " WHERE w.id=$1::uuid AND w.task_id=$2::uuid AND w.engine='rust-v2' AND w.generation=$4::int"
+        " AND w.state='running' AND w.current_stage=$5 AND n.workflow_id=w.id AND n.task_id=w.task_id"
+        " AND n.stage=$3 AND n.generation=w.generation AND n.runtime_engine='rust-v2' AND n.status='pending'"
+        " AND n.operation_key='vr2:'||w.id::text||':'||n.stage||':'||w.generation::text RETURNING w.id";
     vr_db_transaction *transaction = NULL;
     vr_db_result *result = NULL;
     vr_json_document *result_document = NULL;
@@ -582,8 +588,9 @@ static bool completion_settle_external(vr_db_pool *database, const char *root,
     if (!vr_json_parse(configuration_json, configuration_length,
                        VR_WORKER_COMPLETE_JSON_LIMIT, &configuration, &error) ||
         !vr_json_root_is_object(configuration)) goto done;
-    if (!vr_db_transaction_query(transaction, job_lock_sql, 2,
-            (const char *const[]){job_id, result_json}, &result, &error)) goto done;
+    if (!vr_db_transaction_query(transaction, job_lock_sql, 6,
+            (const char *const[]){job_id, task_id, workflow_id, result_json, peek_stage, generation},
+            &result, &error)) goto done;
     if (vr_db_result_rows(result) != 1U ||
         !completion_cell_copy(result, 0U, 0U, job_state, sizeof(job_state),
                               false, &is_null) ||
@@ -598,9 +605,9 @@ static bool completion_settle_external(vr_db_pool *database, const char *root,
     result = NULL;
     char size_text[32];
     (void)snprintf(size_text, sizeof(size_text), "%llu", (unsigned long long)verified->size);
-    if (!vr_db_transaction_query(transaction, evidence_sql, 8, (const char *const[]){
+    if (!vr_db_transaction_query(transaction, evidence_sql, 9, (const char *const[]){
             ticket, task_id, workflow_id, job_id, verified->key, verified->sha256,
-            size_text, result_json}, &result, &error)) goto done;
+            size_text, result_json, peek_stage}, &result, &error)) goto done;
     if (strcmp(old_ticket, ticket) != 0 || vr_db_result_rows(result) != 1U ||
         !vr_receipt_asset_unchanged(root, verified)) {
         code = 409;
@@ -689,8 +696,8 @@ static bool completion_settle_external(vr_db_pool *database, const char *root,
             }
         }
     }
-    if (!completion_tx_command(transaction, job_update_sql, 2,
-            (const char *const[]){result_json, job_id}, true) ||
+    if (!completion_tx_command(transaction, job_update_sql, 3,
+            (const char *const[]){result_json, job_id, ticket}, true) ||
         !completion_tx_command(transaction, job_event_sql, 4,
             (const char *const[]){workflow_id, job_id, peek_stage, result_json}, true)) goto done;
     vr_json_value config_root = vr_json_root_value(configuration);
@@ -706,8 +713,8 @@ static bool completion_settle_external(vr_db_pool *database, const char *root,
         if (vr_json_object_has(result_document, "skipped") &&
             !completion_tx_command(transaction, remove_post_publish_sql, 1,
                                    (const char *const[]){workflow_id}, true)) goto done;
-        if (!completion_tx_command(transaction, workflow_success_sql, 1,
-                                   (const char *const[]){workflow_id}, true) ||
+        if (!completion_tx_command(transaction, workflow_success_sql, 2,
+                                   (const char *const[]){workflow_id, generation}, true) ||
             !completion_tx_command(transaction, workflow_event_sql, 3,
                 (const char *const[]){workflow_id, job_id,
                     "workflow.post_publish_dubbing_completed"}, true)) goto done;
@@ -734,8 +741,8 @@ static bool completion_settle_external(vr_db_pool *database, const char *root,
             next_stage = "publish";
         } else {
             if (strcmp(current_stage, "dubbing") == 0 &&
-                !completion_tx_command(transaction, workflow_success_sql, 1,
-                                       (const char *const[]){workflow_id}, true)) goto done;
+                !completion_tx_command(transaction, workflow_success_sql, 2,
+                                       (const char *const[]){workflow_id, generation}, true)) goto done;
             if (!completion_tx_command(transaction, workflow_event_sql, 3,
                     (const char *const[]){workflow_id, job_id,
                         "workflow.parallel_dubbing_completed"}, true)) goto done;
@@ -749,10 +756,15 @@ static bool completion_settle_external(vr_db_pool *database, const char *root,
             goto done;
         }
     }
-    if (!completion_tx_command(transaction, insert_next_job_sql, 4,
-            (const char *const[]){workflow_id, task_id, next_stage, generation}, false) ||
-        !completion_tx_command(transaction, workflow_next_sql, 2,
-            (const char *const[]){next_stage, workflow_id}, true)) goto done;
+    if (!vr_db_transaction_query(transaction, advance_sql, 5,
+            (const char *const[]){workflow_id, task_id, next_stage, generation, peek_stage},
+            &result, &error)) goto done;
+    if (vr_db_result_rows(result) != 1U) {
+        code = 409;
+        goto done;
+    }
+    vr_db_result_free(result);
+    result = NULL;
     if (!vr_db_transaction_commit(transaction, &error)) {
         transaction = NULL;
         goto done;
@@ -876,15 +888,14 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
         "SELECT state,current_stage FROM pipeline_runs WHERE id=$1::uuid"
         " AND task_id=$2::uuid AND engine='rust-v2' FOR UPDATE";
     static const char job_lock_sql[] =
-        "SELECT status,external_ticket FROM operation_inbox WHERE id=$1::uuid"
-        " AND task_id=$2::uuid AND workflow_id=$3::uuid"
-        " AND runtime_engine='rust-v2' AND stage=$4 FOR UPDATE";
+        "SELECT j.status,j.external_ticket" VR_RENDER_JOB_PARENT VR_RENDER_CURRENT_PARENT
+        " AND j.stage=$4 FOR UPDATE OF j";
     static const char execution_lock_sql[] =
         "SELECT state,COALESCE(fence_token,''),mode,uploaded_asset_id::text,"
         " COALESCE(lease_until>clock_timestamp(),false),"
         " COALESCE(output_json=$3::jsonb,false)"
         " FROM render_executions WHERE id=$1::uuid AND worker_id=$2::uuid"
-        " AND runtime_engine='rust-v2' FOR UPDATE";
+        " AND runtime_engine='rust-v2' AND job_id=$4::uuid AND task_id=$5::uuid AND workflow_id=$6::uuid FOR UPDATE";
     static const char raw_asset_sql[] =
         "SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid"
         " AND storage_key=$2 AND kind::text='video_raw')";
@@ -1096,9 +1107,7 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
     const char *runtime_owner = vr_db_result_value(result, 0U, 0U, NULL);
     const char *task_status = vr_db_result_value(result, 0U, 1U, NULL);
     if (runtime_owner == NULL || strcmp(runtime_owner, "rust") != 0 ||
-        task_status == NULL || strcmp(task_status, "canceled") == 0 ||
-        strcmp(task_status, "failed") == 0 || strcmp(task_status, "publishing") == 0 ||
-        strcmp(task_status, "published") == 0) {
+        task_status == NULL || strcmp(task_status, "canceled") == 0 || strcmp(task_status, "failed") == 0) {
         status = 409;
         goto done;
     }
@@ -1111,8 +1120,7 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
         goto done;
     }
     if (vr_db_result_rows(result) != 1U ||
-        strcmp(vr_db_result_value(result, 0U, 0U, NULL), "running") != 0 ||
-        strcmp(vr_db_result_value(result, 0U, 1U, NULL), stage) != 0) {
+        strcmp(vr_db_result_value(result, 0U, 0U, NULL), "running") != 0) {
         status = 409;
         goto done;
     }
@@ -1133,8 +1141,8 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
     }
     vr_db_result_free(result);
     result = NULL;
-    if (!vr_db_transaction_query(transaction, execution_lock_sql, 3,
-            (const char *const[]){execution_id, worker_id, receipt_json},
+    if (!vr_db_transaction_query(transaction, execution_lock_sql, 6,
+            (const char *const[]){execution_id, worker_id, receipt_json, job_id, task_id, workflow_id},
             &result, &error)) {
         status = 500;
         goto done;

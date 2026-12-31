@@ -1448,20 +1448,22 @@ bool vr_render_settle_failed(vr_db_pool *database, const char *job_id,
         "SELECT state FROM pipeline_runs WHERE id=$1::uuid AND task_id=$2::uuid"
         " AND engine='rust-v2' FOR UPDATE";
     static const char job_lock_sql[] =
-        "SELECT status,external_ticket,stage,COALESCE(last_error=left($4::text,1000),false)::text"
-        " FROM operation_inbox WHERE id=$1::uuid AND task_id=$2::uuid"
-        " AND workflow_id=$3::uuid AND runtime_engine='rust-v2' FOR UPDATE";
-    static const char p2_receipt_sql[] =
-        "SELECT EXISTS(SELECT 1 FROM render_executions WHERE job_id=$1::uuid"
-        " AND id::text=$2 AND runtime_engine='rust-v2' AND mode='dub_burn_in'"
-        " AND state='failed')";
+        "SELECT j.status,j.external_ticket,j.stage,COALESCE(j.last_error=left($4::text,1000),false)::text,"
+        " w.current_stage IS DISTINCT FROM j.stage" VR_RENDER_JOB_PARENT
+        " AND (j.status='failed' OR (j.status='awaiting'" VR_RENDER_CURRENT_PARENT ")) FOR UPDATE OF j";
+    static const char receipt_sql[] =
+        "SELECT EXISTS(SELECT 1 FROM render_executions e JOIN operation_inbox j ON j.id=e.job_id"
+        " WHERE e.job_id=$1::uuid AND e.id::text=$2 AND e.runtime_engine='rust-v2'"
+        " AND e.task_id=j.task_id AND e.workflow_id=j.workflow_id AND (e.mode='dub_burn_in')=(j.stage='dubbing')"
+        " AND e.state='failed' FOR UPDATE OF e)";
     static const char job_update_sql[] =
         "UPDATE operation_inbox SET status='failed',last_error=left($1::text,1000),"
         " finished_at=now(),updated_at=now() WHERE id=$2::uuid"
         " AND runtime_engine='rust-v2'";
     static const char workflow_update_sql[] =
         "UPDATE pipeline_runs SET state='failed',error_message=left($1::text,1000),"
-        " updated_at=now() WHERE id=$2::uuid AND engine='rust-v2'";
+        " updated_at=now() WHERE id=$2::uuid AND engine='rust-v2' AND state='running'"
+        " AND current_stage=$3 AND generation=(SELECT generation FROM operation_inbox WHERE id=$4::uuid)";
     static const char task_update_sql[] =
         "UPDATE tasks SET status='failed'::task_status,error_code='V2_REMOTE_RENDER_FAILED',"
         " error_message=left($1::text,1000),updated_at=now() WHERE id=$2::uuid"
@@ -1550,24 +1552,22 @@ bool vr_render_settle_failed(vr_db_pool *database, const char *job_id,
         code = 409;
         goto done;
     }
+    const bool independent = strcmp(vr_db_result_value(result, 0U, 4U, NULL), "t") == 0;
     vr_db_result_free(result);
     result = NULL;
     if (strcmp(job_stage, peek_stage) != 0) {
         code = 409;
         goto done;
     }
-    if (strcmp(peek_stage, "dubbing") == 0) {
-        parameters[0] = job_id;
-        parameters[1] = execution_id;
-        if (!failure_tx_boolean(transaction, p2_receipt_sql, 2, parameters,
-                                &valid_receipt)) goto done;
-        if (!valid_receipt) {
-            code = 409;
-            goto done;
-        }
+    parameters[0] = job_id;
+    parameters[1] = execution_id;
+    if (!failure_tx_boolean(transaction, receipt_sql, 2, parameters, &valid_receipt)) goto done;
+    if (!valid_receipt) {
+        code = 409;
+        goto done;
     }
     if (strcmp(external_ticket, execution_id) == 0 &&
-        strcmp(job_state, "failed") == 0 && strcmp(flow_state, "failed") == 0 &&
+        strcmp(job_state, "failed") == 0 && (independent || strcmp(flow_state, "failed") == 0) &&
         strcmp(last_error_matches, "true") == 0) {
         if (!vr_db_transaction_commit(transaction, &db_error)) {
             transaction = NULL;
@@ -1585,14 +1585,16 @@ bool vr_render_settle_failed(vr_db_pool *database, const char *job_id,
     }
     parameters[0] = error;
     parameters[1] = job_id;
-    if (!failure_tx_command(transaction, job_update_sql, 2, parameters, true) ||
-        !failure_tx_command(transaction, workflow_update_sql, 2,
-                            (const char *const[]){error, workflow_id}, true) ||
-        !failure_tx_command(transaction, task_update_sql, 2,
-                            (const char *const[]){error, task_id}, false) ||
-        !failure_record_queue_error(transaction, task_id, peek_stage,
-                                    error, error_length, NULL) ||
-        !failure_tx_command(transaction, event_sql, 3,
+    if (!failure_tx_command(transaction, job_update_sql, 2, parameters, true)) goto done;
+    /* Like a local parallel P2, a side branch cannot fail the P1 cursor. */
+    if (!independent &&
+        (!failure_tx_command(transaction, workflow_update_sql, 4,
+                             (const char *const[]){error, workflow_id, peek_stage, job_id}, true) ||
+         !failure_tx_command(transaction, task_update_sql, 2,
+                             (const char *const[]){error, task_id}, false) ||
+         !failure_record_queue_error(transaction, task_id, peek_stage,
+                                     error, error_length, NULL))) goto done;
+    if (!failure_tx_command(transaction, event_sql, 3,
                             (const char *const[]){error, workflow_id, job_id}, true)) {
         goto done;
     }
@@ -1767,6 +1769,25 @@ int vr_worker_execution_fail(vr_db_pool *database, const char *execution_id,
         goto done;
     }
     will_retry = retryable && attempt < 5L;
+    vr_db_result_free(result);
+    result = NULL;
+    /* The execution was locked first for stop acknowledgement. Never wait
+     * for a parent that may itself be waiting for that execution. */
+    if (!vr_db_transaction_query(transaction,
+            "SELECT j.id FROM render_executions e JOIN operation_inbox j ON j.id=e.job_id"
+            " JOIN pipeline_runs w ON w.id=j.workflow_id AND w.task_id=j.task_id JOIN tasks t ON t.id=j.task_id"
+            " WHERE e.id=$1::uuid AND e.task_id=j.task_id AND e.workflow_id=w.id AND w.engine='rust-v2'"
+            " AND j.runtime_engine='rust-v2' AND j.status='awaiting' AND j.external_ticket=e.id::text"
+            " AND j.stage=CASE WHEN e.mode='dub_burn_in' THEN 'dubbing' ELSE 'render' END"
+            VR_RENDER_CURRENT_PARENT " FOR UPDATE OF t,w,j SKIP LOCKED",
+            1, (const char *const[]){execution_id}, &result, &error)) {
+        code = 500;
+        goto done;
+    }
+    if (vr_db_result_rows(result) != 1U) {
+        code = 409;
+        goto done;
+    }
     vr_db_result_free(result);
     result = NULL;
     if (!vr_db_transaction_query(transaction, failure_update_sql, 3,

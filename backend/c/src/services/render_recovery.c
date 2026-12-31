@@ -18,20 +18,15 @@
     "   OR (j.stage='dubbing' AND e.mode='dub_burn_in'))" \
     " AND j.task_id=e.task_id AND j.workflow_id=e.workflow_id" \
     " AND j.status='awaiting' AND j.external_ticket=e.id::text" \
-    " AND w.engine='rust-v2' AND w.task_id=e.task_id AND w.state='running'" \
-    " AND t.runtime_owner='rust'"
-
-#define PARENT_READY \
-    " AND w.current_stage=j.stage" \
-    " AND t.status::text NOT IN ('canceled','failed','publishing','published')"
+    " AND w.engine='rust-v2' AND w.task_id=e.task_id" VR_RENDER_CURRENT_PARENT
 
 #define EXECUTION_EXPIRED \
     " AND (e.state='queued' OR (e.state IN ('running','uploading') AND e.lease_until<=now()))"
 
-#define UPLOAD_READY NATIVE_AWAITING PARENT_READY EXECUTION_EXPIRED \
+#define UPLOAD_READY NATIVE_AWAITING EXECUTION_EXPIRED \
     " AND e.uploaded_asset_id IS NOT NULL"
 #define TERMINAL_READY NATIVE_AWAITING \
-    " AND t.status::text<>'canceled' AND e.state IN ('completed','failed')"
+    " AND e.state IN ('completed','failed')"
 
 enum { RECOVERY_BATCH_MAX = 100, UUID_TEXT_SIZE = 37, RECEIPT_COLUMNS = 10 };
 
@@ -65,14 +60,13 @@ static bool recover_upload(vr_db_pool *database, const char *root,
                            const vr_render_receipt *receipt, vr_render_recovery_stop stopping) {
     static const char task_sql[] =
         "SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust'"
-        " AND status::text NOT IN ('canceled','failed','publishing','published') FOR UPDATE";
+        " AND stopped_status IS NULL FOR UPDATE";
     static const char flow_sql[] =
         "SELECT id FROM pipeline_runs WHERE id=$1::uuid AND task_id=$2::uuid"
-        " AND engine='rust-v2' AND state='running' AND current_stage=$3 FOR UPDATE";
+        " AND engine='rust-v2' AND state='running' FOR UPDATE";
     static const char job_sql[] =
-        "SELECT id FROM operation_inbox WHERE id=$1::uuid AND task_id=$2::uuid"
-        " AND workflow_id=$3::uuid AND external_ticket=$4 AND stage=$5"
-        " AND runtime_engine='rust-v2' AND status='awaiting' FOR UPDATE";
+        "SELECT j.id" VR_RENDER_JOB_PARENT VR_RENDER_CURRENT_PARENT
+        " AND j.external_ticket=$4 AND j.stage=$5 AND j.status='awaiting' FOR UPDATE OF j";
     static const char complete_sql[] =
         "UPDATE render_executions e SET state='completed',progress=100,"
         " output_json=jsonb_build_object('remote_execution_id',e.id,'asset_id',e.uploaded_asset_id,"
@@ -110,8 +104,8 @@ static bool recover_upload(vr_db_pool *database, const char *root,
     if (!vr_db_transaction_begin(database, &transaction, &error)) return false;
     int locked = lock_row(transaction, task_sql, 1, (const char *const[]){receipt->task_id});
     if (locked == 1 && !stopped(stopping))
-        locked = lock_row(transaction, flow_sql, 3,
-                          (const char *const[]){receipt->workflow_id, receipt->task_id, stage});
+        locked = lock_row(transaction, flow_sql, 2,
+                          (const char *const[]){receipt->workflow_id, receipt->task_id});
     if (locked == 1 && !stopped(stopping))
         locked = lock_row(transaction, job_sql, 5, (const char *const[]){receipt->job_id,
                           receipt->task_id, receipt->workflow_id, receipt->id, stage});
@@ -214,7 +208,7 @@ bool vr_render_recovery_tick_interruptible(vr_db_pool *database, const char *roo
         " UPDATE render_executions e SET lease_until=NULL,updated_at=now()"
         " FROM expired WHERE e.id=expired.id";
     static const char resume_paused[] =
-        "WITH ready AS (SELECT e.id" NATIVE_AWAITING PARENT_READY
+        "WITH ready AS (SELECT e.id" NATIVE_AWAITING
         " AND e.state='paused' AND (e.lease_until IS NULL OR e.lease_until<=now())"
         " ORDER BY e.updated_at,e.id LIMIT 100 FOR UPDATE OF e SKIP LOCKED)"
         " UPDATE render_executions e SET state='queued',lease_until=NULL,error_message=NULL,"
@@ -232,7 +226,6 @@ bool vr_render_recovery_tick_interruptible(vr_db_pool *database, const char *roo
         " AND e.runtime_engine='rust-v2' AND e.uploaded_asset_id IS NOT NULL" EXECUTION_EXPIRED;
     static const char fail_exhausted[] =
         "WITH exhausted AS (SELECT e.id" NATIVE_AWAITING EXECUTION_EXPIRED
-        " AND t.status::text NOT IN ('canceled','failed')"
         " AND e.uploaded_asset_id IS NULL AND e.attempt>=5"
         " ORDER BY e.updated_at,e.id LIMIT 100 FOR UPDATE OF e SKIP LOCKED)"
         " UPDATE render_executions e SET state='failed',lease_until=NULL,"

@@ -1419,8 +1419,8 @@ impl Scheduler {
         stage: Stage,
     ) -> AppResult<()> {
         let operation_key = format!("vr2:{workflow_id}:{}:{generation}", stage.as_str());
-        // The operation key, not the broker task ID, identifies a business side effect.
-        sqlx::query(
+        // Never advance a cursor on a conflicting key or a suppressed insert.
+        let inserted = sqlx::query(
             "INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine) VALUES($1,$2,$3,$4,$5,$6,'{}'::jsonb,$7,'rust-v2') ON CONFLICT(operation_key) DO NOTHING"
         ).bind(Uuid::new_v4()).bind(workflow_id).bind(task_id)
             .bind(stage.as_str()).bind(generation).bind(operation_key)
@@ -1430,6 +1430,11 @@ impl Scheduler {
                 if manual { 1i32 } else { 4i32 }
             } else {5i32})
             .execute(&mut **tx).await?;
+        if inserted.rows_affected() != 1 {
+            return Err(AppError::Conflict(
+                "successor operation not inserted".into(),
+            ));
+        }
         Ok(())
     }
     pub(crate) async fn event(
@@ -2323,7 +2328,19 @@ impl Scheduler {
                 return Ok(());
             }
             if item.stage == Stage::Publish {
-                let dub: (Uuid,String,Option<Value>)=sqlx::query_as("SELECT id,state,result FROM vr2_jobs WHERE workflow_id=$1 AND stage='dubbing' FOR UPDATE").bind(item.workflow_id).fetch_one(&mut **tx).await?;
+                let dub: (Uuid, String, Option<Value>) = sqlx::query_as(
+                    "SELECT id,state,result FROM vr2_jobs WHERE workflow_id=$1 AND stage='dubbing'
+                    AND task_id=$2 AND generation=$3 AND operation_key=$4 FOR UPDATE",
+                )
+                .bind(item.workflow_id)
+                .bind(item.task_id)
+                .bind(item.generation)
+                .bind(format!(
+                    "vr2:{}:dubbing:{}",
+                    item.workflow_id, item.generation
+                ))
+                .fetch_one(&mut **tx)
+                .await?;
                 let pending = matches!(dub.1.as_str(), "pending" | "running" | "awaiting");
                 let ready = dub.1 == "succeeded"
                     && dub.2.as_ref().is_some_and(|r| r.get("skipped").is_none());
@@ -2350,7 +2367,11 @@ impl Scheduler {
             }
         }
         if let Some(next) = next {
-            Self::insert_job(tx, item.workflow_id, item.task_id, item.generation, next).await?;
+            // Only parallel Publish -> Dubbing reuses an existing operation.
+            // Its exact, still-pending branch is locked above.
+            if !(item.stage == Stage::Publish && next == Stage::Dubbing) {
+                Self::insert_job(tx, item.workflow_id, item.task_id, item.generation, next).await?;
+            }
             sqlx::query("UPDATE vr2_workflows SET current_stage=$1,updated_at=now() WHERE id=$2")
                 .bind(next.as_str())
                 .bind(item.workflow_id)
@@ -2375,6 +2396,33 @@ impl Scheduler {
     pub async fn complete(&self, item: &WorkItem, outcome: StageOutcome) -> AppResult<()> {
         self.transition(item, outcome, true).await
     }
+    /// The task, workflow and operation are locked. An idempotent read does
+    /// not use this check: its cursor has already advanced. Return whether
+    /// this is an independent P2 that may not advance or fail P1.
+    async fn current_render_parent(
+        tx: &mut Transaction<'_, Postgres>,
+        job: Uuid,
+        task: Uuid,
+        flow: Uuid,
+        stage: &str,
+        generation: i32,
+    ) -> AppResult<bool> {
+        sqlx::query_scalar("SELECT w.current_stage<>j.stage FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
+            JOIN tasks t ON t.id=w.task_id AND t.id=j.task_id
+            WHERE j.id=$1 AND j.task_id=$2 AND j.workflow_id=$3 AND j.stage=$4 AND j.generation=$5
+            AND w.generation=j.generation AND w.state='running' AND t.runtime_owner='rust'
+            AND t.stopped_status IS NULL AND t.status NOT IN ('canceled','failed')
+            AND NOT EXISTS(SELECT FROM vr2_workflows n WHERE n.task_id=t.id AND n.generation>w.generation)
+            AND ((NOT (w.configuration ? 'post_publish_p2') AND t.status NOT IN ('publishing','published')
+            AND (w.current_stage=j.stage OR (j.stage='dubbing' AND w.current_stage IN ('render','publish')
+            AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb))))
+            OR (j.stage='dubbing' AND w.current_stage='dubbing' AND t.status='published'
+            AND jsonb_typeof(w.configuration->'post_publish_p2')='string'))")
+            .bind(job).bind(task).bind(flow).bind(stage).bind(generation)
+            .fetch_optional(&mut **tx).await?
+            .ok_or_else(|| AppError::Conflict("stale render operation".into()))
+    }
+
     /// An acknowledged external operation is never assumed to have completed.
     /// A matching callback ticket and idempotent duplicate callback are required.
     pub async fn complete_external(
@@ -2450,6 +2498,17 @@ impl Scheduler {
             max_attempts: 0,
             payload: Value::Null,
         };
+        if matches!(stage, Stage::Render | Stage::Dubbing) {
+            Self::current_render_parent(
+                &mut tx,
+                job_id,
+                task_id,
+                workflow_id,
+                stage.as_str(),
+                item.generation,
+            )
+            .await?;
+        }
         Self::settle_locked(&mut tx, &item, result).await?;
         tx.commit().await?;
         Ok(())
@@ -2462,11 +2521,12 @@ impl Scheduler {
         }
         let mut tx = self.db.pool.begin().await?;
         Self::queue_paused_tx(&mut tx).await?;
-        let peek = sqlx::query("SELECT task_id,workflow_id,stage FROM vr2_jobs WHERE id=$1")
-            .bind(job_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| AppError::NotFound("external stage job missing".into()))?;
+        let peek =
+            sqlx::query("SELECT task_id,workflow_id,stage,generation FROM vr2_jobs WHERE id=$1")
+                .bind(job_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::NotFound("external stage job missing".into()))?;
         let task_id: Uuid = peek.try_get("task_id")?;
         let workflow_id: Uuid = peek.try_get("workflow_id")?;
         if !matches!(
@@ -2514,24 +2574,35 @@ impl Scheduler {
                 "external render no longer awaiting this ticket".into(),
             ));
         }
+        let independent = Self::current_render_parent(
+            &mut tx,
+            job_id,
+            task_id,
+            workflow_id,
+            &peek.try_get::<String, _>("stage")?,
+            peek.try_get("generation")?,
+        )
+        .await?;
         sqlx::query("UPDATE vr2_jobs SET state='failed',last_error=$1,finished_at=now(),updated_at=now() WHERE id=$2")
             .bind(&message).bind(job_id).execute(&mut *tx).await?;
-        sqlx::query(
-            "UPDATE vr2_workflows SET state='failed',last_error=$1,updated_at=now() WHERE id=$2",
-        )
-        .bind(&message)
-        .bind(workflow_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("UPDATE tasks SET status='failed'::task_status,error_code='V2_REMOTE_RENDER_FAILED',error_message=$1,updated_at=now() WHERE id=$2 AND status NOT IN ('canceled'::task_status,'published'::task_status)")
-            .bind(&message).bind(task_id).execute(&mut *tx).await?;
-        Self::record_queue_failure(
-            &mut tx,
-            task_id,
-            &peek.try_get::<String, _>("stage")?,
-            error,
-        )
-        .await?;
+        if !independent {
+            sqlx::query(
+                "UPDATE vr2_workflows SET state='failed',last_error=$1,updated_at=now() WHERE id=$2",
+            )
+            .bind(&message)
+            .bind(workflow_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE tasks SET status='failed'::task_status,error_code='V2_REMOTE_RENDER_FAILED',error_message=$1,updated_at=now() WHERE id=$2 AND status NOT IN ('canceled'::task_status,'published'::task_status)")
+                .bind(&message).bind(task_id).execute(&mut *tx).await?;
+            Self::record_queue_failure(
+                &mut tx,
+                task_id,
+                &peek.try_get::<String, _>("stage")?,
+                error,
+            )
+            .await?;
+        }
         Self::event(
             &mut tx,
             workflow_id,
