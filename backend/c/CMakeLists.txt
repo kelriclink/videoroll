@@ -286,6 +286,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/task_upload.c
         src/services/task_control.c
         src/services/publish_cancel_reconcile.c
+        src/services/vr_workflow.c
         src/http/vr_executor.c
         src/services/outbox_audit.c
         src/app/outbox_adopt.c
@@ -445,6 +446,10 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )
+    add_executable(vr_workflow_test tests/vr_workflow_test.c)
+    target_link_libraries(vr_workflow_test PRIVATE vr_services)
+    target_compile_options(vr_workflow_test PRIVATE -UNDEBUG)
+    add_test(NAME vr_workflow_test COMMAND vr_workflow_test)
     add_executable(vr_executor_test tests/vr_executor_test.c)
     target_link_libraries(vr_executor_test PRIVATE vr_services Threads::Threads)
     target_compile_options(vr_executor_test PRIVATE -UNDEBUG)
