@@ -1,6 +1,7 @@
 #ifndef VR_EXECUTOR_H
 #define VR_EXECUTOR_H
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 
 typedef enum { VR_EXEC_DB, VR_EXEC_FILE, VR_EXEC_EXTERNAL, VR_EXEC_NETWORK, VR_EXEC_READY, VR_EXEC_COUNT } vr_exec_class;
@@ -19,6 +20,8 @@ vr_executor *vr_executor_create(void (*wake)(void *), void *arg);
 vr_exec_ticket *vr_executor_submit(vr_executor *, vr_exec_class, void *(*run)(void *),
                                    void *arg, void (*finish)(void *, bool cancelled));
 void vr_executor_cancel(vr_exec_ticket *);
+/* Executor/PG bridge: borrowed only for the calling worker's read scope. */
+void vr_db_bind_read_cancel(const atomic_bool *flag);
 void vr_executor_complete(vr_executor *);
 vr_exec_stats vr_executor_stats(vr_executor *, vr_exec_class);
 /* Before destroying the wake target, then after cancelling its sessions. */

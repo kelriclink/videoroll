@@ -3,6 +3,7 @@
 #include "videoroll/db.h"
 #include "videoroll/error_policy.h"
 #include "videoroll/db_recommend_read.h"
+#include "videoroll/vr_executor.h"
 #include "recommend_read_queries.h"
 
 #include <libpq-fe.h>
@@ -24,6 +25,22 @@
 #define MAX_POOL_CONNECTIONS 128U
 #define RECONNECT_INTERVAL_SECONDS 1
 #define SOCKET_CHECK_INTERVAL_NS 250000000L
+
+static _Thread_local const atomic_bool *read_cancel;
+void vr_db_bind_read_cancel(const atomic_bool *flag) { read_cancel = flag; }
+static bool cancelled(void) { return read_cancel && atomic_load(read_cancel); }
+
+static struct timespec after_ms(long ms) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    t.tv_nsec += ms * 1000000L;
+    t.tv_sec += t.tv_nsec / 1000000000L;
+    t.tv_nsec %= 1000000000L;
+    return t;
+}
+static bool before(struct timespec a, struct timespec b) {
+    return a.tv_sec < b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec < b.tv_nsec);
+}
 
 typedef struct {
     char *sql;
@@ -202,6 +219,11 @@ static bool acquire_connection(vr_db_pool *pool, unsigned int timeout_seconds,
     (void)pthread_mutex_lock(&pool->mutex);
     while (!pool->closing) {
         bool any_leased = false;
+        if (cancelled()) {
+            (void)pthread_mutex_unlock(&pool->mutex);
+            vr_error_set(error, VR_ERROR_QUERY_CANCELED, "database acquire cancelled");
+            return false;
+        }
         for (position = 0U; position < pool->connection_count; ++position) {
             if (!pool->connections[position].leased &&
                 (pool->maintenance_started
@@ -221,10 +243,13 @@ static bool acquire_connection(vr_db_pool *pool, unsigned int timeout_seconds,
             return false;
         }
         ++pool->waiters;
-        wait_result = pthread_cond_timedwait(&pool->available, &pool->mutex, &deadline);
+        struct timespec wake = read_cancel ? after_ms(10) : deadline;
+        if (before(deadline, wake)) wake = deadline;
+        wait_result = pthread_cond_timedwait(&pool->available, &pool->mutex, &wake);
         --pool->waiters;
         if (pool->closing) (void)pthread_cond_broadcast(&pool->available);
         if (wait_result == ETIMEDOUT) {
+            if (before(wake, deadline)) continue;
             break;
         }
         if (wait_result != 0) {
@@ -387,6 +412,77 @@ void vr_db_pool_close(vr_db_pool *pool) {
     free(pool);
 }
 
+/* Only the worker holding the lease touches libpq. Finish the cancel exchange
+ * and drain ReadyForQuery before reuse; never target a later lease. */
+static bool cancel_query(PGconn *c) {
+#ifdef LIBPQ_HAS_ASYNC_CANCEL
+    PGcancelConn *cancel = PQcancelCreate(c);
+    if (!cancel) return false;
+    struct timespec deadline = after_ms(200);
+    bool ok = false;
+    if (PQcancelStart(cancel)) {
+        short events = POLLOUT;
+        while (before(after_ms(0), deadline)) {
+            struct pollfd fd = {.fd = PQcancelSocket(cancel), .events = events};
+            if (fd.fd < 0) break;
+            int n = poll(&fd, 1, 10);
+            if (!n || (n < 0 && errno == EINTR)) continue;
+            if (n < 0) break;
+            PostgresPollingStatusType state = PQcancelPoll(cancel);
+            if (state == PGRES_POLLING_OK) { ok = true; break; }
+            if (state == PGRES_POLLING_FAILED) break;
+            events = state == PGRES_POLLING_READING ? POLLIN : POLLOUT;
+        }
+    }
+    PQcancelFinish(cancel);
+    return ok;
+#else
+    PGcancel *cancel = PQgetCancel(c);
+    if (!cancel) return false;
+    char error[256];
+    bool ok = PQcancel(cancel, error, sizeof(error)) != 0;
+    PQfreeCancel(cancel);
+    return ok;
+#endif
+}
+
+static PGresult *read_reply(PGconn *c, int sent) {
+    if (!sent) return NULL;
+    PGresult *result = NULL;
+    bool cancelling = false;
+    struct timespec deadline = {0};
+    for (;;) {
+        while (PQisBusy(c)) {
+            if (!cancelling && cancelled()) {
+                if (!cancel_query(c)) goto discard;
+                cancelling = true;
+                deadline = after_ms(200);
+            }
+            if (cancelling && !before(after_ms(0), deadline)) goto discard;
+            struct pollfd fd = {.fd = PQsocket(c), .events = POLLIN};
+            if (fd.fd < 0) goto discard;
+            int n = poll(&fd, 1, 10);
+            if (!n || (n < 0 && errno == EINTR)) continue;
+            if (n < 0 || !PQconsumeInput(c)) goto discard;
+        }
+        PGresult *next = PQgetResult(c);
+        if (!next) return result;
+        PQclear(result);
+        result = next;
+    }
+discard:
+    PQclear(result);
+    /* A busy connection is retired by release_connection, never reused. */
+    (void)shutdown(PQsocket(c), SHUT_RDWR);
+    return NULL;
+}
+
+static PGresult *query_params(PGconn *c, const char *sql, int count, const char *const values[]) {
+    if (!read_cancel) return PQexecParams(c, sql, count, NULL, values, NULL, NULL, 0);
+    if (cancelled()) return NULL;
+    return read_reply(c, PQsendQueryParams(c, sql, count, NULL, values, NULL, NULL, 0));
+}
+
 static bool cache_command(PGconn *connection, const char *command) {
     PGresult *r = PQexec(connection, command);
     bool ok = r && PQresultStatus(r) == PGRES_COMMAND_OK;
@@ -422,7 +518,8 @@ static PGresult *execute_read(vr_db_connection *slot, const char *sql, int count
     if (!entry->sql) {
         char *key = strdup(sql);
         if (!key) goto release;
-        r = PQprepare(c, name, sql, count, NULL);
+        r = read_cancel ? read_reply(c, PQsendPrepare(c, name, sql, count, NULL))
+                        : PQprepare(c, name, sql, count, NULL);
         if (!r || PQresultStatus(r) != PGRES_COMMAND_OK) {
             free(key);
             if (!r || PQstatus(c) != CONNECTION_OK) return r;
@@ -434,7 +531,9 @@ static PGresult *execute_read(vr_db_connection *slot, const char *sql, int count
         entry->sql = key;
         entry->parameters = count;
     }
-    r = PQexecPrepared(c, name, count, values, NULL, NULL, 0);
+    if (cancelled()) return NULL;
+    r = read_cancel ? read_reply(c, PQsendQueryPrepared(c, name, count, values, NULL, NULL, 0))
+                    : PQexecPrepared(c, name, count, values, NULL, NULL, 0);
     if (!r) return NULL;
     if (PQresultStatus(r) == PGRES_FATAL_ERROR) {
         const char *state = PQresultErrorField(r, PG_DIAG_SQLSTATE);
@@ -460,7 +559,7 @@ recover:
 release:
     if (in_tx && !cache_command(c, "RELEASE SAVEPOINT vr_read_guard")) return NULL;
 plain:
-    return PQexecParams(c, sql, count, NULL, values, NULL, NULL, 0);
+    return query_params(c, sql, count, values);
 }
 
 static bool execute_query(vr_db_connection *slot, bool prepared, const char *sql,
@@ -469,7 +568,7 @@ static bool execute_query(vr_db_connection *slot, bool prepared, const char *sql
     ExecStatusType status;
     PGresult *query_result = prepared
         ? execute_read(slot, sql, parameter_count, values)
-        : PQexecParams(slot->connection, sql, parameter_count, NULL, values, NULL, NULL, 0);
+        : query_params(slot->connection, sql, parameter_count, values);
     if (query_result == NULL) {
         vr_error_set(error, VR_ERROR_INTERNAL, "PostgreSQL query failed");
         if (error) error->db_fault = VR_DB_FAULT_CONNECTION;
