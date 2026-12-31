@@ -9,13 +9,14 @@ import tempfile
 import uuid
 
 
-database_url = "postgresql://postgres@127.0.0.1:55432/postgres"
+database_url = os.environ.get("VIDEOROLL_TEST_DATABASE_URL", "postgresql://postgres@127.0.0.1:55432/postgres")
 binary = os.environ["VIDEOROLL_C_TEST_BINARY"]
+container = os.environ.get("VIDEOROLL_TEST_PG_CONTAINER", "videoroll-worker-test")
 
 
 def sql(query):
     return subprocess.check_output(
-        ["docker", "exec", "videoroll-worker-test", "psql", "-U", "postgres",
+        ["docker", "exec", container, "psql", "-U", "postgres",
          "-Atq", "-v", "ON_ERROR_STOP=1", "-c", query],
         text=True,
     ).strip()

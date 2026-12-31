@@ -2,6 +2,7 @@
 
 #include "videoroll/render_management.h"
 
+#include "videoroll/artifact_commit.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
 
@@ -150,6 +151,12 @@ static int open_or_make_directory(int parent, const char *name) {
     if (fstat(next, &status) != 0 || !S_ISDIR(status.st_mode)) {
         (void)close(next);
         errno = ENOTDIR;
+        return -1;
+    }
+    if (!vr_artifact_sync(parent)) {
+        cause = errno;
+        (void)close(next);
+        errno = cause;
         return -1;
     }
     return next;
@@ -745,7 +752,6 @@ int vr_worker_output_upload_finish(vr_worker_output_upload *upload,
     vr_error error;
     char size_text[32];
     int status = 500;
-    bool renamed = false;
     unsigned int final_digest_length = 0U;
     upload_set_detail(detail, DETAIL_INTERNAL);
     if (response != NULL) *response = NULL;
@@ -767,8 +773,10 @@ int vr_worker_output_upload_finish(vr_worker_output_upload *upload,
         upload_set_detail(detail, "invalid input: zero-byte render output invalid");
         return 400;
     }
-    if (fsync(upload->file_fd) != 0 || close(upload->file_fd) != 0) goto done;
+    if (!vr_artifact_sync(upload->file_fd)) goto done;
+    const int file_fd = upload->file_fd;
     upload->file_fd = -1;
+    if (close(file_fd) != 0) goto done;
     if (EVP_DigestFinal_ex(upload->digest, upload->final_digest,
                            &final_digest_length) != 1 || final_digest_length != 32U)
         goto done;
@@ -866,7 +874,7 @@ int vr_worker_output_upload_finish(vr_worker_output_upload *upload,
     if (renameat(upload->directory_fd, upload->temp_name,
                  upload->directory_fd, upload->dest_name) != 0) goto done;
     upload->temp_exists = false;
-    renamed = true;
+    if (!vr_artifact_sync(upload->directory_fd)) goto done;
     if (!vr_db_transaction_query(transaction,
             "INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role) "
             "VALUES($1,'workflow',$2::uuid,$3) ON CONFLICT DO NOTHING", 3,
@@ -889,11 +897,12 @@ int vr_worker_output_upload_finish(vr_worker_output_upload *upload,
             (const char *const[]){asset_id, upload->execution_id}, &row, &error)) goto done;
     vr_db_result_free(row);
     row = NULL;
-    if (!vr_db_transaction_commit(transaction, &error)) {
-        transaction = NULL;
+    if (vr_artifact_commit(&transaction, asset_id, upload->storage_key, &error) !=
+        VR_ARTIFACT_COMMITTED) {
+        /* This final path is shared by retries for the same execution. Never
+         * unlink it after releasing the DB row lock. */
         goto done;
     }
-    transaction = NULL;
     if (!vr_db_query_params(upload->db,
             "SELECT jsonb_build_object('id',id,'task_id',task_id,'kind',kind::text,"
             "'storage_key',storage_key,'sha256',sha256,'size_bytes',size_bytes,"
@@ -914,7 +923,6 @@ done:
     if (transaction != NULL) vr_db_transaction_rollback(transaction);
     vr_db_result_free(row);
     if (status != 200 && *detail == NULL) upload_set_detail(detail, DETAIL_INTERNAL);
-    if (status == 500 && renamed) upload_set_detail(detail, DETAIL_INTERNAL);
     return status;
 }
 

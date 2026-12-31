@@ -181,8 +181,8 @@ static bool random_uuid_text(char output[37], vr_error *error) {
     return true;
 }
 
-static int open_metadata_parent(const char *storage_root, const char *storage_key,
-                                char leaf[256], vr_error *error) {
+static int open_asset_parent(const char *storage_root, const char *storage_key,
+                             mode_t mode, char leaf[256], vr_error *error) {
     char path[VR_STORAGE_KEY_LIMIT + 1U];
     size_t length;
     size_t cursor = 0U;
@@ -207,7 +207,7 @@ static int open_metadata_parent(const char *storage_root, const char *storage_ke
             size_t leaf_length = end - cursor;
             if (leaf_length >= 256U) {
                 close(directory);
-                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "metadata filename is too long");
+                vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "asset filename is too long");
                 return -1;
             }
             memcpy(leaf, path + cursor, leaf_length);
@@ -218,9 +218,9 @@ static int open_metadata_parent(const char *storage_root, const char *storage_ke
         next = openat(directory, path + cursor,
                       O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (next < 0 && errno == ENOENT) {
-            if (mkdirat(directory, path + cursor, 0700) != 0 && errno != EEXIST) {
+            if (mkdirat(directory, path + cursor, mode) != 0 && errno != EEXIST) {
                 close(directory);
-                vr_error_set(error, VR_ERROR_INTERNAL, "unable to create metadata directory");
+                vr_error_set(error, VR_ERROR_INTERNAL, "unable to create asset directory");
                 return -1;
             }
             next = openat(directory, path + cursor,
@@ -236,7 +236,13 @@ static int open_metadata_parent(const char *storage_root, const char *storage_ke
             close(directory);
             vr_error_set(error, symlink ? VR_ERROR_INVALID_ARGUMENT : VR_ERROR_INTERNAL,
                          symlink ? "symbolic link in storage path" :
-                                   "metadata directory is unavailable");
+                                    "asset directory is unavailable");
+            return -1;
+        }
+        if (!vr_artifact_sync(directory)) {
+            vr_error_set_io(error, VR_ERROR_INTERNAL, errno, "unable to sync asset directory");
+            close(next);
+            close(directory);
             return -1;
         }
         close(directory);
@@ -271,7 +277,7 @@ static bool write_metadata_file(int parent, const char *leaf,
             goto done;
         }
     }
-    if (fsync(descriptor) != 0 || fsync(parent) != 0) {
+    if (!vr_artifact_sync(descriptor) || !vr_artifact_sync(parent)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to sync metadata asset file");
         goto done;
     }
@@ -668,20 +674,21 @@ static bool downloaded_info_command(vr_db_transaction *tx,const char *sql,int co
 }
 
 
-/* Prepared cover owns its private temporary file and any uncommitted final
- * link. A duplicate SHA or aborted raw transaction must not leak a cover. */
+/* Prepared cover owns its private temporary file and its final link until
+ * COMMIT succeeds or becomes unknown. A confirmed abort removes the link. */
 struct vr_youtube_downloaded_cover {
     char *directory,*input,*output;
     int parent;
-    char key[VR_STORAGE_KEY_LIMIT+1U],sha[65],bytes[32];
-    bool linked,keep;
+    char key[VR_STORAGE_KEY_LIMIT+1U],sha[65],bytes[32],asset_id[37];
+    bool linked;
+    vr_artifact_commit_outcome outcome;
     dev_t dev;
     ino_t inode;
 };
 
 void vr_youtube_downloaded_cover_free(vr_youtube_downloaded_cover *cover) {
     if (!cover) return;
-    if (cover->linked && !cover->keep && cover->parent>=0) {
+    if (cover->linked && cover->outcome==VR_ARTIFACT_ABORTED && cover->parent>=0) {
         struct stat s;
         const char *name=strrchr(cover->key,'/')+1;
         if (fstatat(cover->parent,name,&s,AT_SYMLINK_NOFOLLOW)==0 &&
@@ -896,7 +903,8 @@ vr_youtube_downloaded_cover *vr_youtube_downloaded_cover_prepare(vr_db_pool *db,
     close(fd);
     unsigned char nonce[6];
     char hex[13];
-    if (!okay || !vr_crypto_random_bytes(nonce,sizeof(nonce))) goto failed;
+    if (!okay || !vr_crypto_random_bytes(nonce,sizeof(nonce)) ||
+        !random_uuid_text(cover->asset_id,&error)) goto failed;
     bytes_to_hex(nonce,sizeof(nonce),hex);
     cover->dev=s.st_dev;cover->inode=s.st_ino;
     (void)snprintf(cover->bytes,sizeof(cover->bytes),"%" PRIu64,size);
@@ -921,18 +929,10 @@ bool vr_youtube_downloaded_cover_persist(vr_db_transaction *tx,const char *root,
     bool exists=value && !strcmp(value,"t");
     vr_db_result_free(row);
     if (exists) return true;
-    char parent[64];
-    (void)snprintf(parent,sizeof(parent),"final/%s",task);
+    char leaf[256];
     vr_error optional;
     vr_error_clear(&optional);
-    if (!vr_storage_create_directories(root,parent,0755U,&optional)) return true;
-    int base=open(root,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-    if (base<0) return true;
-    int final=openat(base,"final",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
-    close(base);
-    if (final<0) return true;
-    cover->parent=openat(final,task,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
-    close(final);
+    cover->parent=open_asset_parent(root,cover->key,0755,leaf,&optional);
     if (cover->parent<0) return true;
     int fd=open(cover->output,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
     if (fd<0) return true;
@@ -943,10 +943,14 @@ bool vr_youtube_downloaded_cover_persist(vr_db_transaction *tx,const char *root,
     bool valid=fstat(fd,&s)==0 && s.st_dev==cover->dev && s.st_ino==cover->inode &&
                vr_storage_fd_sha256(fd,hash,&size,&optional);
     (void)snprintf(size_text,sizeof(size_text),"%" PRIu64,size);
-    if (valid && !strcmp(hash,cover->sha) && !strcmp(size_text,cover->bytes))
-        cover->linked=linkat(AT_FDCWD,path,cover->parent,strrchr(cover->key,'/')+1,AT_SYMLINK_FOLLOW)==0;
+    if (valid && !strcmp(hash,cover->sha) && !strcmp(size_text,cover->bytes) && vr_artifact_sync(fd))
+        cover->linked=linkat(AT_FDCWD,path,cover->parent,leaf,AT_SYMLINK_FOLLOW)==0;
     close(fd);
     if (!cover->linked) return true;
+    if (!vr_artifact_sync(cover->parent)) {
+        vr_error_set_io(error,VR_ERROR_INTERNAL,errno,"unable to sync downloaded cover directory");
+        return false;
+    }
     return downloaded_info_command(tx,
         "INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)"
         " VALUES($1,$2,$3::bigint,'live',now()+interval '2 days')",
@@ -957,11 +961,14 @@ bool vr_youtube_downloaded_cover_persist(vr_db_transaction *tx,const char *root,
         2,(const char *const[]){cover->key,task},error) &&
         downloaded_info_command(tx,
         "INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes)"
-        " VALUES(gen_random_uuid(),$1::uuid,'cover_image'::asset_kind,$2,$3,$4::bigint)",
-        4,(const char *const[]){task,cover->key,cover->sha,cover->bytes},error);
+         " VALUES($1::uuid,$2::uuid,'cover_image'::asset_kind,$3,$4,$5::bigint)",
+         5,(const char *const[]){cover->asset_id,task,cover->key,cover->sha,cover->bytes},error);
 }
-void vr_youtube_downloaded_cover_committed(vr_youtube_downloaded_cover *cover) {
-    if (cover && cover->linked) cover->keep=true;
+vr_artifact_commit_outcome vr_youtube_downloaded_cover_commit(
+        vr_db_transaction **tx,vr_youtube_downloaded_cover *cover,vr_error *error) {
+    if (!cover || !cover->linked) return vr_artifact_commit(tx,NULL,NULL,error);
+    cover->outcome=vr_artifact_commit(tx,cover->asset_id,cover->key,error);
+    return cover->outcome;
 }
 
 
@@ -1207,7 +1214,7 @@ int vr_task_youtube_metadata_fetch(vr_db_pool *database, const vr_config *config
     size_t title_length = 0U;
     int parent = -1;
     bool file_written = false;
-    bool committed = false;
+    vr_artifact_commit_outcome outcome = VR_ARTIFACT_ABORTED;
     bool found = false;
     bool time_bounded = false;
     bool succeeded = false;
@@ -1317,7 +1324,7 @@ int vr_task_youtube_metadata_fetch(vr_db_pool *database, const vr_config *config
         vr_error_set(error, VR_ERROR_INTERNAL, "metadata storage key is too long");
         goto done;
     }
-    parent = open_metadata_parent(config->storage_root, storage_key, leaf, error);
+    parent = open_asset_parent(config->storage_root, storage_key, 0700, leaf, error);
     if (parent < 0) goto done;
     if (!write_metadata_file(parent, leaf, serialized, serialized_length, error)) goto done;
     file_written = true;
@@ -1364,12 +1371,8 @@ int vr_task_youtube_metadata_fetch(vr_db_pool *database, const vr_config *config
             2U * 1024U * 1024U, &asset, error) || !vr_json_root_is_object(asset)) goto done;
     vr_db_result_free(row);
     row = NULL;
-    if (!vr_db_transaction_commit(transaction, error)) {
-        transaction = NULL;
-        goto done;
-    }
-    transaction = NULL;
-    committed = true;
+    outcome = vr_artifact_commit(&transaction, asset_id, storage_key, error);
+    if (outcome != VR_ARTIFACT_COMMITTED) goto done;
     if (!metadata_action_response(view, asset, response, error)) goto done;
     status = 200;
     succeeded = true;
@@ -1377,7 +1380,7 @@ done:
     vr_db_result_free(task);
     vr_db_result_free(row);
     if (transaction != NULL) vr_db_transaction_rollback(transaction);
-    if (file_written && !committed && parent >= 0) (void)unlinkat(parent, leaf, 0);
+    if (file_written && outcome == VR_ARTIFACT_ABORTED && parent >= 0) (void)unlinkat(parent, leaf, 0);
     if (parent >= 0) close(parent);
     vr_json_document_free(metadata);
     vr_json_document_free(view);

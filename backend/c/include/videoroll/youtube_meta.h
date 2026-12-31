@@ -1,6 +1,7 @@
 #ifndef VIDEOROLL_YOUTUBE_META_H
 #define VIDEOROLL_YOUTUBE_META_H
 
+#include "videoroll/artifact_commit.h"
 #include "videoroll/config.h"
 #include "videoroll/db.h"
 #include "videoroll/download_runtime.h"
@@ -33,7 +34,8 @@ vr_youtube_downloaded_cover *vr_youtube_downloaded_cover_prepare(vr_db_pool *db,
         const char *task,const vr_youtube_downloaded_info *info,const vr_download_job_lease *lease,bool *suspended);
 bool vr_youtube_downloaded_cover_persist(vr_db_transaction *tx,const char *root,const char *task,
         vr_youtube_downloaded_cover *cover,vr_error *error);
-void vr_youtube_downloaded_cover_committed(vr_youtube_downloaded_cover *cover);
+vr_artifact_commit_outcome vr_youtube_downloaded_cover_commit(
+        vr_db_transaction **tx,vr_youtube_downloaded_cover *cover,vr_error *error);
 void vr_youtube_downloaded_cover_free(vr_youtube_downloaded_cover *cover);
 
 #endif

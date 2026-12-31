@@ -15,6 +15,8 @@ storage_root = Path(os.environ["VIDEOROLL_V2_STORAGE_ROOT"])
 storage_root.mkdir(parents=True, exist_ok=True)
 fixture_root = Path("/dev/shm/videoroll-task-upload-test")
 fixture_root.mkdir(parents=True, exist_ok=True)
+container = os.environ.get("VIDEOROLL_TEST_PG_CONTAINER", "videoroll-worker-test")
+base_url = os.environ.get("VIDEOROLL_TEST_API_URL", "http://127.0.0.1:18080")
 
 
 def sql(statement):
@@ -22,7 +24,7 @@ def sql(statement):
         [
             "docker",
             "exec",
-            "videoroll-worker-test",
+            container,
             "psql",
             "-U",
             "postgres",
@@ -53,7 +55,7 @@ def multipart(filename, body, field="file"):
 def upload(task_id, suffix, filename, body, expected):
     boundary, wire = multipart(filename, body)
     request = urllib.request.Request(
-        f"http://127.0.0.1:18080/api/v1/tasks/{task_id}/upload/{suffix}",
+        f"{base_url}/api/v1/tasks/{task_id}/upload/{suffix}",
         data=wire,
         headers={
             "Authorization": "Bearer " + token,
@@ -161,7 +163,7 @@ try:
     assert wrong_extension["detail"] == "invalid input: unsupported local video extension"
     wrong_field_boundary, wrong_field_body = multipart("clip.mp4", video_bytes, "other")
     wrong_field_request = urllib.request.Request(
-        f"http://127.0.0.1:18080/api/v1/tasks/{local_task}/upload/video",
+        f"{base_url}/api/v1/tasks/{local_task}/upload/video",
         data=wrong_field_body,
         headers={
             "Authorization": "Bearer " + token,

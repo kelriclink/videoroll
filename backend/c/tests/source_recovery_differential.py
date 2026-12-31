@@ -84,11 +84,12 @@ def request(port, path, method="GET"):
         return response.status, json.load(response)
 
 
-def start(binary, root, db):
+def start(binary, root, db, *, extra_env=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = dict(env_for(root, db), VIDEOROLL_V2_BIND=f"127.0.0.1:{port}")
+    env.update(extra_env or {})
     log = (root / (binary.name + ".log")).open("wb")
     proc = subprocess.Popen([str(binary), "api"], env=env, stdout=log, stderr=log)
     for _ in range(100):
