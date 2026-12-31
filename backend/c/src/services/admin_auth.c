@@ -116,6 +116,10 @@ static void make_throttled_reply(vr_admin_auth_reply *reply, unsigned int retry_
     (void)snprintf(reply->retry_after, sizeof(reply->retry_after), "%u", retry_after);
 }
 
+static void make_limiter_unavailable_reply(vr_admin_auth_reply *reply) {
+    make_reply(reply, 503U, "authentication rate limiter unavailable");
+}
+
 static bool transaction_query(vr_db_transaction *transaction, const char *sql,
                               int parameter_count, const char *const parameters[],
                               vr_db_result **result, vr_error *error) {
@@ -582,7 +586,7 @@ static bool begin_or_reply(vr_db_pool *database, vr_auth_endpoint endpoint,
     if (reserve_attempt(database, endpoint, source_ip, attempt, error)) {
         if (attempt->attempts > VR_ADMIN_MAX_FAILED_ATTEMPTS) {
             if (!record_failure(database, attempt, "rate_limited", error)) {
-                make_reply(reply, 500U, "internal server error");
+                make_limiter_unavailable_reply(reply);
                 return true;
             }
             make_throttled_reply(reply, attempt->retry_after);
@@ -591,7 +595,7 @@ static bool begin_or_reply(vr_db_pool *database, vr_auth_endpoint endpoint,
         return false;
     }
     (void)record_limiter_unavailable(database, endpoint, source_ip);
-    make_reply(reply, 503U, "authentication rate limiter unavailable");
+    make_limiter_unavailable_reply(reply);
     return true;
 }
 
@@ -627,7 +631,8 @@ bool vr_admin_login(vr_db_pool *database, const vr_config *config,
     }
     if (stored[0] == '\0') {
         if (!record_failure(database, &attempt, "password_not_set", error)) {
-            return false;
+            make_limiter_unavailable_reply(reply);
+            return true;
         }
         if (attempt.attempts >= VR_ADMIN_MAX_FAILED_ATTEMPTS) {
             make_throttled_reply(reply, attempt.retry_after);
@@ -640,14 +645,20 @@ bool vr_admin_login(vr_db_pool *database, const vr_config *config,
     if (password_length <= VR_ADMIN_PASSWORD_MAX_BYTES &&
         vr_auth_password_hash_verify(password, password_length, stored)) {
         if (!vr_db_transaction_begin(database, &transaction, error)) {
-            return false;
+            vr_crypto_clear(stored, sizeof(stored));
+            make_limiter_unavailable_reply(reply);
+            return true;
         }
         if (!commit_success(transaction, &attempt, error)) {
             vr_db_transaction_rollback(transaction);
-            return false;
+            vr_crypto_clear(stored, sizeof(stored));
+            make_limiter_unavailable_reply(reply);
+            return true;
         }
         if (!vr_db_transaction_commit(transaction, error)) {
-            return false;
+            vr_crypto_clear(stored, sizeof(stored));
+            make_limiter_unavailable_reply(reply);
+            return true;
         }
         transaction = NULL;
         if (!mint_cookie(secret, stored, cookie)) {
@@ -674,7 +685,9 @@ bool vr_admin_login(vr_db_pool *database, const vr_config *config,
         return true;
     }
     if (!record_failure(database, &attempt, "invalid_password", error)) {
-        return false;
+        vr_crypto_clear(stored, sizeof(stored));
+        make_limiter_unavailable_reply(reply);
+        return true;
     }
     if (attempt.attempts >= VR_ADMIN_MAX_FAILED_ATTEMPTS) {
         make_throttled_reply(reply, attempt.retry_after);
@@ -726,7 +739,8 @@ bool vr_admin_setup(vr_db_pool *database, const vr_config *config,
     }
     if (config->bootstrap_secret == NULL || config->bootstrap_secret[0] == '\0') {
         if (!record_failure(database, &attempt, "bootstrap_unavailable", error)) {
-            return false;
+            make_limiter_unavailable_reply(reply);
+            return true;
         }
         if (attempt.attempts >= VR_ADMIN_MAX_FAILED_ATTEMPTS) {
             make_throttled_reply(reply, attempt.retry_after);
@@ -741,7 +755,8 @@ bool vr_admin_setup(vr_db_pool *database, const vr_config *config,
             (const unsigned char *)(bootstrap_secret == NULL ? "" : bootstrap_secret),
             bootstrap_secret_length)) {
         if (!record_failure(database, &attempt, "invalid_bootstrap_secret", error)) {
-            return false;
+            make_limiter_unavailable_reply(reply);
+            return true;
         }
         if (attempt.attempts >= VR_ADMIN_MAX_FAILED_ATTEMPTS) {
             make_throttled_reply(reply, attempt.retry_after);
@@ -752,7 +767,8 @@ bool vr_admin_setup(vr_db_pool *database, const vr_config *config,
     }
     if (!encode_password(password, password_length, encoded)) {
         if (!record_failure(database, &attempt, "invalid_password", error)) {
-            return false;
+            make_limiter_unavailable_reply(reply);
+            return true;
         }
         if (attempt.attempts >= VR_ADMIN_MAX_FAILED_ATTEMPTS) {
             make_throttled_reply(reply, attempt.retry_after);
@@ -785,7 +801,8 @@ bool vr_admin_setup(vr_db_pool *database, const vr_config *config,
         transaction = NULL;
         if (!record_failure(database, &attempt, "password_already_set", error)) {
             vr_crypto_clear(encoded, sizeof(encoded));
-            return false;
+            make_limiter_unavailable_reply(reply);
+            return true;
         }
         vr_crypto_clear(encoded, sizeof(encoded));
         if (attempt.attempts >= VR_ADMIN_MAX_FAILED_ATTEMPTS) {
@@ -796,9 +813,14 @@ bool vr_admin_setup(vr_db_pool *database, const vr_config *config,
         return true;
     }
     parameters[0] = encoded;
-    if (!execute_transaction(transaction, update_setting, 1, parameters, error) ||
-        !record_success(transaction, &attempt, error)) {
+    if (!execute_transaction(transaction, update_setting, 1, parameters, error)) {
         goto cleanup;
+    }
+    if (!record_success(transaction, &attempt, error)) {
+        vr_db_transaction_rollback(transaction);
+        vr_crypto_clear(encoded, sizeof(encoded));
+        make_limiter_unavailable_reply(reply);
+        return true;
     }
     if (!vr_db_transaction_commit(transaction, error)) {
         transaction = NULL;

@@ -14,6 +14,81 @@ static const char *env_nonempty(const char *name) {
     return value != NULL && value[0] != '\0' ? value : NULL;
 }
 
+static bool load_database_url(vr_config *config, vr_error *error) {
+    static const char scheme[] = "postgresql://";
+    static const char *const aliases[] = {
+        "postgresql+psycopg://", "postgresql+psycopg2://",
+        "postgresql+asyncpg://",
+    };
+    const char *raw = env_nonempty("DATABASE_URL");
+    if (raw == NULL) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION, "DATABASE_URL is required");
+        return false;
+    }
+    for (size_t i = 0U; i < sizeof(aliases) / sizeof(aliases[0]); ++i) {
+        const size_t alias_length = strlen(aliases[i]);
+        if (strncmp(raw, aliases[i], alias_length) != 0) continue;
+        const char *suffix = raw + alias_length;
+        const size_t suffix_length = strlen(suffix);
+        if (suffix_length > sizeof(config->normalized_database_url) - sizeof(scheme)) {
+            vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                         "legacy DATABASE_URL is too long; configure a native PostgreSQL DSN");
+            return false;
+        }
+        /* Do not decode or reconstruct the authority, socket path or query. */
+        memcpy(config->normalized_database_url, scheme, sizeof(scheme) - 1U);
+        memcpy(config->normalized_database_url + sizeof(scheme) - 1U, suffix, suffix_length + 1U);
+        raw = config->normalized_database_url;
+        break;
+    }
+    config->database_url = raw;
+    return true;
+}
+
+/* Rust str::trim uses Unicode White_Space irrespective of the host locale. */
+static size_t unicode_space_width(const char *p) {
+    const unsigned char *s = (const unsigned char *)p;
+    if (s[0] == ' ' || (s[0] >= '\t' && s[0] <= '\r')) return 1U;
+    if (s[0] == 0xC2U && (s[1] == 0x85U || s[1] == 0xA0U)) return 2U;
+    if (!s[0] || !s[1] || !s[2]) return 0U;
+    if ((s[0] == 0xE1U && s[1] == 0x9AU && s[2] == 0x80U) ||
+        (s[0] == 0xE2U && s[1] == 0x80U &&
+            ((s[2] >= 0x80U && s[2] <= 0x8AU) || s[2] == 0xA8U ||
+             s[2] == 0xA9U || s[2] == 0xAFU)) ||
+        (s[0] == 0xE2U && s[1] == 0x81U && s[2] == 0x9FU) ||
+        (s[0] == 0xE3U && s[1] == 0x80U && s[2] == 0x80U)) return 3U;
+    return 0U;
+}
+
+static bool load_youtube_cookie_file(vr_config *config, vr_error *error) {
+    const char *start = getenv("YOUTUBE_COOKIE_FILE");
+    if (!start) return true;
+    size_t width;
+    while ((width = unicode_space_width(start)) != 0U) start += width;
+    if (!*start) return true;
+    const char *end = start + strlen(start);
+    const char *original_end = end;
+    while (end > start) {
+        const char *last = end - 1;
+        while (last > start && ((unsigned char)*last & 0xC0U) == 0x80U) --last;
+        if (unicode_space_width(last) != (size_t)(end - last)) break;
+        end = last;
+    }
+    if (end == original_end) {
+        config->youtube_cookie_file = start;
+        return true;
+    }
+    const size_t length = (size_t)(end - start);
+    if (length >= sizeof(config->normalized_youtube_cookie_file)) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION, "YOUTUBE_COOKIE_FILE path is too long");
+        return false;
+    }
+    memcpy(config->normalized_youtube_cookie_file, start, length);
+    config->normalized_youtube_cookie_file[length] = '\0';
+    config->youtube_cookie_file = config->normalized_youtube_cookie_file;
+    return true;
+}
+
 static const char *env_nonempty_trimmed(const char *name) {
     const char *value = getenv(name);
     const char *cursor;
@@ -191,11 +266,11 @@ bool vr_config_load_desktop_authorizer(vr_config *config, vr_error *error) {
         return false;
     }
     memset(config, 0, sizeof(*config));
-    config->database_url = env_nonempty("DATABASE_URL");
+    if (!load_database_url(config, error)) return false;
     config->legacy_internal_secret = env_nonempty("INTERNAL_API_SECRET");
-    if (!config->database_url || !config->legacy_internal_secret) {
+    if (!config->legacy_internal_secret) {
         vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
-            "desktop authorizer requires DATABASE_URL and INTERNAL_API_SECRET");
+            "desktop authorizer requires INTERNAL_API_SECRET");
         return false;
     }
     config->http_socket_path = env_nonempty("VIDEOROLL_C_DESKTOP_AUTH_SOCKET");
@@ -248,8 +323,7 @@ bool vr_config_load_egress(vr_config *config, vr_error *error) {
 bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
     if(!config){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"config output must not be NULL");return false;}
     memset(config,0,sizeof(*config));
-    config->database_url=env_nonempty("DATABASE_URL");
-    if(!config->database_url){vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"DATABASE_URL is required");return false;}
+    if(!load_database_url(config,error))return false;
     config->legacy_internal_secret=env_nonempty("INTERNAL_API_SECRET");
     if(!vr_config_validate_internal_service(config,error))return false;
     /* Login cancellation is a local inbox transition, independent of browser execution.
@@ -336,11 +410,7 @@ bool vr_config_load(vr_config *config, vr_error *error) {
     memset(config, 0, sizeof(*config));
     vr_error_clear(error);
 
-    config->database_url = getenv("DATABASE_URL");
-    if (config->database_url == NULL) {
-        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION, "DATABASE_URL is required");
-        return false;
-    }
+    if (!load_database_url(config, error)) return false;
     config->storage_root = getenv("VIDEOROLL_V2_STORAGE_ROOT");
     if (config->storage_root == NULL) {
         vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
@@ -373,12 +443,12 @@ bool vr_config_load(vr_config *config, vr_error *error) {
     config->download_binary = getenv("VIDEOROLL_V2_YT_DLP");
     if (config->download_binary == NULL) config->download_binary = "yt-dlp";
     config->youtube_proxy = getenv("YOUTUBE_PROXY");
-    config->youtube_cookie_file = env_nonempty_trimmed("YOUTUBE_COOKIE_FILE");
-    config->ffmpeg_binary = env_nonempty("VIDEOROLL_V2_FFMPEG");
+    if (!load_youtube_cookie_file(config, error)) return false;
+    config->ffmpeg_binary = getenv("VIDEOROLL_V2_FFMPEG");
     if (config->ffmpeg_binary == NULL) {
-        config->ffmpeg_binary = env_nonempty("FFMPEG_PATH");
+        config->ffmpeg_binary = getenv("FFMPEG_PATH");
     }
-    if (config->ffmpeg_binary == NULL) {
+    if (config->ffmpeg_binary == NULL || config->ffmpeg_binary[0] == '\0') {
         config->ffmpeg_binary = "ffmpeg";
     }
     config->ffprobe_binary = getenv("VIDEOROLL_V2_FFPROBE");
@@ -470,15 +540,17 @@ typedef struct {
 static string_span trimmed_secret(const char *secret) {
     string_span span = {secret, 0U};
     const char *end;
+    size_t width;
     if (secret == NULL) {
         return span;
     }
-    while (*span.data != '\0' && isspace((unsigned char)*span.data) != 0) {
-        ++span.data;
-    }
+    while ((width = unicode_space_width(span.data)) != 0U) span.data += width;
     end = span.data + strlen(span.data);
-    while (end > span.data && isspace((unsigned char)end[-1]) != 0) {
-        --end;
+    while (end > span.data) {
+        const char *last = end - 1;
+        while (last > span.data && ((unsigned char)*last & 0xC0U) == 0x80U) --last;
+        if (unicode_space_width(last) != (size_t)(end - last)) break;
+        end = last;
     }
     span.length = (size_t)(end - span.data);
     return span;

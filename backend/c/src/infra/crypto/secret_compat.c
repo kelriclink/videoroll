@@ -123,11 +123,12 @@ static bool decode_urlsafe(const char *input, size_t input_length,
         --data_length;
         ++padding;
     }
+    /* Preserve the deployed C reader's unpadded compatibility. Rust's
+     * canonical URL_SAFE requires padding; both authenticate the same bytes. */
     if (padding > 2U || (padding != 0U && input_length % 4U != 0U) ||
         (padding == 1U && data_length % 4U != 3U) ||
-        (padding == 2U && data_length % 4U != 2U) || data_length % 4U == 1U ||
-        data_length > (SIZE_MAX / 3U) * 4U) return false;
-    capacity = ((data_length + 3U) / 4U) * 3U;
+        (padding == 2U && data_length % 4U != 2U) || data_length % 4U == 1U) return false;
+    capacity = (data_length / 4U + (data_length % 4U != 0U)) * 3U;
     decoded = malloc(capacity == 0U ? 1U : capacity);
     if (decoded == NULL) return false;
     if (!vr_crypto_base64url_decode(input, data_length, decoded, capacity,
@@ -138,6 +139,24 @@ static bool decode_urlsafe(const char *input, size_t input_length,
     *output = decoded;
     *output_length = decoded_length;
     return true;
+}
+
+/* Rust Path equality ignores redundant slashes and interior dot components;
+ * it does not resolve '..' or symlinks. Match its forbidden fallback path. */
+static bool is_root_fallback(const char *path) {
+    const char *const components[] = {"secrets", "fernet.key"};
+    size_t found = 0U;
+    for (const char *p = path; *p;) {
+        if (*p == '/') { ++p; continue; }
+        const size_t length = strcspn(p, "/");
+        if (!(length == 1U && *p == '.')) {
+            if (found >= sizeof(components) / sizeof(components[0]) ||
+                length != strlen(components[found]) || memcmp(p, components[found], length) != 0) return false;
+            ++found;
+        }
+        p += length;
+    }
+    return found == sizeof(components) / sizeof(components[0]);
 }
 
 static bool read_fernet_key(unsigned char output[32], vr_error *error) {
@@ -162,7 +181,7 @@ static bool read_fernet_key(unsigned char output[32], vr_error *error) {
                            data_root[strlen(data_root) - 1U] == '/' ? "" : "/");
         if (written < 0 || (size_t)written >= sizeof(path)) goto done;
     }
-    if (path[0] != '/' || strcmp(path, "/secrets/fernet.key") == 0) goto done;
+    if (path[0] != '/' || is_root_fallback(path)) goto done;
     descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (descriptor < 0 || fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) ||
         status.st_size < 0 || status.st_size > 128 || (status.st_mode & 077U) != 0U ||
@@ -244,6 +263,11 @@ static bool decrypt_fernet(const char *token, size_t token_length,
         (size_t)first + (size_t)last > VR_SECRET_MAX_BYTES) goto done;
     *plain_length = (size_t)first + (size_t)last;
     if (!valid_utf8((const char *)output, *plain_length)) goto done;
+    /* Match Rust's Option<String>: decrypted empty text is no credential. */
+    if (*plain_length == 0U) {
+        succeeded = true;
+        goto done;
+    }
     output[*plain_length] = '\0';
     *plain = (char *)output;
     output = NULL;
@@ -261,6 +285,7 @@ done:
     }
     vr_crypto_clear(key, sizeof(key));
     vr_crypto_clear(tag, sizeof(tag));
+    if (!succeeded) *plain_length = 0U;
     if (!succeeded && error != NULL && error->code == VR_ERROR_NONE) unavailable(error);
     return succeeded;
 }
@@ -280,16 +305,16 @@ bool vr_secret_compat_decode(const char *encoded, size_t encoded_length,
     *plain = NULL;
     *plain_length = 0U;
     vr_error_clear(error);
-    if (encoded_length > VR_SECRET_MAX_ENCODED) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "stored credential is oversized");
-        return false;
-    }
     if (!trim_span(encoded, encoded_length, &span)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "stored credential is not valid UTF-8");
         return false;
     }
     value = encoded + span.start;
     value_length = span.end - span.start;
+    if (value_length > VR_SECRET_MAX_ENCODED) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "stored credential is oversized");
+        return false;
+    }
     if (value_length == 0U) return true;
     if (value_length >= 5U && memcmp(value, "gAAAA", 5U) == 0) {
         return decrypt_fernet(value, value_length, plain, plain_length, error);

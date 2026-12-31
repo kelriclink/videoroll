@@ -134,6 +134,7 @@ bool vr_auth_admin_cookie_valid(const char *internal_api_secret,
                                 const char *password_hash,
                                 const char *cookie_header) {
     char cookie[VR_AUTH_COOKIE_CAPACITY];
+    char message[VR_AUTH_COOKIE_CAPACITY + 24U];
     char cookie_secret[68];
     char signing_input[VR_AUTH_HASH_CAPACITY + 96U];
     unsigned char secret_digest[32];
@@ -147,7 +148,7 @@ bool vr_auth_admin_cookie_valid(const char *internal_api_secret,
     long long expires;
     const time_t now = time(NULL);
     int signing_length;
-    size_t message_length;
+    int message_length;
     bool valid = false;
 
     if (!contains_non_whitespace(internal_api_secret) ||
@@ -164,6 +165,12 @@ bool vr_auth_admin_cookie_valid(const char *internal_api_secret,
     if (second_dot == NULL || second_dot == first_dot + 1 || second_dot[1] == '\0' ||
         strchr(second_dot + 1, '.') != NULL) {
         return false;
+    }
+    const char *digits = first_dot + 1;
+    if (*digits == '+' || *digits == '-') ++digits;
+    if (digits == second_dot) return false;
+    for (const char *p = digits; p < second_dot; ++p) {
+        if (*p < '0' || *p > '9') return false;
     }
     errno = 0;
     expires = strtoll(first_dot + 1, &expires_end, 10);
@@ -194,9 +201,12 @@ bool vr_auth_admin_cookie_valid(const char *internal_api_secret,
                           (size_t)signing_length, signing_key)) {
         goto cleanup;
     }
-    message_length = (size_t)(second_dot - cookie);
-    if (!vr_crypto_hmac_sha256(signing_key, sizeof(signing_key),
-                               (const unsigned char *)cookie, message_length, expected_mac)) {
+    /* Rust parses the expiry and signs its canonical decimal form. */
+    message_length = snprintf(message, sizeof(message), "%.*s.%lld",
+                              (int)(first_dot - cookie), cookie, expires);
+    if (message_length < 0 || (size_t)message_length >= sizeof(message) ||
+        !vr_crypto_hmac_sha256(signing_key, sizeof(signing_key),
+                                (const unsigned char *)message, (size_t)message_length, expected_mac)) {
         goto cleanup;
     }
     valid = vr_crypto_constant_time_equal(expected_mac, received_mac,
@@ -208,6 +218,8 @@ cleanup:
     vr_crypto_clear(expected_mac, sizeof(expected_mac));
     vr_crypto_clear(received_mac, sizeof(received_mac));
     vr_crypto_clear(signing_input, sizeof(signing_input));
+    vr_crypto_clear(message, sizeof(message));
+    vr_crypto_clear(cookie, sizeof(cookie));
     return valid;
 }
 
@@ -256,8 +268,10 @@ bool vr_auth_request_authorized(vr_db_pool *database, const vr_config *config,
         return false;
     }
     vr_error_clear(error);
-    return vr_auth_admin_cookie_valid(config->legacy_internal_secret,
-                                      password_hash, cookie_header);
+    const bool valid = vr_auth_admin_cookie_valid(config->legacy_internal_secret,
+                                                 password_hash, cookie_header);
+    vr_crypto_clear(password_hash, sizeof(password_hash));
+    return valid;
 }
 
 bool vr_auth_internal_service_token(const vr_config *config, char *output,
@@ -295,7 +309,7 @@ bool vr_auth_password_hash_verify(const char *password, size_t password_length,
     char iterations_text[24] = {0};
     char *end = NULL;
     unsigned long iterations;
-    unsigned char salt[128] = {0};
+    unsigned char salt[(VR_AUTH_HASH_CAPACITY / 4U) * 3U] = {0};
     unsigned char expected[32] = {0};
     unsigned char actual[32] = {0};
     size_t salt_length = 0U;
@@ -313,6 +327,8 @@ bool vr_auth_password_hash_verify(const char *password, size_t password_length,
     iterations_length = (size_t)(separator_one - (encoded_hash + sizeof(prefix) - 1U));
     if (iterations_length == 0U || iterations_length >= sizeof(iterations_text)) return false;
     memcpy(iterations_text, encoded_hash + sizeof(prefix) - 1U, iterations_length);
+    const char *digits = iterations_text + (iterations_text[0] == '+');
+    if (*digits == '\0' || strspn(digits, "0123456789") != strlen(digits)) goto done;
     errno = 0;
     iterations = strtoul(iterations_text, &end, 10);
     if (errno != 0 || end == iterations_text || *end != '\0' ||
