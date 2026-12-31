@@ -1,0 +1,14 @@
+.settings-asr fieldset { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
+.settings-asr .asr-grid, .settings-asr .asr-metrics { display: grid; gap: var(--vr-space-3); grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.settings-asr .asr-card { border: 1px solid var(--vr-border); border-radius: var(--vr-radius); background: var(--vr-bg); padding: var(--vr-space-3); }
+.settings-asr .asr-metrics { gap: var(--vr-space-1); grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.settings-asr .asr-metrics .vr-metric { padding: var(--vr-space-2); }
+.settings-asr .asr-metrics strong { font-size: var(--vr-sm); }
+.settings-asr .vr-input { width: 100%; }
+@media (max-width: 1100px) {
+  .settings-asr .asr-grid:has(.asr-metrics) { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 639px) {
+  .settings-asr .asr-grid { grid-template-columns: minmax(0, 1fr); }
+  .settings-asr .asr-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

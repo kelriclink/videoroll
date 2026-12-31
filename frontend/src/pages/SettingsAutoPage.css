@@ -1,0 +1,6 @@
+.settings-auto > fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
+.settings-auto .auto-grid { display: grid; gap: var(--vr-space-3); grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.settings-auto .vr-actions > .vr-field { flex: 1 1 14rem; }
+@media (max-width: 639px) {
+  .settings-auto .auto-grid { grid-template-columns: minmax(0, 1fr); }
+}

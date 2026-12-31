@@ -1,0 +1,7 @@
+.settings-review .vr-stack { gap: var(--vr-space-4); }
+.settings-review textarea { min-height: 12rem; resize: vertical; padding: var(--vr-space-3); }
+.settings-review textarea[name="blocked_words"] {
+  min-height: 10rem;
+  font: var(--vr-xs)/1.5 var(--vr-mono);
+}
+.settings-review .vr-link { text-decoration: underline; }

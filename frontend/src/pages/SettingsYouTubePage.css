@@ -1,0 +1,19 @@
+.youtube-settings fieldset { margin: 0; border: 0; padding: 0; gap: var(--vr-space-5); }
+.youtube-settings .yt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(21rem, 100%), 1fr));
+  gap: var(--vr-space-3);
+}
+.youtube-settings .yt-panel {
+  min-width: 0;
+  padding: var(--vr-space-3);
+  border: 1px solid var(--vr-border);
+  border-radius: var(--vr-radius);
+  background: var(--vr-bg);
+}
+.youtube-settings .yt-panel > * + * { margin-top: var(--vr-space-1); }
+.youtube-settings .vr-chip { color: var(--vr-warning); background: var(--vr-warning-bg); }
+.youtube-settings input[type="number"] { max-width: 12rem; }
+.youtube-settings input:invalid { border-color: var(--vr-danger); }
+.youtube-settings textarea, .youtube-settings pre { font: var(--vr-xs)/1.6 var(--vr-mono); }
+.youtube-settings pre { white-space: pre-wrap; max-height: 18rem; overflow: auto; }

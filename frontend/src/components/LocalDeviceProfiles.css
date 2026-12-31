@@ -1,0 +1,10 @@
+.gpu-profiles fieldset { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
+.gpu-profiles .gpu-grid { display: grid; gap: var(--vr-space-3); grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.gpu-profiles .gpu-device { padding: var(--vr-space-3); border: 1px solid var(--vr-border); border-radius: var(--vr-radius); background: var(--vr-bg); }
+.gpu-profiles label { font-size: var(--vr-xs); }
+@media (max-width: 1100px) {
+  .gpu-profiles fieldset > .gpu-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 480px) {
+  .gpu-profiles .gpu-grid { grid-template-columns: minmax(0, 1fr); }
+}
