@@ -688,6 +688,40 @@ def unsupported_translation(root, audio, env, server):
     print("PASS default OpenAI, Index override and current/legacy RAG stay queued", flush=True)
 
 
+def translation_progress(root, audio, env, server):
+    setting("subtitle.model_providers", {"providers": [{
+        "id": "fixture", "name": "fixture", "api_type": "openai",
+        "base_url": f"http://127.0.0.1:{server.server_port}/v1", "api_key_enc": "dbplain:v1:fixture-key",
+        "max_retries": 1, "models": [{"id": "fixture-model"}],
+    }]})
+    cfg = translation_config("openai", translate_batch_size=1, translate_parallelism=1,
+        translate_enable_summary=False, translate_model_provider_id="fixture", translate_model_id="fixture-model",
+        target_lang="ja", bilingual=False)
+    ids = fixture(root, audio, config=cfg)
+    observed = []
+    targets = dict(zip(MODEL_TARGETS, ["電圧を12ボルトに設定します。", "緑のライトを確認します。",
+                                       "モニターを再起動します。", "画面を待ちます。 "]))
+
+    def observe(body, rows):
+        observed.append(json.loads(sql(f"SELECT json_build_array(s.progress,j.result->'translation_progress') "
+            f"FROM subtitle_jobs s JOIN vr2_jobs j ON s.id=j.id WHERE s.id='{ids[2]}'")))
+        items = [{"i": row["i"], "text": targets[row["source"]]} for row in rows]
+        return 200, {"choices": [{"message": {"content": json.dumps({"items": items}, ensure_ascii=False)}}]}
+
+    server.chat_fixture = observe
+    server.replies[:] = [(200, TRANSLATION_TRANSCRIPT)]
+    try:
+        tick(env, ids, "worked")
+        assert observed == [[60 + 7*i, dict(completed=i, batches=4, translated=i, rows=4, reused=0, parallelism=1)]
+                            for i in range(4)], observed
+        assert sql(f"SELECT progress FROM subtitle_jobs WHERE id='{ids[2]}'") == "100"
+        assert sql(f"SELECT count(*) FROM subtitles WHERE task_id='{ids[0]}' AND language='ja'") == "2"
+    finally:
+        server.chat_fixture = None
+        setting("subtitle.model_providers", {})
+    print("PASS serial batch progress, live translation counters and Japanese tracks", flush=True)
+
+
 def verify_request(request, extended):
     path, bearer, fields = request
     assert path == "/v1/audio/transcriptions" and bearer == "Bearer test-whisper-key", (path, bearer)
@@ -849,6 +883,10 @@ def run(root, db, server):
     assert before == exact({"ids": ids})
     print("PASS render admission rollback, expired lease restart, WAV and checkpoint reuse, read-only replay", flush=True)
     unsupported_translation(root, audio, env, server)
+    translation_audio = root / "translation.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-stream_loop", "-1", "-i", str(audio), "-t", "14",
+                    "-c", "copy", str(translation_audio)], check=True, timeout=15)
+    translation_progress(root, translation_audio, env, server)
 
     if f.RUST.exists():
         youtube_caption_differential(root, audio, env, server)
@@ -867,9 +905,6 @@ def run(root, db, server):
         assert r["render"] == c["render"], (r["render"], c["render"])
         compare_artifacts(root, rust, native, ("segments.json", "subtitle.srt", "subtitle.ass", "work/asr-00000.json"))
         print("PASS real Rust/C subtitle receipt, render admission, SRT/ASS and checkpoint parity", flush=True)
-        translation_audio = root / "translation.mp4"
-        subprocess.run(["ffmpeg", "-v", "error", "-stream_loop", "-1", "-i", str(audio), "-t", "14",
-                        "-c", "copy", str(translation_audio)], check=True, timeout=15)
         translation_differential(root, translation_audio, env, rust_env, server)
         machine_translation_differential(root, translation_audio, env, rust_env, server)
         parallel_translation_differential(root, translation_audio, env, rust_env, server)

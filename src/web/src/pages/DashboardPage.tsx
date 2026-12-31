@@ -6,6 +6,7 @@ import { InlineNotice, Metric, PageHeader, Section, TechnicalDetails } from "../
 import { fetchJson } from "../lib/http";
 import { RealtimeEvent, useRealtimeSubscription } from "../lib/realtime";
 import { presentTaskError } from "../lib/taskPresentation";
+import { subtitleProgress } from "../lib/subtitleProgress";
 import { systemOverview, systemResources, type SystemOverview, type ResourceSnapshot, type OverviewJob } from "../api/renderManagement";
 import type { Asset, Task } from "../lib/types";
 import { ORCHESTRATOR_URL } from "../lib/urls";
@@ -36,6 +37,7 @@ function Meter({label,percent,detail}:{label:string;percent?:number|null;detail:
   </div>;
 }
 function PipelineJob({job}:{job:OverviewJob}) {
+  const subtitleDetail = subtitleProgress(job);
   const r=job.render_progress;
   const d=job.dubbing_progress;
   const progress=job.stage==="render"?r?.progress:job.stage==="subtitle"?job.subtitle_progress:job.stage==="download"?job.download_progress?.progress:job.stage==="publish"?job.publish_progress:d?.progress;
@@ -44,6 +46,7 @@ function PipelineJob({job}:{job:OverviewJob}) {
   return <Link to={"/tasks/"+job.task_id} className="block rounded-lg border border-slate-200 p-3 hover:border-sky-500 dark:border-slate-800 dark:hover:border-sky-700">
     <div className="flex items-start justify-between gap-3"><div className="min-w-0 truncate text-sm font-medium" title={job.title}>{job.title}</div><span className="shrink-0 rounded bg-slate-100 px-2 py-1 text-xs dark:bg-slate-800">{status}</span></div>
     <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-500"><span>{stageLabel(job.stage)}</span><span>{job.asr_assignment?.engine} {job.asr_assignment?.model}</span><span>{d?.stage}</span>{typeof r?.fps==="number"&&r.fps>0?<span>{r.fps.toFixed(1)} FPS</span>:null}{typeof r?.speed==="number"&&r.speed>0?<span>{r.speed.toFixed(2)}×</span>:null}{typeof eta==="number"&&eta>=0?<span>剩余约 {Math.ceil(eta/60)} 分钟</span>:null}{job.stage==="download"&&typeof job.download_progress?.speed==="number"?<span>{formatBytes(job.download_progress.speed)}/s</span>:null}<span>{formatDate(job.updated_at)}</span></div>
+    {subtitleDetail && <div className="mt-2 text-xs text-slate-500">{subtitleDetail}</div>}
     {typeof progress==="number"?<div className="mt-2 flex items-center gap-2"><div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800"><div className="h-full rounded-full bg-sky-500" style={{width:Math.max(0,Math.min(100,progress))+"%"}}/></div><span className="text-xs text-slate-500">{Math.round(progress)}%</span></div>:null}
     {job.error?<div className="mt-1 line-clamp-2 text-xs text-amber-600 dark:text-amber-300">{job.error==="GPU not ready"?"等待 GPU 显存准入（不消耗重试）":job.error}</div>:d?.message?<div className="mt-1 truncate text-xs text-slate-500">{d.message}</div>:null}
   </Link>;

@@ -48,6 +48,7 @@ export type ResourceSnapshot = {
 export type OverviewJob = {
   id:string;task_id:string;title:string;stage:string;original_stage:string;state:string;created_at:string;updated_at:string;started_at?:string|null;error?:string|null;
   external:boolean;subtitle_progress?:number|null;publish_progress?:number|null;download_progress?:{progress?:number|null;speed?:number|null;eta_seconds?:number|null}|null;
+  translation_progress?: {completed:number;batches:number;translated:number;rows:number;reused:number;parallelism:number}|null;
   render_progress?: {progress?:number;fps?:number;speed?:number;eta_seconds?:number|null;operation?:string;observed_at?:string;device_id?:string;backend?:string;codec?:string;encoder?:string;frame?:number;encoded_seconds?:number;duration_seconds?:number}|null;
   dubbing_progress?: {progress?:number;stage?:string;message?:string}|null;
   asr_assignment?: {engine?:string;model?:string}|null;
@@ -92,4 +93,3 @@ export const renderManagementApi = {
   requeueExecution: (id: string, reason = "管理员重新排队") =>
     fetchJson<RenderExecution>(orchestratorUrl(`/render-management/executions/${id}/requeue`), { method: "POST", ...json({ reason }) }),
 };
-
