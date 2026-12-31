@@ -1,4 +1,6 @@
+import { useEffect } from "react";
 import { RenderMetrics } from "../../RenderMetrics";
+import { TaskSchedulingPanel } from "./TaskSchedulingPanel";
 import type { TaskDetailController } from "../useTaskDetailController";
 import { Button } from "../../../components/ui";
 import StatusBadge from "../../../components/StatusBadge";
@@ -34,6 +36,7 @@ export function TaskDetailOverview({ controller }: { controller: TaskDetailContr
   const {
     setActiveTab,
     task,
+    refreshRealtimeSnapshot,
     assets,
     busy,
     finalAssets,
@@ -45,6 +48,15 @@ export function TaskDetailOverview({ controller }: { controller: TaskDetailContr
     workflowSteps,
     nextAction
   } = controller;
+  // Lease expiry, pause changes and worker loss need not produce task events.
+  const monitored = Boolean(task?.scheduling);
+  useEffect(() => {
+    if (!monitored) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshRealtimeSnapshot();
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [monitored, refreshRealtimeSnapshot]);
   return (
 <div className="space-y-4">
           <div className="vr-section">
@@ -56,6 +68,7 @@ export function TaskDetailOverview({ controller }: { controller: TaskDetailContr
               {task ? <StatusBadge status={task.status} /> : null}
             </div>
             <div className="mt-3">{workflowSteps.length ? <WorkflowStepper steps={workflowSteps} /> : <div className="text-sm text-slate-500">等待任务加载。</div>}</div>
+            <TaskSchedulingPanel scheduling={task?.scheduling} />
             <RenderMetrics metrics={task?.render_metrics} />
             {activeRenderExecutions.length ? <div className="mt-4 space-y-2">
               {activeRenderExecutions.map((execution) => {

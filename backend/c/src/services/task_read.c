@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "videoroll/task_read.h"
+#include "task_scheduling.h"
 
 #include "videoroll/json.h"
 #include "videoroll/storage.h"
@@ -403,8 +404,12 @@ vr_task_read_status vr_task_get_visible_json(vr_db_pool *database,
                                              const char *task_id,
                                              vr_json_payload *payload,
                                              vr_error *error) {
-    char sql[8192];
-    const char *parameters[1] = {task_id};
+    char sql[8192 + sizeof(task_scheduling_sql) + sizeof(task_queue_conditions) + sizeof(task_media_conditions)
+             + sizeof(task_publish_conditions) + sizeof(task_bilibili_conditions) + sizeof(task_scheduling_result)];
+    const char *root = getenv("VIDEOROLL_C_WORKER_PID_ROOT");
+    const char *parameters[] = {task_id, local_consumer(root, "download-worker"),
+        local_consumer(root, "subtitle-worker"), local_consumer(root, "render-worker"),
+        local_consumer(root, "dubbing-worker"), local_consumer(root, "publish-worker")};
     bool not_found = false;
     int length;
     if (database == NULL || task_id == NULL || payload == NULL) {
@@ -414,14 +419,14 @@ vr_task_read_status vr_task_get_visible_json(vr_db_pool *database,
     memset(payload, 0, sizeof(*payload));
     length = snprintf(sql, sizeof(sql),
         "SELECT (to_jsonb(task)||CASE WHEN m.metrics IS NULL THEN '{}'::jsonb ELSE"
-        " jsonb_build_object('render_metrics',m.metrics) END)::text FROM ("
+        " jsonb_build_object('render_metrics',m.metrics) END || CASE WHEN sched.info IS NULL THEN '{}'::jsonb ELSE"
+        " jsonb_build_object('scheduling',sched.info) END)::text FROM ("
         VR_TASK_VIEW("tasks") " WHERE t.id=$1::uuid) AS task LEFT JOIN LATERAL ("
+        " SELECT id,generation,state,current_stage,configuration FROM vr2_workflows WHERE task_id=task.id"
+        " ORDER BY generation DESC NULLS LAST,id DESC LIMIT 1) w ON true LEFT JOIN LATERAL ("
         " SELECT jsonb_object_agg(k,v) AS metrics FROM ("
-        " SELECT j.result_json->'render_metrics' AS data FROM ("
-        " SELECT id,generation FROM pipeline_runs WHERE task_id=task.id AND engine='rust-v2'"
-        " ORDER BY generation DESC NULLS LAST,id DESC LIMIT 1) w"
-        " JOIN operation_inbox j ON j.workflow_id=w.id AND j.generation=w.generation"
-        " WHERE j.task_id=task.id AND j.runtime_engine='rust-v2' AND j.stage='render'"
+        " SELECT j.result_json->'render_metrics' AS data FROM operation_inbox j"
+        " WHERE j.workflow_id=w.id AND j.generation=w.generation AND j.task_id=task.id AND j.runtime_engine='rust-v2' AND j.stage='render'"
         " AND j.status='succeeded' ORDER BY j.updated_at DESC,j.id DESC LIMIT 1) receipt,"
         " LATERAL jsonb_each(CASE WHEN jsonb_typeof(data)='object' THEN data ELSE '{}'::jsonb END) e(k,v)"
         " WHERE k IN ('encoder','backend','pipeline','decode_mode','subtitle_overlay_mode',"
@@ -429,12 +434,14 @@ vr_task_read_status vr_task_get_visible_json(vr_db_pool *database,
         " 'subtitle_event_cache_bytes','subtitle_event_cache_build_seconds','subtitle_event_cache_savings_ratio',"
         " 'gpu_fallback_reason','rate_control_fallback','subtitle_fallback_reason','event_cache_skip_reason',"
         " 'event_cache_build_fallback','event_cache_overlay_fallback','live_overlay_fallback','cuda_overlay_fallback')"
-        " AND jsonb_typeof(v) IN ('string','number') AND octet_length(v::text)<=512) m ON true");
+        " AND jsonb_typeof(v) IN ('string','number') AND octet_length(v::text)<=512) m ON true%s%s%s%s%s%s",
+        task_scheduling_sql, task_queue_conditions, task_media_conditions, task_publish_conditions,
+        task_bilibili_conditions, task_scheduling_result);
     if (length < 0 || (size_t)length >= sizeof(sql)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "task lookup SQL exceeds its limit");
         return VR_TASK_READ_ERROR;
     }
-    if (!query_one_json(database, sql, 1, parameters, true,
+    if (!query_one_json(database, sql, 6, parameters, true,
                         payload, &not_found, error)) return VR_TASK_READ_ERROR;
     if (not_found) {
         vr_error_set(error, VR_ERROR_NOT_FOUND, "task not found");

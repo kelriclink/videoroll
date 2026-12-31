@@ -17,7 +17,17 @@ export type TaskStatus =
 export type SourceType = "youtube" | "local" | "url";
 export type SourceLicense = "own" | "authorized" | "cc" | "unknown";
 
+export type TaskScheduling = {
+  current_stage: string;
+  state: string;
+  consumer: string | null;
+  available_consumers: number | null;
+  wait_seconds: number | null;
+  blocking_reason: string | null;
+};
+
 export type Task = {
+  scheduling?: TaskScheduling | null;
   render_metrics?: Record<string, unknown> | null;
   id: string;
   source_type: SourceType;
