@@ -101,6 +101,7 @@
 #include "videoroll/bilibili_discovery.h"
 
 #include <libwebsockets.h>
+#include "videoroll/vr_executor.h"
 
 #include <signal.h>
 #include <pthread.h>
@@ -220,6 +221,8 @@ typedef struct {
     bool dictionary_rx_paused,dictionary_stream_terminal;
     vr_http_bili_job *bili_job;
     vr_http_queue_job *queue_job;
+    vr_exec_ticket *ticket;
+    struct task_read_job *completed_read;
     bool storage_include_capabilities, storage_ttl_changed;
     int64_t storage_ttl_days;
 } vr_http_session;
@@ -241,6 +244,7 @@ typedef struct {
     vr_db_pool *database;
     const char *service_role;
     vr_upload_pool *uploads;
+    vr_executor *executor;
     atomic_uint workdir_inflight;
     atomic_uint download_inflight;
     /* The HTTP loop alone reads/writes IDs. Detached workers only release
@@ -1125,7 +1129,10 @@ static void release_upload_reservation(vr_http_session *session) {
     }
 }
 
+static void clear_task_read(struct task_read_job *job);
 static void reset_session(vr_http_session *session) {
+    vr_executor_cancel(session->ticket);
+    clear_task_read(session->completed_read);
     release_upload_reservation(session);
     vr_dictionary_http_stream_cancel(&session->dictionary_stream);
     vr_model_upload_stream_cancel(&session->model_upload_stream);
@@ -1428,6 +1435,87 @@ static int respond_task_read(struct lws *wsi, vr_http_session *session,
     return response;
 }
 
+typedef enum { TASK_LIST, TASK_DETAIL, TASK_PIPELINE, READY_PROBE } task_read_kind;
+struct task_read_job {
+    /* Only finish_task_read (on the owner) may use these two fields. */
+    struct lws *wsi;
+    vr_http_session *session;
+    const vr_http_context *context;
+    task_read_kind kind;
+    char key[64], cursor[65], q[257];
+    long long limit;
+    vr_task_read_status result;
+    vr_json_payload payload;
+};
+static void clear_task_read(struct task_read_job *job) {
+    if (!job) return;
+    vr_json_payload_clear(&job->payload);
+    free(job);
+}
+static void *run_task_read(void *arg) {
+    struct task_read_job *job = arg;
+    const vr_http_context *ctx = job->context;
+    vr_error error = {0};
+    switch (job->kind) {
+    case TASK_LIST:
+        job->result = vr_task_list_page_json(ctx->database, job->key[0] ? job->key : NULL,
+            job->limit, job->cursor[0] ? job->cursor : NULL, job->q[0] ? job->q : NULL,
+            &job->payload, &error);
+        break;
+    case TASK_DETAIL:
+        job->result = vr_task_get_json(ctx->database, ctx->config->storage_root,
+            job->key, &job->payload, &error);
+        break;
+    case TASK_PIPELINE:
+        job->result = vr_task_pipeline_json(ctx->database, job->key, job->limit,
+            &job->payload, &error);
+        break;
+    case READY_PROBE: {
+        vr_db_result *result = NULL;
+        if (vr_db_query_params(ctx->database, "SELECT 1", 0, NULL, &result, &error)) {
+            job->payload.data = strdup("{\"database\":\"ok\"}");
+            job->result = VR_TASK_READ_OK;
+        }
+        vr_db_result_free(result);
+        break;
+    }
+    }
+    return NULL;
+}
+static void finish_task_read(void *arg, bool cancelled) {
+    struct task_read_job *job = arg;
+    if (cancelled) { clear_task_read(job); return; }
+    job->session->ticket = NULL;
+    job->session->completed_read = job;
+    /* Write only inside the LWS callback, never in the worker or drain. */
+    lws_set_timer_usecs(job->wsi, 1);
+}
+static int submit_task_read(struct lws *wsi, vr_http_session *session,
+                            const vr_http_context *ctx, task_read_kind kind,
+                            const char *key, long long limit, const char *cursor, const char *q) {
+    struct task_read_job *job = calloc(1, sizeof(*job));
+    if (job) {
+        job->wsi = wsi;
+        job->session = session;
+        job->context = ctx;
+        job->kind = kind;
+        job->limit = limit;
+        if (cursor) snprintf(job->cursor, sizeof(job->cursor), "%s", cursor);
+        if (q) snprintf(job->q, sizeof(job->q), "%s", q);
+        if (key) snprintf(job->key, sizeof(job->key), "%s", key);
+        session->ticket = vr_executor_submit(ctx->executor,
+            kind == READY_PROBE ? VR_EXEC_READY : VR_EXEC_DB, run_task_read, job, finish_task_read);
+    }
+    if (!job || !session->ticket) {
+        free(job);
+        return queue_response(wsi, session, 503U, "{\"detail\":\"read capacity exhausted\"}");
+    }
+    /* Queue time counts. Leave room for transient locks above the normal
+     * 500ms list latency target; readiness has its own lane and deadline. */
+    lws_set_timer_usecs(wsi, kind == READY_PROBE ? 100000U : 1000000U);
+    return 0;
+}
+
 static int list_tasks(struct lws *wsi, vr_http_session *session,
                       const vr_http_context *context) {
     char status[320];
@@ -1435,10 +1523,6 @@ static int list_tasks(struct lws *wsi, vr_http_session *session,
     bool status_provided;
     bool limit_provided;
     long long limit;
-    vr_json_payload payload = {0};
-    vr_error error;
-    vr_task_read_status result;
-
     if (!task_query_bounded(wsi) || !query_status(wsi, status, &status_provided)) {
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid TaskStatus filter\"}");
@@ -1459,13 +1543,7 @@ static int list_tasks(struct lws *wsi, vr_http_session *session,
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid cursor or search query\"}");
     }
-    result = vr_task_list_page_json(context->database, status_provided ? status : NULL,
-                                    limit, cursor, q, &payload, &error);
-    if (result != VR_TASK_READ_OK) {
-        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                              "{\"detail\":\"internal server error\"}");
-    }
-    return respond_task_read(wsi, session, result, &payload);
+    return submit_task_read(wsi, session, context, TASK_LIST, status_provided ? status : NULL, limit, cursor, q);
 }
 
 static bool valid_uuid_text(const char *input) {
@@ -1707,18 +1785,12 @@ invalid_path:
 static int get_task(struct lws *wsi, vr_http_session *session,
                     const vr_http_context *context, const char *path) {
     char id[37];
-    vr_json_payload payload = {0};
-    vr_error error;
-    vr_task_read_status result;
-
     char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
     if (!read_task_uuid_from_path(path, NULL, id, invalid_uuid)) {
         return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
                                         "text/plain; charset=utf-8", NULL, NULL);
     }
-    result = vr_task_get_json(context->database, context->config->storage_root,
-                              id, &payload, &error);
-    return respond_task_read(wsi, session, result, &payload);
+    return submit_task_read(wsi, session, context, TASK_DETAIL, id, 0, NULL, NULL);
 }
 
 static int get_task_pipeline(struct lws *wsi, vr_http_session *session,
@@ -1726,8 +1798,6 @@ static int get_task_pipeline(struct lws *wsi, vr_http_session *session,
     char id[37], invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U], limit_value[32];
     bool limit_provided;
     long long limit;
-    vr_json_payload payload = {0};
-    vr_error error;
     if (!read_task_uuid_from_path(path, "/pipeline", id, invalid_uuid)) {
         return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
                                         "text/plain; charset=utf-8", NULL, NULL);
@@ -1736,9 +1806,7 @@ static int get_task_pipeline(struct lws *wsi, vr_http_session *session,
         return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
                               "{\"detail\":\"invalid limit query parameter\"}");
     }
-    const vr_task_read_status status = vr_task_pipeline_json(
-        context->database, id, limit > 100 ? 100 : limit, &payload, &error);
-    return respond_task_read(wsi, session, status, &payload);
+    return submit_task_read(wsi, session, context, TASK_PIPELINE, id, limit > 100 ? 100 : limit, NULL, NULL);
 }
 
 static int control_task(struct lws *wsi, vr_http_session *session,
@@ -2655,12 +2723,7 @@ static int start_bili_job(struct lws *wsi,vr_http_session *session,
         session->request_body_length=0U;
     }
     job->deadline_ms=now+(recommendation?VR_BILI_RECOMMEND_DEADLINE_MS:VR_BILI_DEADLINE_MS);
-    pthread_attr_t attrs;int rc=pthread_attr_init(&attrs);pthread_t thread;
-    if(rc==0){
-        rc=pthread_attr_setdetachstate(&attrs,PTHREAD_CREATE_DETACHED);
-        if(rc==0)rc=pthread_create(&thread,&attrs,bili_job_run,job);
-        (void)pthread_attr_destroy(&attrs);
-    }
+    int rc = !vr_executor_submit(context->executor, VR_EXEC_NETWORK, bili_job_run, job, NULL);
     if(rc!=0){
         bili_job_unref(job);bili_job_unref(job);
         atomic_fetch_sub(inflight,1U);
@@ -4062,13 +4125,7 @@ static int subtitle_broker_handler(struct lws *wsi,vr_http_session *session,
         }
         memcpy(job->request,session->request_body,job->length);
     }
-    pthread_attr_t attrs;pthread_t thread;
-    int rc=pthread_attr_init(&attrs);
-    if (rc==0) {
-        rc=pthread_attr_setdetachstate(&attrs,PTHREAD_CREATE_DETACHED);
-        if (rc==0) rc=pthread_create(&thread,&attrs,queue_job_run,job);
-        (void)pthread_attr_destroy(&attrs);
-    }
+    int rc = !vr_executor_submit(context->executor, VR_EXEC_DB, queue_job_run, job, NULL);
     if (rc!=0) {
         queue_job_unref(job);queue_job_unref(job);
         atomic_fetch_sub(&state->inflight,1U);
@@ -5926,14 +5983,16 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         job->request_body=session->request_body;job->request_length=session->request_body_length;
         if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||kind==VR_FS_SAU_ACCOUNT_IMPORT)memcpy(job->dictionary_boundary,session->dictionary_boundary,sizeof(job->dictionary_boundary));
     }
-    pthread_attr_t attributes;
-    pthread_t thread;
-    int rc = pthread_attr_init(&attributes);
-    if (rc == 0) {
-        rc = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-        if (rc == 0) rc = pthread_create(&thread, &attributes, workdir_job_run, job);
-        (void)pthread_attr_destroy(&attributes);
-    }
+    vr_exec_class lane = VR_EXEC_FILE;
+    if (kind == VR_FS_YOUTUBE_DOWNLOAD || model_download_kind(kind) || kind == VR_FS_DUB_ENGINE_CONTROL)
+        lane = VR_EXEC_EXTERNAL;
+    else if (job->social_accounts || job->discovery || youtube_source_io_kind(kind) ||
+             kind == VR_FS_EGRESS_FETCH || kind == VR_FS_BILI_DIRECT || asr_test_kind(kind) ||
+             kind == VR_FS_EMBEDDING_TEST || kind == VR_FS_MODEL_PROXY_TEST || kind == VR_FS_REMOTE_MODELS)
+        lane = VR_EXEC_NETWORK;
+    else if (storage_settings_kind(kind) || job->dubbing_status || task_publish_kind(kind))
+        lane = VR_EXEC_DB;
+    int rc = !vr_executor_submit(context->executor, lane, workdir_job_run, job, NULL);
     if (rc != 0) {
         /* Context PUT/dictionary import/embedding list/knowledge/promote/knowledge import body still belongs to session when no worker
          * starts; dictionary reservation is also still session-owned. Manual
@@ -7012,14 +7071,7 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     }
     if (!internal_service && !strcmp(session->path, "/ready")) {
         if (!read_method) return queue_header_only(wsi, 405U, 0U, NULL, "GET,HEAD");
-        vr_db_result *result = NULL;
-        vr_error error;
-        if (!vr_db_query_params(context->database, "SELECT 1", 0, NULL, &result, &error)) {
-            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                                  "{\"detail\":\"internal server error\"}");
-        }
-        vr_db_result_free(result);
-        return queue_response(wsi, session, HTTP_STATUS_OK, "{\"database\":\"ok\"}");
+        return submit_task_read(wsi, session, context, READY_PROBE, NULL, 0, NULL, NULL);
     }
     const vr_route_contract *route = path == NULL ? NULL :
         (internal_service
@@ -8732,6 +8784,18 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
     case LWS_CALLBACK_TIMER:
         if (session == NULL) return 0;
         if(lws_get_opaque_user_data(wsi))return vr_realtime_timer(wsi,lws_get_opaque_user_data(wsi));
+        if (session->ticket) {
+            vr_executor_cancel(session->ticket);
+            session->ticket = NULL;
+            return queue_response(wsi, session, 504U, "{\"detail\":\"read deadline exceeded\"}");
+        }
+        if (session->completed_read) {
+            struct task_read_job *job = session->completed_read;
+            session->completed_read = NULL;
+            int rc = respond_task_read(wsi, session, job->result, &job->payload);
+            clear_task_read(job);
+            return rc;
+        }
         if(session->egress_body_expected&&session->wait_for_body)
             return reject_egress_body(wsi,session,408U,"{\"detail\":\"egress request body deadline exceeded\"}");
         if(session->bili_json_request&&session->wait_for_body){
@@ -8879,6 +8943,8 @@ static void uds_cleanup(int fd,const char *path,const struct stat *owned) {
     if(fstatat(fd,leaf,&current,AT_SYMLINK_NOFOLLOW)==0&&uds_owned_socket(&current)&&
        same_inode(&current,owned))(void)unlinkat(fd,leaf,0);
 }
+
+static void wake_http(void *ctx) { lws_cancel_service(ctx); }
 
 int vr_http_server_run(const vr_config *config, vr_db_pool *database,
                        const char *service_role, vr_error *error) {
@@ -9058,8 +9124,14 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         http_context.resources=vr_resource_runtime_create(config->storage_root);
         http_context.realtime=vr_realtime_create(config,database,http_context.resources);
     }
-    while (!vr_stop_requested) {
+    http_context.executor = vr_executor_create(wake_http, context);
+    if (!http_context.executor) {
+        vr_error_set(error, VR_ERROR_INTERNAL, "unable to start HTTP executor");
+        service_result = -1;
+    }
+    while (http_context.executor && !vr_stop_requested) {
         service_result = lws_service(context, 250);
+        vr_executor_complete(http_context.executor);
         if (service_result < 0) {
             vr_error_set(error, VR_ERROR_INTERNAL, "libwebsockets event loop failed");
             break;
@@ -9067,7 +9139,9 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     }
     atomic_store(&bili_state.stopping,true);
     atomic_store(&queue_state.stopping,true);
+    vr_executor_stop(http_context.executor);
     lws_context_destroy(context);
+    vr_executor_destroy(http_context.executor);
     /* Session reset aborts partial bodies. Drain completed bodies while DB
      * and storage are still alive, including those whose sockets closed. */
     pthread_mutex_lock(&uploads.lock);
