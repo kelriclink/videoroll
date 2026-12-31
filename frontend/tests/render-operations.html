@@ -26,7 +26,7 @@
     let seq = 0, socket, blocked, failRemote, failAlerts, failQueue, failSave, pricing = {}, cid = 77;
     const taskPath = "/fixture/subtitle/task_queue", brokerPath = `${taskPath}/broker`, queuePath = `${taskPath}?limit=2000`;
     const renderPath = "/fixture/render-management", workersPath = `${renderPath}/workers`, pricePath = "/fixture/operations/ai-usage/pricing";
-    const worker = { id: "worker", name: "测试节点", worker_key: "node", max_concurrency: 3, enabled: true, credential_active: true, stale: false,
+    const worker = { id: "worker", name: "测试节点", worker_key: "node", max_concurrency: 3, enabled: true, draining: false, credential_active: true, stale: false,
       status: "online", active_jobs: 1, resources: { devices: [{ id: "GPU/A", enabled: true, active_jobs: 1, name: "分配测试" }] } };
     const profile = { enabled: true, slots: 1, codec: "task", rate_control: "auto" };
     const policy = { version: 1, configured: true, profiles: { intel: profile, nvidia: profile, nvidia_min_free_mib: 4096 } };
@@ -196,7 +196,46 @@
 
       await go("/render", "[data-worker]");
       check(page().includes("已分配 1 / 1 路") && timers.has(3000) && timers.has(5000) && socket.last.topics.join() === "resources", "复用 GPU 配置组件并同步本机分配");
+      const metric = label => all(".rm > .rm-metrics .vr-metric").find(node => node.textContent.includes(label));
+      const metricValue = label => metric(label)?.querySelector("strong")?.textContent;
+      const capacity = () => metricValue("空闲 / 可调度并发");
+      await until(() => capacity() === "4 / 6", "初始本机加远端容量");
+      check(metricValue("在线节点") === "2 / 2" && capacity() === "4 / 6", "可调度节点合并本机与远端余量");
+      const remoteSample = async patch => {
+        Object.assign(worker, patch);
+        const before = requests(workersPath).length;
+        timers.get(3000)();
+        await until(() => requests(workersPath).length > before, "远端采样请求");
+        await wait(20);
+      };
+      await remoteSample({ status: "paused", available_slots: 2 });
+      check(capacity() === "2 / 3" && metricValue("在线节点") === "2 / 2" && metric("在线节点").textContent.includes("远端暂停 1"),
+        "远端 paused 虽有两槽余量且心跳在线，仍不计可接单容量");
+      await remoteSample({ status: "draining" });
+      check(capacity() === "2 / 3" && metric("在线节点").textContent.includes("排空 1"), "status draining 即使 draining=false 也禁止计入容量");
+      await remoteSample({ status: "online", draining: true });
+      check(capacity() === "2 / 3" && metricValue("在线节点") === "2 / 2", "draining 标志与状态独立阻止新任务，仍属可观测在线");
+      await remoteSample({ draining: false });
+      check(capacity() === "4 / 6", "暂停或排空恢复后重新计入远端容量");
+      for (const patch of [{ status: "unknown" }, { status: undefined }, { stale: undefined }, { enabled: undefined }, { draining: undefined }, { credential_active: undefined }, { max_concurrency: null }, { available_slots: undefined, active_jobs: null }]) {
+        const saved = { ...worker };
+        await remoteSample(patch);
+        check(capacity() === "未知", `远端准入采样不完整不冒充可调度：${Object.keys(patch)[0]}`);
+        Object.assign(worker, saved);
+      }
+      await remoteSample({ stale: true });
+      check(capacity() === "2 / 3" && metricValue("在线节点") === "1 / 2", "远端失联既不计在线也不计可调度容量");
+      await remoteSample({ stale: false, enabled: false });
+      check(capacity() === "2 / 3" && metricValue("在线节点") === "2 / 2", "停用但心跳新鲜的远端只计可观测在线");
+      await remoteSample({ enabled: true, credential_active: false });
+      check(capacity() === "2 / 3", "凭据失效的远端不计可调度容量");
+      await remoteSample({ credential_active: true });
+      check(capacity() === "4 / 6", "完整准入采样恢复后容量可恢复");
+      delete worker.available_slots;
       const card = $("[data-worker]"), workerKey = card.querySelector("input:not([type])");
+      // A malformed numeric fixture may leave a browser-normalized empty input;
+      // reset that fixture artifact before the existing user-draft regression.
+      if (!button("放弃修改", card).disabled) click("放弃修改", card);
       card.querySelector("details").open = true;
       edit(workerKey, "  中文节点  ");
       failRemote = true; worker.max_concurrency = 4; timers.get(3000)();

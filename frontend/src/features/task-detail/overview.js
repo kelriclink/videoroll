@@ -50,7 +50,8 @@ export function overview(c, panel) {
       details(t, "任务原始信息"));
   });
   watch("render task", () => {
-    const active = d.task && !currentWork(d).terminal ? d.render.filter(item => activeStates.has(item.state)) : [];
+    const work = d.task && currentWork(d);
+    const active = !work || work.terminal ? [] : d.task.status === "PUBLISHED" ? [work.execution].filter(Boolean) : d.render.filter(item => activeStates.has(item.state));
     const items = active.length ? active : d.render.slice(0, 1);
     render.replaceChildren(...(items.length ? items.map(item => {
       const t = telemetry(item);
@@ -66,7 +67,7 @@ export function overview(c, panel) {
     if (!t) return;
     const raw = c.assets("video_raw").length, final = c.assets("video_final").length;
     const sub = d.assets.filter(a => ["subtitle_ass", "subtitle_srt"].includes(a.kind)).length;
-    const { s, stage, waiting, running, queued, counts, execution, subtitle, conflict, blocked, heading, terminal } = currentWork(d);
+    const { s, stage, waiting, running, queued, counts, execution, subtitle, conflict, blocked, heading, terminal, postPublished } = currentWork(d);
     const dub = d.dub.find(job => job.request?.auto_p2_source === "video_pipeline");
     const dubFailed = ["failed", "paused", "canceled"].includes(dub?.status);
     const reviewed = ["APPROVED", "PUBLISHING", "PUBLISHED"].includes(t.status);
@@ -83,10 +84,11 @@ export function overview(c, panel) {
       else if (key === "subtitle" && queued && running) state = "并行";
       else if ((current && waiting) || (key === "subtitle" && queued) || (key === "dubbing" && dub?.status === "queued")) state = "排队中";
       else if (current && s.state === "running") state = "进行中";
+      else if (current && s.state === "awaiting") state = "等待外部结果";
       else if (done) state = "完成";
       else if (error) state = "需处理";
       else if (!terminal && active) state = "进行中";
-      if (current && (waiting || blocked || conflict)) text = key === "subtitle" ? subtitle : stateLabel(s.state);
+      if (current && (waiting || blocked || conflict || s.state === "awaiting")) text = key === "subtitle" ? subtitle : stateLabel(s.state);
       if (current && s.state === "running" && !active) text = stateLabel(s.state);
       const detail = key === "subtitle" && counts && !conflict && !blocked ? counts : `${state} · ${text}`;
       return el("div", { "data-state": state }, el("strong", {}, label), caption(detail));
@@ -94,19 +96,28 @@ export function overview(c, panel) {
     const steps = [step("入库", true, false, false, date(t.created_at)),
       step("获取视频", raw, d.download?.status === "running", failed && !raw, raw ? `${raw} 个原视频` : c.youtube() ? "等待下载" : "等待上传", "download"),
       step("字幕", subtitled && !counts, running, failed && raw, subtitle || (sub ? `${sub} 个产物` : subtitled ? "已生成" : "等待生成"), "subtitle"),
-      step("渲染", rendered && !execution, execution, failed && subtitled, execution ? pct(execution.progress) : final ? `${final} 个成品` : rendered ? "已生成" : "等待压制", "render")];
-    if (execution && !conflict) {
+      step("渲染", rendered && (published || !execution), !published && execution, failed && subtitled, execution && !published ? pct(execution.progress) : final ? `${final} 个成品` : rendered ? "已生成" : "等待压制", "render")];
+    if (execution && !published && !conflict) {
       const metrics = telemetry(execution);
       steps.at(-1).append(caption(`${fps(metrics.fps)} · ${speed(metrics.speed)}`));
     }
-    if (dub || (d.profile?.auto_dub_p2 && t.created_by?.includes("auto_youtube"))) steps.push(step("中文配音", dub?.status === "succeeded", dub, dubFailed,
+    if (stage === "dubbing" || dub || (d.profile?.auto_dub_p2 && t.created_by?.includes("auto_youtube"))) steps.push(step(published ? "中文配音（P2）" : "中文配音", dub?.status === "succeeded", dub, dubFailed,
       dub ? `${jobStatusLabel(dub.status)} ${pct(dub.progress)} · ${dub.output?.stage ?? dub.output?.youdub?.stage ?? ""}` : "等待自动配音", "dubbing"));
+    if (postPublished && execution) {
+      const metrics = telemetry(execution);
+      steps.at(-1).append(caption(`P2 封装 ${pct(execution.progress)} · ${fps(metrics.fps)} · ${speed(metrics.speed)}`));
+    }
     steps.push(step("审核", reviewed, rendered, rejected, rejected ? "未通过" : reviewed ? "已进入投稿" : "核对稿件"),
       step("投稿", published, submitting, errors, published ? "已发布" : errors ? `${errors} 个异常` : submitting ? `${submitting} 个提交中` : "等待提交", "publish"));
+    if (stage === "cleanup") steps.push(step("清理", false, true, false, stateLabel(s.state), "cleanup"));
     workflow.replaceChildren(...steps);
     const go = (key, label, primary = false) => button(label, () => c.switchTab(key), { tone: primary ? "primary" : "secondary" });
     const show = (title, text, primary, secondary = go("logs", "查看日志")) => next.replaceChildren(section(title, caption(text), [primary, secondary]));
     if (t.status === "CANCELED") show("任务已停止", "恢复后将从停止前的阶段继续处理。", action(c, "恢复任务", () => c.control(true)));
+    else if (postPublished) show(`主视频已发布 · ${heading}`, stage === "dubbing"
+      ? "P1 已发布，P2 配音仍待完成。请核对调度诊断和配音进度，无需重新投稿主视频。"
+      : "主视频已发布，后续清理尚未完成。请核对调度诊断和日志。",
+      go(stage === "dubbing" ? "subtitle" : "logs", stage === "dubbing" ? "查看配音详情" : "查看日志", true), go("publish", "投稿记录"));
     else if (published) show("流程已完成", "可下载成品或核对平台回执。", go("media", "查看成品", true), go("publish", "投稿记录"));
     else if (conflict || blocked || waiting || queued) show(conflict ? "刷新核对状态" : blocked ? "检查调度阻塞" : "查看领取进度",
       conflict ? "请先刷新状态，不要重复提交。" : blocked ? "请核对调度诊断和处理队列。" : "可在处理队列查看积压与领取情况，无需重复提交。",

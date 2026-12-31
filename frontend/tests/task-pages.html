@@ -109,6 +109,7 @@ window.fetch = async (url, init) => {
 try {
   const { startRouter, canLeave } = await import("../src/router.js");
   const { partsForTask, canAppend } = await import("../src/features/task-detail/publishHistory.js");
+  const { currentWork } = await import("../src/features/task-detail/work.js");
   history.replaceState(null, "", "#/tasks/a");
   slowDraft = Promise.withResolvers(); slowTask = Promise.withResolvers();
   close = startRouter({ outlet, feedback, realtime });
@@ -141,6 +142,49 @@ try {
   subtitles = [done];
   frameFor("task.updated", { id: "a", status: "PUBLISHED" }); await tick();
   check(overviewText().includes("流程已完成") && !overviewText().includes("运行中") && !overviewText().includes("排队中"), "终态优先于迟到的活动记录");
+  const p2Execution = { id: "p2-render", render_spec: { mode: "dub_burn_in" }, state: "running", progress: 42, worker_name: "P2 专用执行", metrics: { fps: 36, speed: 1.5 } };
+  const p1Execution = { ...p2Execution, id: "old-p1", render_spec: { mode: "burn_in" }, worker_name: "旧 P1 执行" };
+  const postSchedule = { current_stage: "dubbing", state: "running", consumer: "youdub" };
+  const workFor = (status = "PUBLISHED", scheduling = postSchedule, extra = {}) => currentWork({ task: { status, scheduling, ...extra }, subtitles: [pending, started], render: [p1Execution, p2Execution] });
+  check(!workFor().terminal && workFor().postPublished && workFor().execution.id === "p2-render" && !workFor().active.length,
+    "已发布后的有效配音按真实 render_spec.mode 保留 P2，不复活旧 P1 与字幕镜像");
+  executions = [p1Execution, p2Execution]; [...timers.values()].find(timer => timer.ms === 3000).fn();
+  await until(() => all("/executions").length >= 2);
+  frameFor("task.updated", { id: "a", status: "PUBLISHED", scheduling: postSchedule });
+  await until(() => overviewText().includes("P2 专用执行"));
+  check(overviewText().includes("主视频已发布 · 中文配音 · 运行中") && overviewText().includes("调度诊断")
+    && find(".td-steps").textContent.includes("P2 封装 42% · 36.0 FPS · 1.50x") && !overviewText().includes("流程已完成") && !overviewText().includes("旧 P1 执行"),
+    "P1 已发布不宣告整个流程完成，P2 封装展示独立子进度和诊断");
+  check([...find(".td-steps").children].find(node => node.querySelector("strong").textContent === "渲染").dataset.state === "完成",
+    "P2 封装不把已完成的主视频渲染阶段改为进行中");
+  for (const [state, label] of [["awaiting", "等待外部结果"], ["pending", "等待领取"], ["retry", "等待重试"]]) {
+    const scheduling = { ...postSchedule, state, wait_seconds: 120 };
+    frameFor("task.updated", { id: "a", scheduling }); await tick();
+    check(!workFor("PUBLISHED", scheduling).terminal && overviewText().includes(`主视频已发布 · 中文配音 · ${label}`) && !overviewText().includes("流程已完成"),
+      `已发布配音 ${state} 保留调度状态及未完结提示`);
+  }
+  const blockedSchedule = { ...postSchedule, state: "pending", blocking_reason: "配音消费者暂不可用" };
+  frameFor("task.updated", { id: "a", scheduling: blockedSchedule }); await tick();
+  check(overviewText().includes("主视频已发布 · 中文配音 · 需处理") && overviewText().includes(blockedSchedule.blocking_reason), "已发布配音阻塞仍展示诊断与需处理提示");
+  for (const state of ["running", "awaiting", "pending", "failed", "missing", "expired", "unknown"]) {
+    const scheduling = { ...postSchedule, current_stage: "cleanup", state, consumer: "cleanup" };
+    frameFor("task.updated", { id: "a", scheduling }); await tick();
+    check(!workFor("PUBLISHED", scheduling).terminal && !workFor("PUBLISHED", scheduling).execution && overviewText().includes("主视频已发布 · 清理 ·")
+      && [...find(".td-steps").children].some(node => node.querySelector("strong").textContent === "清理") && !overviewText().includes("流程已完成"),
+      `已发布 cleanup ${state} 保留后续清理状态且不误关联渲染`);
+  }
+  for (const scheduling of [null, { ...postSchedule, state: "succeeded" }, { ...postSchedule, current_stage: "render" }, { ...postSchedule, current_stage: "subtitle" }]) {
+    frameFor("task.updated", { id: "a", scheduling }); await tick();
+    check(workFor("PUBLISHED", scheduling).terminal && !workFor("PUBLISHED", scheduling).execution && overviewText().includes("流程已完成") && !overviewText().includes("调度诊断"),
+      "真正完成及旧字幕/P1 快照仍终态去噪");
+  }
+  for (const [status, label] of [["FAILED", "任务失败"], ["CANCELED", "任务已停止"]]) {
+    frameFor("task.updated", { id: "a", status, scheduling: postSchedule }); await tick();
+    const work = workFor(status);
+    check(work.terminal && !work.s && !work.execution && !work.heading && overviewText().includes(label) && !overviewText().includes("调度诊断"), `${status} 不被迟到的 P2 活动镜像复活`);
+  }
+  check(workFor("PUBLISHED", postSchedule, { stopped_status: "PUBLISHED" }).terminal, "停止标记不会被发布后配音快照绕过");
+  executions = []; [...timers.values()].find(timer => timer.ms === 3000).fn();
   for (const id of ["first", "second"]) frameFor("subtitle_job.deleted", { id });
   for (const [consumer, label] of [["publish_skip", "跳过发布"], ["cleanup", "保留成片"]]) {
     frameFor("task.updated", { id: "a", status: "RENDERED", scheduling: { ...scheduling, current_stage: consumer === "cleanup" ? consumer : "publish", consumer } }); await tick();

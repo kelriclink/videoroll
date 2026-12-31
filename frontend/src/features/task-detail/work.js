@@ -6,6 +6,7 @@ import { activeStates } from "../../pages/render-tools/telemetry.js";
 const states = new Map(Object.entries({ pending: "等待领取", queued: "等待领取", retry: "等待重试", expired: "租约已过期",
   missing: "缺少作业", awaiting: "等待外部结果", running: "运行中" }));
 const unclaimed = new Set(["queued", "pending", "retry"]);
+const unfinished = new Set([...unclaimed, "running", "awaiting", "unknown", "expired", "missing", "failed"]);
 export const stateLabel = state => states.get(state) ?? jobStatusLabel(state);
 export const consumers = new Map(Object.entries({
   "download-worker": "下载服务", "subtitle-worker": "字幕服务", "render-worker": "渲染服务",
@@ -16,10 +17,19 @@ export const consumers = new Map(Object.entries({
 // scheduling describes the latest workflow stage, NOT a subtitle job. It has
 // neither a job id nor a sample time. Never assign its wait to an individual job.
 export function currentWork({ task, subtitles, render }) {
-  const terminal = taskPresentation(task.status).terminal;
+  // The API projects scheduling from the latest, running workflow and its
+  // same-generation job. PUBLISHED only finishes P1: P2/cleanup may still own
+  // that workflow. Other terminal tasks and old P1/subtitle mirrors stay quiet.
+  const published = task.status === "PUBLISHED";
+  const postPublished = published && !task.stopped_status && ["dubbing", "cleanup"].includes(task.scheduling?.current_stage)
+    && unfinished.has(task.scheduling?.state);
+  const terminal = taskPresentation(task.status).terminal && !postPublished;
   const s = terminal ? null : task.scheduling;
-  const execution = !terminal && render.find(row => activeStates.has(row.state));
-  const active = terminal ? [] : subtitles.filter(row => unclaimed.has(row.status) || row.status === "running");
+  // The execution list exposes mode inside render_spec; older snapshots may
+  // carry it at the top level. This distinguishes P2, not a job/generation id.
+  const execution = !terminal && render.find(row => activeStates.has(row.state)
+    && (!published || (s?.current_stage === "dubbing" && (row.render_spec?.mode ?? row.mode) === "dub_burn_in")));
+  const active = terminal || published ? [] : subtitles.filter(row => unclaimed.has(row.status) || row.status === "running");
   const running = active.filter(row => row.status === "running").length, queued = active.length - running;
   const counts = [running && `${running} 个运行中`, queued && `${queued} 个排队中`].filter(Boolean).join(" · ");
   const stage = s?.current_stage;
@@ -38,5 +48,5 @@ export function currentWork({ task, subtitles, render }) {
   else if (waiting || ["running", "awaiting"].includes(s?.state)) heading = diagnosis;
   else if (execution) heading = "正在渲染";
   else if (counts) heading = `字幕 · ${counts}`;
-  return { terminal, s, execution, active, running, queued, counts, stage, waiting, conflict, diagnosis, blocked, subtitle, heading };
+  return { terminal, postPublished, s, execution, active, running, queued, counts, stage, waiting, conflict, diagnosis, blocked, subtitle, heading };
 }
