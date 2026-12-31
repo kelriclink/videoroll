@@ -8709,7 +8709,12 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     struct lws_context_creation_info info;
     struct lws_context *context;
     struct sigaction action;
-    vr_http_context http_context;
+    /* API-only owners start as NULL for every role and share the teardown. */
+    vr_http_context http_context = {
+        .config = config,
+        .database = database,
+        .service_role = service_role,
+    };
     vr_http_bili_state bili_state;
     vr_http_queue_state queue_state;
     char service_token[68];
@@ -8746,11 +8751,6 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         return -1;
     }
     vr_crypto_clear(service_token, sizeof(service_token));
-    http_context.config = config;
-    http_context.database = database;
-    http_context.service_role = service_role;
-    http_context.resources = NULL;
-    http_context.realtime = NULL;
     atomic_init(&http_context.workdir_inflight, 0U);
     atomic_init(&http_context.download_inflight, 0U);
     for (size_t i=0;i<VR_MANUAL_DOWNLOAD_INFLIGHT_LIMIT;++i)
