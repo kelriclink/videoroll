@@ -152,7 +152,7 @@ static const char native_sql[]=
  " AND w.task_id=$2::uuid AND w.state IN ('succeeded','failed','canceled')))))"
  " AND NOT EXISTS(SELECT 1 FROM assets a WHERE a.storage_key=$1 AND a.task_id<>$2::uuid)"
  " AND NOT EXISTS(SELECT 1 FROM subtitles s WHERE s.storage_key=$1 AND s.task_id<>$2::uuid))";
-bool vr_terminal_cleanup_plan_locked(vr_db_transaction *tx,const char *task,const char *const orphan_keys[],
+static bool plan_locked(bool scheduled,vr_db_transaction *tx,const char *task,const char *const orphan_keys[],
     size_t orphan_count,const atomic_bool *cancel,vr_cleanup_task_plan *out,vr_error *e) {
     if(!out||!e)return false;
     vr_error_clear(e);
@@ -177,6 +177,8 @@ bool vr_terminal_cleanup_plan_locked(vr_db_transaction *tx,const char *task,cons
         if(!table)out->assets=vr_db_result_rows(r);else out->subtitles=vr_db_result_rows(r);
         for(size_t i=0;i<vr_db_result_rows(r);++i){
             size_t n=0;const char *key=vr_db_result_value(r,i,0,&n);
+            bool known=false;
+            if(scheduled&&!vr_terminal_cleanup_resource_key(key,task,&known))continue;
             if(!active(cancel,end)||!add_key(out,key,n,true))goto done;
         }
     }
@@ -193,8 +195,8 @@ bool vr_terminal_cleanup_plan_locked(vr_db_transaction *tx,const char *task,cons
         "AND split_part(storage_key,'/',2) IN ('raw','sub','render','dubbing','artifacts','youtube-meta','subtitles') "
         "AND lower(split_part(storage_key,'/',3)) IN "
         "(lower($1),replace(lower($1),'-',''),'{'||lower($1)||'}','urn:uuid:'||lower($1)) LIMIT 1001";
-    if(!query(tx,native_keys,1,&task,&r,e)||vr_db_result_rows(r)>VR_CLEANUP_KEYS)goto done;
-    for(size_t i=0;i<vr_db_result_rows(r);++i){
+    if(!scheduled&&(!query(tx,native_keys,1,&task,&r,e)||vr_db_result_rows(r)>VR_CLEANUP_KEYS))goto done;
+    for(size_t i=0;!scheduled&&i<vr_db_result_rows(r);++i){
         size_t n=0;const char *key=vr_db_result_value(r,i,0,&n);char owner[37];
         if(!active(cancel,end))goto done;
         if(!key)goto done;
@@ -202,8 +204,14 @@ bool vr_terminal_cleanup_plan_locked(vr_db_transaction *tx,const char *task,cons
     }
     if(!out->count){ok=true;goto done;}
     if(!command(tx,"LOCK TABLE assets, subtitles, storage_objects, storage_object_refs, render_executions IN SHARE ROW EXCLUSIVE MODE NOWAIT",e))goto done;
+    if(scheduled){
+        /* Recheck after fencing, in case a pin appeared during enumeration. */
+        if(!vr_terminal_task_busy_snapshot(tx,task,&out->parent_busy,e))goto done;
+        if(out->parent_busy){ok=true;goto done;}
+    }
     out->reference_fence_observed=true;out->native_batch_safe=true;
     if(!strcmp(status,"published")&&!batch_safe(tx,task,cancel,end,&out->native_batch_safe,e))goto done;
+    if(scheduled&&!out->native_batch_safe){ok=true;goto done;}
     for(size_t i=0;i<out->count;++i){
         vr_cleanup_key *key=&out->keys[i];const char *p[]={key->key,task};bool answer=false,known=false;char owner[37];
         if(!active(cancel,end))goto done;
@@ -215,6 +223,9 @@ bool vr_terminal_cleanup_plan_locked(vr_db_transaction *tx,const char *task,cons
             bool belongs=vr_terminal_cleanup_resource_key(key->key,task,&known);
             if((known&&!belongs)||(!belongs&&!key->explicit_row))continue;
             if(!query(tx,foreign_sql,2,p,&r,e)||!flag(r,0,0,&answer))goto done;
+            if(scheduled&&!answer&&(!query(tx,"SELECT EXISTS(SELECT 1 FROM app_settings WHERE "
+                "starts_with(key,'storage.pending_delete.') AND value_json->>'storage_key'=$1)",
+                1,p,&r,e)||!flag(r,0,0,&answer)))goto done;
             if(!answer)key->kind=VR_CLEANUP_LEGACY_SNAPSHOT;
         }
     }
@@ -225,6 +236,14 @@ done:
     return ok;
 }
 
+bool vr_terminal_cleanup_plan_locked(vr_db_transaction *tx,const char *task,const char *const keys[],
+    size_t count,const atomic_bool *cancel,vr_cleanup_task_plan *out,vr_error *e){
+    return plan_locked(false,tx,task,keys,count,cancel,out,e);
+}
+bool vr_terminal_cleanup_legacy_locked(vr_db_transaction *tx,const char *task,const char *const keys[],
+    size_t count,const atomic_bool *cancel,vr_cleanup_task_plan *out,vr_error *e){
+    return plan_locked(true,tx,task,keys,count,cancel,out,e);
+}
 bool vr_terminal_cleanup_plan_read(vr_db_pool *db,const char *task,const char *const orphan_keys[],
     size_t orphan_count,const atomic_bool *cancel,vr_cleanup_task_plan *out,vr_error *e) {
     if(!out||!e)return false;

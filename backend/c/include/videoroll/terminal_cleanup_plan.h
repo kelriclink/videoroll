@@ -22,6 +22,8 @@ bool vr_terminal_cleanup_batch_safe(vr_db_transaction *,const char *,
  * variant retains the caller transaction and its row/table locks. */
 bool vr_terminal_cleanup_plan_locked(vr_db_transaction *,const char *,
     const char *const orphan_keys[],size_t,const atomic_bool *,vr_cleanup_task_plan *,vr_error *);
+bool vr_terminal_cleanup_legacy_locked(vr_db_transaction *,const char *,
+    const char *const orphan_keys[],size_t,const atomic_bool *,vr_cleanup_task_plan *,vr_error *);
 bool vr_terminal_cleanup_plan_read(vr_db_pool *,const char *,
     const char *const orphan_keys[],size_t,const atomic_bool *,vr_cleanup_task_plan *,vr_error *);
 void vr_terminal_cleanup_plan_clear(vr_cleanup_task_plan *);

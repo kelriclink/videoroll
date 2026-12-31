@@ -25,6 +25,13 @@ static bool same(const struct stat *a,const struct stat *b){
     return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&
         (a->st_mode&S_IFMT)==(b->st_mode&S_IFMT);
 }
+static bool newer_than(const struct stat *st,int64_t cutoff){
+    if(cutoff==INT64_MAX)return false;
+    int64_t seconds=cutoff/1000000, micros=cutoff%1000000;
+    if(micros<0){seconds--;micros+=1000000;}
+    return st->st_mtim.tv_sec>seconds||
+           (st->st_mtim.tv_sec==seconds&&st->st_mtim.tv_nsec>micros*1000);
+}
 static bool live(const atomic_bool *cancel){return !cancel||!atomic_load(cancel);}
 static bool error(vr_error *e,const char *s){vr_error_set(e,VR_ERROR_UNAVAILABLE,"%s",s);return false;}
 static vr_terminal_file_result fail(vr_error *e,vr_terminal_file_result r,const char *s){
@@ -185,6 +192,11 @@ done:
 vr_terminal_file_result vr_terminal_stage_file(int root,const char *owner,
     unsigned long long sequence,const char *key,const atomic_bool *cancel,
     vr_terminal_stage *item,uint64_t *released,vr_error *e){
+    return vr_terminal_stage_before(root,owner,sequence,key,cancel,item,released,INT64_MAX,e);
+}
+vr_terminal_file_result vr_terminal_stage_before(int root,const char *owner,
+    unsigned long long sequence,const char *key,const atomic_bool *cancel,
+    vr_terminal_stage *item,uint64_t *released,int64_t updated_us,vr_error *e){
     if(!item||!released||!e)return VR_TERMINAL_FILE_ERROR;
     memset(item,0,sizeof(*item));*released=0;vr_error_clear(e);
     if(root<0||!owner||!*owner||strchr(owner,'/')||!safe_key(key))
@@ -207,6 +219,10 @@ vr_terminal_file_result vr_terminal_stage_file(int root,const char *owner,
        fstat(file,&held)||!S_ISREG(held.st_mode)||fstatat(parent,leaf,&named,AT_SYMLINK_NOFOLLOW)||
        !S_ISREG(named.st_mode)||!same(&held,&named)){
         result=fail(e,VR_TERMINAL_FILE_UNSAFE,"terminal storage file changed or is not regular");goto done;
+    }
+    /* Check the pinned inode, not an earlier path lookup. */
+    if(newer_than(&named,updated_us)){
+        result=VR_TERMINAL_FILE_UNSAFE;goto done;
     }
     if(!live(cancel)){result=VR_TERMINAL_FILE_CANCELLED;goto done;}
     q=quarantine(root,true);
@@ -246,6 +262,9 @@ done:
     return result;
 }
 bool vr_terminal_stage_verify(int root,const vr_terminal_stage *item,vr_error *e){
+    return vr_terminal_stage_verify_before(root,item,INT64_MAX,e);
+}
+bool vr_terminal_stage_verify_before(int root,const vr_terminal_stage *item,int64_t updated_us,vr_error *e){
     if(!item||!e)return false;
     if(!item->moved)return true;
     if(!item->name[0]||strchr(item->name,'/')||!strcmp(item->name,".")||!strcmp(item->name,".."))
@@ -258,7 +277,7 @@ bool vr_terminal_stage_verify(int root,const vr_terminal_stage *item,vr_error *e
     if(stage<0||!private_dir(stage)||!stage_shape(stage,&origin,&content)||!origin||!content||
        !read_origin(stage,key,&device,&inode,&parent_device,&parent_inode))goto done;
     struct stat st;
-    if(fstatat(stage,"content",&st,AT_SYMLINK_NOFOLLOW)||!S_ISREG(st.st_mode)||
+    if(fstatat(stage,"content",&st,AT_SYMLINK_NOFOLLOW)||!S_ISREG(st.st_mode)||newer_than(&st,updated_us)||
        (uintmax_t)st.st_dev!=device||(uintmax_t)st.st_ino!=inode)goto done;
     char *owned=NULL,*leaf=NULL;
     int parent=parent_of(root,key,&owned,&leaf);
