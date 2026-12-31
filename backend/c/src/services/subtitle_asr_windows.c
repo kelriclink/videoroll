@@ -191,7 +191,7 @@ static bool run_windows(vr_subtitle_execution *s,int *lease,int wav,uint64_t siz
     for(unsigned i=0;ok&&i<windows;i++){
         p->start=i*stride;
         double seconds=fmin(p->window,duration-p->start);
-        s->window_progress=25U+(unsigned)(34.0*fmin(p->start+seconds,duration)/duration);
+        s->window_progress=20U+(unsigned)(35.0*fmin(p->start+seconds,duration)/duration);
         ok=vr_subtitle_check(s,true,e)&&process_window(s,wav,size,audio,i,windows,seconds,fingerprint,
             p->backend==VR_ASR_OV?legacy:NULL,&timeline,e);
     }

@@ -309,10 +309,29 @@ bool vr_subtitle_audio_publish(vr_subtitle_execution *s,vr_storage_new_stream **
         else close(existing.fd);
     }
     ready=ready&&register_asset(s,tx,"audio_wav",key,digest,size,error)&&
-        progress(s,tx,"25","audio_key",key,error)&&command(s,tx,"UPDATE tasks SET status='audio_extracted',updated_at=now()"
+        progress(s,tx,"20","audio_key",key,error)&&command(s,tx,"UPDATE tasks SET status='audio_extracted',updated_at=now()"
         " WHERE id=$1::uuid AND status IN ('created','ingested','downloaded')",1,
         (const char *const[]){s->lease.task_id},false,error);
     return finish(s,tx,ready,&file,1,error);
+}
+
+/* Only the coordinator publishes counts, after all workers in a wave joined.
+ * Keep runtime metrics out of the frozen subtitle request. */
+bool vr_subtitle_report_progress(vr_subtitle_execution *s,unsigned percent,
+    const vr_translation_progress *stats,vr_error *error){
+    vr_db_transaction *tx=NULL;
+    char value[12],detail[320];
+    snprintf(value,sizeof(value),"%u",percent);
+    if(stats)snprintf(detail,sizeof(detail),
+        "{\"completed\":%zu,\"batches\":%zu,\"translated\":%zu,\"rows\":%zu,\"reused\":%zu,\"parallelism\":%zu}",
+        stats->completed,stats->batches,stats->translated,stats->rows,stats->reused,stats->parallelism);
+    if(!begin(s,&tx,true,error))return false;
+    bool ok=progress(s,tx,value,NULL,NULL,error);
+    if(ok&&stats)ok=command(s,tx,
+        "UPDATE operation_inbox SET result_json=jsonb_set(COALESCE(result_json,'{}'::jsonb),"
+        " '{translation_progress}',$3::jsonb) WHERE id=$1::uuid AND lease_token=$2::uuid"
+        " AND lease_until>clock_timestamp()",3,(const char *const[]){s->lease.job_id,s->lease.lease_token,detail},true,error);
+    return finish(s,tx,ok,NULL,0,error);
 }
 
 bool vr_subtitle_save_checkpoint(vr_subtitle_execution *s,const char *key,
@@ -320,7 +339,7 @@ bool vr_subtitle_save_checkpoint(vr_subtitle_execution *s,const char *key,
     vr_db_transaction *tx=NULL;
     if(!begin(s,&tx,true,error))return false;
     char percent[12];
-    snprintf(percent,sizeof(percent),"%u",s->window_progress?s->window_progress:59U);
+    snprintf(percent,sizeof(percent),"%u",s->window_progress?s->window_progress:55U);
     bool ok=lock_row(s,tx,"SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM storage_objects WHERE storage_key=$1)"
         " AND NOT EXISTS(SELECT 1 FROM assets WHERE storage_key=$1)",1,(const char *const[]){key},error)&&
         (!bytes||vr_storage_write_atomic(s->config->storage_root,key,bytes,length,error))&&
@@ -368,6 +387,7 @@ bool vr_subtitle_publish_output(vr_subtitle_execution *s,const vr_subtitle_outpu
     vr_db_transaction *tx=NULL;
     const vr_subtitle_file *f[]={&out->legacy,&out->final,&out->metadata,&out->srt,&out->ass};
     vr_storage_new_file *files[sizeof(f)/sizeof(*f)]={0};
+    if(!vr_subtitle_report_progress(s,98,NULL,error))return false;
     if(!begin(s,&tx,true,error))return false;
     bool ok=lock_row(s,tx,"SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid AND kind='subtitle_srt')",
         1,(const char *const[]){s->lease.task_id},error);
@@ -377,10 +397,10 @@ bool vr_subtitle_publish_output(vr_subtitle_execution *s,const vr_subtitle_outpu
             write_or_reuse(s,f[i],&files[i],error);
     }
     const char *task=s->lease.task_id;
-    if(ok)ok=progress(s,tx,"60","source_segments_key",out->legacy.key,error)&&
+    if(ok)ok=progress(s,tx,"98","source_segments_key",out->legacy.key,error)&&
         command(s,tx,"UPDATE tasks SET status='asr_done',updated_at=now() WHERE id=$1::uuid"
         " AND status IN ('created','ingested','downloaded','audio_extracted')",1,(const char *const[]){task},false,error);
-    if(ok&&out->count)ok=progress(s,tx,"90","final_subtitle_segments_key",out->final.key,error)&&
+    if(ok&&out->count)ok=progress(s,tx,"99","final_subtitle_segments_key",out->final.key,error)&&
         register_track(s,tx,"srt",out->srt.key,out->language,error)&&
         (!out->ass.data||register_track(s,tx,"ass",out->ass.key,out->language,error))&&
         command(s,tx,"UPDATE tasks SET status='subtitle_ready',updated_at=now() WHERE id=$1::uuid"

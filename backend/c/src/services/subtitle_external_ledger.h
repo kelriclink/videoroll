@@ -16,6 +16,13 @@ typedef struct {
     bool paused,stale,db_failed,commit_uncertain;
 } vr_subtitle_execution;
 
+typedef struct {
+    size_t completed,batches,translated,rows,reused,parallelism;
+} vr_translation_progress;
+
+bool vr_subtitle_report_progress(vr_subtitle_execution *s,unsigned percent,
+    const vr_translation_progress *stats,vr_error *error);
+
 bool vr_subtitle_check(vr_subtitle_execution *s,bool force,vr_error *error);
 bool vr_subtitle_guard(void *context,vr_error *error);
 bool vr_subtitle_record_assignment(vr_subtitle_execution *s,vr_error *error);

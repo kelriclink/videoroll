@@ -63,6 +63,7 @@ static const char overview_sql[]=
     " WHERE c.bucket='attention' ORDER BY c.updated_at DESC LIMIT 6) x),'[]'::jsonb),\n"
     " 'jobs',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM (SELECT id,task_id,title,stage,original_stage,state,started_at,created_at,updated_at,left(last_error,300) error,\n"
     " external_ticket IS NOT NULL AS external,subtitle_progress,download_progress,publish_progress,\n"
+    " result->'translation_progress' translation_progress,\n"
     " result->'render_progress' render_progress,result->'dubbing_progress' dubbing_progress,result->'asr_assignment' asr_assignment\n"
     " FROM live ORDER BY (state='running') DESC,updated_at DESC LIMIT 40) x),'[]'::jsonb),\n"
     " 'local_render',jsonb_build_object(\n"
