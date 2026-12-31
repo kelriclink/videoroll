@@ -442,6 +442,11 @@ static bool completion_p2_settlement(vr_db_transaction *transaction,
                               storage_key, asset_id, result_json}, true);
 }
 
+static const char task_rendered_sql[] =
+    "UPDATE tasks SET status='rendered'::task_status,updated_at=now()"
+    " WHERE id=$1::uuid AND status::text IN"
+    " ('created','ingested','downloaded','audio_extracted','asr_done','translated','subtitle_ready')";
+
 static bool completion_settle_external(vr_db_pool *database, const char *root,
                                        const vr_receipt_asset *verified,
                                        const char *job_id,
@@ -696,6 +701,11 @@ static bool completion_settle_external(vr_db_pool *database, const char *root,
             }
         }
     }
+    /* An uploaded P1 (unlike a noop) only registered an asset in the first
+     * transaction. Promote the task with its handoff, never on a collision. */
+    if (!strcmp(peek_stage, "render") && strcmp(task_state, "RENDERED") != 0 &&
+        !completion_tx_command(transaction, task_rendered_sql, 1,
+                               (const char *const[]){task_id}, true)) goto done;
     if (!completion_tx_command(transaction, job_update_sql, 3,
             (const char *const[]){result_json, job_id, ticket}, true) ||
         !completion_tx_command(transaction, job_event_sql, 4,
@@ -914,10 +924,6 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
         " SELECT gen_random_uuid(),$1::uuid,'video_final'::asset_kind,$2,$3,$4::bigint"
         " WHERE NOT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid"
         " AND kind::text='video_final' AND storage_key=$2)";
-    static const char task_rendered_sql[] =
-        "UPDATE tasks SET status='rendered'::task_status,updated_at=now()"
-        " WHERE id=$1::uuid AND status::text IN"
-        " ('created','ingested','downloaded','audio_extracted','asr_done','translated','subtitle_ready')";
     static const char execution_complete_sql[] =
         "UPDATE render_executions SET state='completed',progress=100,output_json=$4::jsonb,"
         " lease_until=NULL,finished_at=now(),updated_at=now()"

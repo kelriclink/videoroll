@@ -48,16 +48,18 @@ int vr_media_worker_main(vr_media_role worker) {
         return 2;
     }
     const char *backend = getenv("VIDEOROLL_V2_DUBBING_BACKEND");
-    if ((!render && config.remote_renderer_enabled) || config.worker_gateway ||
+    const char *skip_mode = getenv("VIDEOROLL_V2_C_DUBBING_SKIP_ONLY");
+    const bool dubbing_skip = dubbing && skip_mode && !strcmp(skip_mode, "true") &&
+                              (!backend || !strcmp(backend, "youdub"));
+    /* The skip-only role validates a committed P1 and writes DB receipts;
+     * this does not authorize remote inference, downloads or subtitles. */
+    if ((!render && !dubbing_skip && config.remote_renderer_enabled) || config.worker_gateway ||
         (backend && strcmp(backend, "index-echo") == 0)) {
         (void)fprintf(stderr, "%s requires %s without a Worker gateway or Index-Echo\n", role,
                       render ? "native scheduling" : "local execution");
         return 2;
     }
 
-    const char *skip_mode = getenv("VIDEOROLL_V2_C_DUBBING_SKIP_ONLY");
-    const bool dubbing_skip = dubbing && skip_mode && !strcmp(skip_mode, "true") &&
-                              (!backend || !strcmp(backend, "youdub"));
     if (dubbing && !dubbing_skip && !vr_dubbing_runtime_ready(&config)) {
         (void)fprintf(stderr, "dubbing-worker requires an isolated local YouDub runtime\n");
         return 2;

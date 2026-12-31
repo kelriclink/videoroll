@@ -52,8 +52,8 @@ def exercise(pg):
     seed("credible", enabled)
     seed("string", enabled, speech="true")
     seed("enabled-override", {**ordinary, "dubbing": {"enabled": True}})
-    seed("without-opt-out", {"auto_dub_p2": False})
-    seed("auto-publish", {**ordinary, "auto_publish": True})
+    seed("without-opt-out", {"auto_dub_p2": False}, reason=DISABLED)
+    seed("auto-publish", {**ordinary, "auto_publish": True}, reason=DISABLED)
     seed("paused", flow_state="paused")
     seed("canceled", task_state="canceled")
     seed("unfinished-render", render="pending")
@@ -97,7 +97,7 @@ def exercise(pg):
     with ThreadPoolExecutor(2) as workers:
         assert sorted(workers.map(lambda _: run(t, w), range(2))) == [0, 1]
     assert run(t, w) == 0
-    assert [run() for _ in range(4)] == [1, 1, 1, 0]
+    assert [run() for _ in range(6)] == [1, 1, 1, 1, 1, 0]
     after = snapshot()
     for name, (task, flow, job, reason) in cases.items():
         if not reason:
@@ -115,7 +115,7 @@ def exercise(pg):
         assert len(events) == 2 and [job, "job.succeeded", {"stage": "dubbing", "result": op["result"]}] in events
         assert any(e[:2] == [job, "job.claimed"] for e in events)
     assert pg.sql("SELECT count(*) FROM publish_jobs") == "0"
-    print(f"dubbing_skip: {len(cases)} cases passed, 4 unique skipped jobs, 0 publications")
+    print(f"dubbing_skip: {len(cases)} cases passed, 6 unique skipped jobs, 0 publications")
 
 
 def main():

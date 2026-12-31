@@ -1,13 +1,15 @@
 #include "dubbing_skip.h"
+#include "render_skip_sql.h"
+#include <string.h>
 
 /* Only an untouched ordinary operation is eligible. A retry, manual request,
  * remote ticket or a previous P2 must be handled by its original owner. */
-static const char candidate_sql[]=
+static const char candidate_prefix[]=
     "SELECT j.id,w.id,t.id,j.generation,policy.reason FROM tasks t"
     " JOIN vr2_workflows w ON w.task_id=t.id JOIN operation_inbox j ON j.workflow_id=w.id"
     " AND j.task_id=t.id AND j.generation=w.generation AND j.runtime_engine='rust-v2'"
     " JOIN vr2_jobs r ON r.workflow_id=w.id AND r.task_id=t.id AND r.generation=w.generation"
-    " AND r.stage='render' AND r.state='succeeded' AND r.external_ticket IS NULL"
+    " AND r.stage='render' AND r.state='succeeded'"
     " CROSS JOIN LATERAL (SELECT CASE WHEN NOT COALESCE("
     " CASE WHEN jsonb_typeof(w.configuration#>'{dubbing,enabled}')='boolean' THEN w.configuration#>'{dubbing,enabled}'='true'::jsonb END,"
     " CASE WHEN jsonb_typeof(w.configuration->'auto_dub_p2')='boolean' THEN w.configuration->'auto_dub_p2'='true'::jsonb END,"
@@ -38,12 +40,13 @@ static const char candidate_sql[]=
     " AND NOT EXISTS(SELECT 1 FROM operation_inbox p WHERE p.operation_key='vr2:'||w.id::text||':publish:'||j.generation::text)"
     " AND NOT EXISTS(SELECT 1 FROM vr2_workflows n WHERE n.task_id=t.id AND n.generation>w.generation)"
     " AND NOT EXISTS(SELECT 1 FROM operation_inbox p WHERE p.task_id=t.id AND p.stage IN ('dubbing','publish') AND p.id<>j.id)"
-    " AND NOT EXISTS(SELECT 1 FROM render_executions WHERE task_id=t.id OR job_id=j.id)"
     " AND NOT EXISTS(SELECT 1 FROM assets WHERE task_id=t.id AND kind IN ('video_dubbed','dubbing_audio'))"
     " AND NOT EXISTS(SELECT 1 FROM dubbing_jobs WHERE task_id=t.id)"
     " AND NOT EXISTS(SELECT 1 FROM publish_jobs WHERE task_id=t.id)"
     " AND NOT EXISTS(SELECT 1 FROM publish_batches WHERE task_id=t.id)"
-    " AND NOT EXISTS(SELECT 1 FROM app_settings WHERE key='workflow.global_pause' AND value_json->'paused'='true'::jsonb)"
+    " AND NOT EXISTS(SELECT 1 FROM app_settings WHERE key='workflow.global_pause' AND value_json->'paused'='true'::jsonb)";
+static const char candidate_tail[]=
+    VR_SKIP_RENDER_EVIDENCE(" FOR SHARE OF x,a,o,b SKIP LOCKED")
     " ORDER BY t.priority DESC,j.available_at,j.id LIMIT 1 FOR UPDATE OF t,w,j,r SKIP LOCKED";
 
 /* No external work is performed, so claim and success share one transaction.
@@ -69,6 +72,9 @@ bool vr_dubbing_skip_tick(vr_db_pool *db,const char *task,const char *workflow,
                           bool *worked,vr_error *error) {
     vr_db_transaction *tx=NULL;
     vr_db_result *gate=NULL,*first=NULL,*locked=NULL,*done=NULL;
+    char candidate_sql[sizeof(candidate_prefix)+sizeof(candidate_tail)-1];
+    memcpy(candidate_sql,candidate_prefix,sizeof(candidate_prefix)-1);
+    memcpy(candidate_sql+sizeof(candidate_prefix)-1,candidate_tail,sizeof(candidate_tail));
     bool ok=false,completed=false;
     if (worked) *worked=false;
     if (!db||!worked||!error||((task==NULL)!=(workflow==NULL))||(task&&(!*task||!*workflow))) {

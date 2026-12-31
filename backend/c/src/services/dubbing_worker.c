@@ -309,7 +309,7 @@ static bool run_tick(vr_db_pool *db,const vr_config *config,const char *task,
     if (backend&&!strcmp(backend,"index-echo")) return true;
     /* Disabled and silent ordinary workflows need no model. This path
      * only writes the skipped receipt and enqueues the publish stage. */
-    if (!config->worker_gateway&&!config->remote_renderer_enabled&&(!backend||!strcmp(backend,"youdub"))) {
+    if (!config->worker_gateway&&(!backend||!strcmp(backend,"youdub"))) {
         if (!vr_dubbing_skip_tick(db,task,workflow,handed_off,error)) return false;
         if (*handed_off) return true;
     }

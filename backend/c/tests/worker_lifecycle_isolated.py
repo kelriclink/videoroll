@@ -150,6 +150,62 @@ def side_branches(f, binary, env):
     print('PASS early parallel P2 success/failure leaves P1 intact; published P2 completes at dubbing only')
 
 
+def skips(f, binary, env):
+    env = dict(env, VIDEOROLL_V2_STANDALONE='true', VIDEOROLL_V2_NATIVE_OUTBOX_ONLY='true',
+               VIDEOROLL_V2_C_PUBLISH_SKIP_WORKER='true', VIDEOROLL_V2_REMOTE_RENDER='true')
+    ready = []
+    for case in ('disabled', 'silent', 'publish-enabled', 'bad-pin', 'bad-receipt', 'active', 'bad-publish'):
+        item = seed(f)
+        e, j, w, key = item
+        t = key.split('/')[2]
+        config = {'auto_dub_p2': case == 'silent', 'auto_publish': case == 'publish-enabled'}
+        f.sql(f"""UPDATE pipeline_runs SET request_json='{json.dumps(config)}' WHERE id='{w}';
+            UPDATE operation_inbox SET operation_key='vr2:{w}:render:1' WHERE id='{j}'""")
+        if case == 'silent':
+            f.sql(f"""INSERT INTO vr2_jobs(id,task_id,workflow_id,stage,generation,operation_key,state,result)
+                VALUES(gen_random_uuid(),'{t}','{w}','subtitle',1,'vr2:{w}:subtitle:1','succeeded','{{"no_speech":true}}')""")
+        render(f, binary, env)
+        success(f, item)
+        assert f.sql(f"SELECT status FROM tasks WHERE id='{t}'") == 'rendered'
+        if case == 'bad-pin':
+            f.sql(f"UPDATE storage_object_refs SET owner_id=gen_random_uuid() WHERE storage_key='{key}'")
+        if case == 'bad-receipt':
+            f.sql(f"UPDATE operation_inbox SET result_json='{{}}' WHERE id='{j}'")
+        if case == 'active':
+            f.sql(f"UPDATE render_executions SET state='uploading',lease_until=now()+interval '1 hour' WHERE id='{e}'")
+        prior = snapshot(f, item)
+        if case == 'silent':
+            with resident(binary, 'dubbing-worker', dict(env, VIDEOROLL_V2_C_DUBBING_SKIP_ONLY='true'),
+                          f.root / 'skip.log') as p:
+                wait_for(p, lambda: f.sql(f"SELECT current_stage FROM pipeline_runs WHERE id='{w}'") == 'publish')
+        else:
+            result = subprocess.run([binary, 'dubbing-tick', t, w], env=env, text=True, capture_output=True, timeout=10)
+            if case in ('bad-pin', 'bad-receipt', 'active'):
+                assert 'handed-off' not in result.stdout and snapshot(f, item) == prior, result
+                continue
+            assert result.returncode == 0 and result.stdout.strip() == 'handed-off', result
+        reason = f.sql(f"SELECT result->>'skipped' FROM vr2_jobs WHERE workflow_id='{w}' AND stage='dubbing'")
+        assert ('no credible speech' if case == 'silent' else 'disabled') in reason
+        if case == 'bad-publish':
+            f.sql(f"UPDATE storage_objects SET checksum_sha256=repeat('0',64) WHERE storage_key='{key}'")
+        ready.append((case, item, snapshot(f, item)))
+    ids = ','.join(f"'{item[2]}'" for case, item, _ in ready if case in ('silent', 'disabled'))
+    with resident(binary, 'publish-worker', env, f.root / 'publish.log') as p:
+        wait_for(p, lambda: f.sql(f"SELECT count(*) FROM pipeline_runs WHERE id IN ({ids}) AND state='succeeded'") == '2')
+    for case, item, previous in ready:
+        if case in ('bad-publish', 'publish-enabled'):
+            assert snapshot(f, item) == previous
+            continue
+        e, j, w, key = item
+        assert f.sql(f"""SELECT w.current_stage,w.state,r.external_ticket=e.id::text,r.result_json=e.output_json,
+            (SELECT count(*) FROM vr2_jobs WHERE workflow_id=w.id AND stage IN ('publish','cleanup')
+              AND state='succeeded' AND result ? 'skipped') FROM pipeline_runs w JOIN operation_inbox r ON r.workflow_id=w.id
+            JOIN render_executions e ON e.job_id=r.id WHERE e.id='{e}'""") == 'cleanup|succeeded|t|t|2'
+        assert (f.root / key).is_file()
+    assert f.sql('SELECT (SELECT count(*) FROM publish_jobs),(SELECT count(*) FROM publish_batches)') == '0|0'
+    print('PASS remote P1 -> disabled/silent P2 -> publish-worker -> cleanup, enabled and corrupted evidence held')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--c', required=True, type=Path)
@@ -163,7 +219,7 @@ def main():
             f.init()
             assert int(f.sql('SHOW server_version_num')) // 10000 == 18
             env = dict(env, DATABASE_URL=f.db, VIDEOROLL_V2_INTERNAL_TOKEN=f.token, VIDEOROLL_V2_STORAGE_ROOT=tmp)
-            for check in (drift, callback, successors, side_branches):
+            for check in (drift, callback, successors, side_branches, skips):
                 check(f, args.c.resolve(strict=True), env)
         finally:
             f.close()

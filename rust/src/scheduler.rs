@@ -2509,6 +2509,14 @@ impl Scheduler {
             )
             .await?;
         }
+        if stage == Stage::Render && result["remote_completed"] == true && task_state != "RENDERED" {
+            let promoted = sqlx::query("UPDATE tasks SET status='rendered',updated_at=now() WHERE id=$1
+                AND status IN ('created','ingested','downloaded','audio_extracted','asr_done','translated','subtitle_ready')")
+                .bind(task_id).execute(&mut *tx).await?;
+            if promoted.rows_affected() != 1 {
+                return Err(AppError::Conflict("unexpected render task state".into()));
+            }
+        }
         Self::settle_locked(&mut tx, &item, result).await?;
         tx.commit().await?;
         Ok(())

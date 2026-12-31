@@ -1,18 +1,19 @@
 #include "videoroll/publish_skip.h"
+#include "render_skip_sql.h"
 
 #include <string.h>
 
 #define PUBLISH_SKIP "automatic publishing has no enabled platform targets"
 #define CLEANUP_SKIP "no verified completed publishing batch; retain the video for review"
 
-/* Deliberately limited to the untouched ordinary local path. Do not claim
+/* Deliberately limited to untouched ordinary operations. Do not claim
  * enabled, legacy, manual, stale generation or uncertain publication work. */
-static const char candidate_sql[] =
+static const char candidate_prefix[] =
     "SELECT j.id,w.id,t.id,w.generation,j.stage,d.status FROM vr2_workflows w"
     " JOIN tasks t ON t.id=w.task_id JOIN operation_inbox j ON j.workflow_id=w.id"
     " AND j.task_id=t.id AND j.generation=w.generation AND j.runtime_engine='rust-v2'"
-    " JOIN operation_inbox r ON r.workflow_id=w.id AND r.task_id=t.id AND r.generation=w.generation"
-    " AND r.stage='render' AND r.runtime_engine='rust-v2' AND r.status='succeeded' AND r.external_ticket IS NULL"
+    " JOIN vr2_jobs r ON r.workflow_id=w.id AND r.task_id=t.id AND r.generation=w.generation"
+    " AND r.stage='render' AND r.state='succeeded'"
     " JOIN operation_inbox d ON d.workflow_id=w.id AND d.task_id=t.id AND d.generation=w.generation"
     " AND d.stage='dubbing' AND d.runtime_engine='rust-v2' AND d.external_ticket IS NULL"
     " AND (d.status='succeeded' OR (d.status='failed' AND w.configuration->'parallel_youdub'='true'::jsonb))"
@@ -43,7 +44,6 @@ static const char candidate_sql[] =
     " AND p.external_ticket IS NULL AND p.result_json=jsonb_build_object('skipped','" PUBLISH_SKIP "'))))"
     " AND NOT EXISTS(SELECT 1 FROM pipeline_runs n WHERE n.task_id=t.id AND n.id<>w.id"
     " AND (n.generation>w.generation OR n.engine<>'rust-v2'))"
-    " AND NOT EXISTS(SELECT 1 FROM render_executions x WHERE x.task_id=t.id)"
     " AND NOT EXISTS(SELECT 1 FROM publish_jobs p WHERE p.task_id=t.id)"
     " AND NOT EXISTS(SELECT 1 FROM publish_batches p WHERE p.task_id=t.id)"
     " AND NOT EXISTS(SELECT 1 FROM operation_inbox p WHERE p.task_id=t.id AND p.stage IN ('publish','cleanup')"
@@ -51,7 +51,9 @@ static const char candidate_sql[] =
     " OR (p.stage=j.stage AND p.id<>j.id)))"
     " AND NOT EXISTS(SELECT 1 FROM workflow_events e WHERE e.job_id=j.id AND e.kind IN"
     " ('job.claimed','job.succeeded','job.awaiting','job.failed_attempt'))"
-    " AND NOT EXISTS(SELECT 1 FROM app_settings WHERE key='workflow.global_pause' AND value_json->'paused'='true')"
+    " AND NOT EXISTS(SELECT 1 FROM app_settings WHERE key='workflow.global_pause' AND value_json->'paused'='true')";
+static const char candidate_tail[] =
+    VR_SKIP_RENDER_EVIDENCE(" FOR SHARE OF x,a,o,b SKIP LOCKED")
     " ORDER BY t.priority DESC,j.available_at,j.id LIMIT 1 FOR UPDATE OF t,w,j,r,d SKIP LOCKED";
 
 /* Receipt, next stage and both events commit together, or none do. A
@@ -81,6 +83,9 @@ static const char complete_sql[] =
 bool vr_publish_skip_tick(vr_db_pool *db, bool *worked, vr_error *error) {
     vr_db_transaction *tx=NULL;
     vr_db_result *gate=NULL,*first=NULL,*locked=NULL,*done=NULL;
+    char candidate_sql[sizeof(candidate_prefix)+sizeof(candidate_tail)-1];
+    memcpy(candidate_sql,candidate_prefix,sizeof(candidate_prefix)-1);
+    memcpy(candidate_sql+sizeof(candidate_prefix)-1,candidate_tail,sizeof(candidate_tail));
     bool ok=false, changed=false;
     if (worked) *worked=false;
     if (!db || !worked) {

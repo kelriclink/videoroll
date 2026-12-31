@@ -3,6 +3,7 @@
 
 #include "videoroll/consumer_ready.h"
 #include "bilibili_native_authority.h"
+#include "render_skip_sql.h"
 
 /* PID visibility is opt-in. A missing monitor is not evidence of zero workers.
  * Only the inference role publishes heartbeats; skip-only never does. */
@@ -82,14 +83,14 @@ static const char task_media_conditions[] =
     " WHEN (consumer='publish_skip' AND (j.max_attempts<>1 OR EXISTS(SELECT FROM operation_inbox c WHERE c.workflow_id=w.id AND c.stage='cleanup')))"
     " OR (consumer='cleanup' AND j.max_attempts<>5) THEN '发布或清理作业的重试上限或后续作业不符合跳过策略。'"
     " WHEN NOT EXISTS(SELECT FROM vr2_jobs r WHERE r.workflow_id=w.id AND r.task_id=task.id AND r.generation=w.generation"
-    " AND r.stage='render' AND r.state='succeeded' AND r.external_ticket IS NULL) THEN '缺少本代工作流的本地渲染成功记录。'"
+    " AND r.stage='render' AND r.state='succeeded'" VR_SKIP_RENDER_EVIDENCE("")
+    ") THEN '缺少本代渲染成功记录，或远程回执、资产与工作流引用不一致。'"
     " WHEN consumer<>'dubbing_skip' AND NOT EXISTS(SELECT FROM vr2_jobs d WHERE d.workflow_id=w.id AND d.task_id=task.id"
     " AND d.generation=w.generation AND d.stage='dubbing' AND d.external_ticket IS NULL AND (d.state='succeeded'"
     " OR (d.state='failed' AND cfg->'parallel_youdub'='true'::jsonb))) THEN '配音尚未完成，不满足跳过发布的条件。'"
     " WHEN consumer='cleanup' AND NOT EXISTS(SELECT FROM vr2_jobs p WHERE p.workflow_id=w.id AND p.generation=w.generation"
     " AND p.stage='publish' AND p.state='succeeded' AND p.result->>'skipped'='automatic publishing has no enabled platform targets')"
     " THEN '缺少跳过发布的成功回执，清理消费者不能领取。'"
-    " WHEN EXISTS(SELECT FROM render_executions WHERE task_id=task.id) THEN '存在远程渲染记录，不能走本地跳过策略。'"
     " WHEN EXISTS(SELECT FROM publish_jobs WHERE task_id=task.id) OR EXISTS(SELECT FROM publish_batches WHERE task_id=task.id)"
     " THEN '已有发布作业或批次，不能重复跳过。'"
     " WHEN consumer='dubbing_skip' AND (EXISTS(SELECT FROM dubbing_jobs WHERE task_id=task.id) OR EXISTS(SELECT FROM assets"
