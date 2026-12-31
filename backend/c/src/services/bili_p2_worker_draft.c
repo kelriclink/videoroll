@@ -33,6 +33,12 @@ static bool authority(void){return vr_p2_fixture_authority();}
 static bool scope(const char *marker,const vr_bili_p2_worker_operator *op,vr_error *e){
     return authority()&&uuid(marker)&&op&&op->current_actor&&op->current_actor(op->context,marker,e);
 }
+#elif defined(VR_BILI_PRODUCTION_WORKER)
+#include "bili_p2_native_private.h"
+static bool authority(void){return true;}
+static bool scope(const char *marker,const vr_bili_p2_worker_operator *op,vr_error *e){
+    return uuid(marker)&&op&&op->current_actor==vr_bili_p2_current_actor&&op->current_actor(op->context,marker,e);
+}
 #else
 static bool authority(void){
 #if defined(VR_ENABLE_QUALIFIED_BILI_P2_WORKER_DRAFT) && VR_ENABLE_QUALIFIED_BILI_P2_WORKER_DRAFT == 1
@@ -192,6 +198,12 @@ static vr_bili_p2_worker_result claim(bool historical_only,vr_db_pool *db,const 
         " AND isfinite(p2_created_at) AND isfinite(updated_at) AND (p2_claimed_at IS NULL OR isfinite(p2_claimed_at)) AND (p2_finished_at IS NULL OR isfinite(p2_finished_at)),p2_finished_at::text,"
         " CASE WHEN runtime_engine='rust-historical-p2-append' AND octet_length(request_json::text)<=4096 THEN request_json::text END"
         " FROM operation_inbox p WHERE p2_state IN ('queued','uploaded') AND ((runtime_engine='rust-v2' AND stage='publish') OR runtime_engine='rust-historical-p2-append')"
+#if defined(VR_BILI_PRODUCTION_WORKER) && !defined(VR_TEST_ONLY_P2_FIXTURE)
+        " AND runtime_engine='rust-v2' AND status='succeeded' AND result_json @> '{\"native_bilibili\":true,\"confirmed\":true,\"parts\":1}'::jsonb"
+        " AND result_json#>>'{publication_binding,credential_sha256}' ~ '^[a-f0-9]{64}$'"
+        " AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=p.workflow_id AND w.configuration ? 'bilibili_direct_v1')"
+        " AND NOT COALESCE((SELECT value_json->'bilibili'='false'::jsonb FROM app_settings WHERE key='publish.platforms'),false)"
+#endif
         " AND (NOT $1::boolean OR (runtime_engine='rust-historical-p2-append' AND status='completed' AND workflow_id IS NULL AND stage IS NULL))"
         " AND NOT EXISTS(SELECT 1 FROM vr2_bilibili_subtitle_syncs s WHERE s.publish_job_id=p.id AND s.state IN ('running','submitting'))"
         " ORDER BY p2_created_at LIMIT 1 FOR UPDATE SKIP LOCKED",1,(const char *[]){historical_only?"true":"false"},&r,e))goto out;
@@ -408,7 +420,11 @@ vr_bili_p2_worker_result vr_bili_p2_historical_step(vr_db_pool *db, const char *
     if (!*pending) {
         *pending = calloc(1,sizeof(**pending));
         if (!*pending) return VR_P2_WORKER_HELD;
+#if defined(VR_BILI_PRODUCTION_WORKER) && !defined(VR_TEST_ONLY_P2_FIXTURE)
+        result = claim(false,db,marker,op,cancel,&(*pending)->worker,error);
+#else
         result = claim(true,db,marker,op,cancel,&(*pending)->worker,error);
+#endif
         if (result != VR_P2_WORKER_READY) goto done;
         p = (*pending)->worker;
         result = vr_bili_p2_worker_initial_draft(p,cancel,error);

@@ -580,7 +580,7 @@ vr_bili_wire_outcome vr_bili_wire_owner_draft(const vr_bili_wire_operator *op,in
     /* Preserve only the original append payload's read fields, never
      * unrelated account/author/debug JSON. Complete typed owner proof and
      * fresh post-edit owner verification belong to the trusted caller. */
-    static const char *archive_fields[]={"aid","title","cover","cover43","copyright","source","tid","tag","desc","desc_v2",
+    static const char *archive_fields[]={"aid","bvid","title","cover","cover43","copyright","source","tid","tag","desc","desc_v2",
        "desc_format_id","dynamic","recreate","interactive","act_reserve_create","no_disturbance","no_reprint","subtitle",
        "dolby","lossless_music","up_selection_reply","up_close_reply","up_close_danmu","web_os","is_only_self","topic_id",
        "mission_id","is_360","neutral_mark","human_type2"};

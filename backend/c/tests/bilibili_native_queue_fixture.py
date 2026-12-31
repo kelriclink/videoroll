@@ -40,7 +40,36 @@ class Platform(BaseHTTPRequestHandler):
         q = parse_qs(u.query, keep_blank_values=True)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         status = 200
-        if u.path == "/x/vupre/web/topic/search":
+        if u.path == "/x/vupre/web/archive/view":
+            assert self.headers["Cookie"] == COOKIE and q["aid"] == ["12345"]
+            s.calls.append("owner")
+            response = {"code": 0, "data": {"archive": {"aid": 12345, "bvid": "BV_fixture", "title": "Original",
+                        "copyright": 1, "tid": 21, "tag": "sample", "desc": "example"}, "videos": s.videos}}
+        elif u.path == "/x/vu/web/edit":
+            assert self.headers["Cookie"] == COOKIE and q["csrf"] == [CSRF]
+            data = json.loads(body)
+            assert data["csrf"] == CSRF and data["aid"] == 12345 and data["title"] == "Original"
+            assert [v["cid"] for v in data["videos"]] == [41001, 41002]
+            assert data["videos"][1]["title"] == "Dubbed"
+            s.videos = data["videos"]
+            s.calls.append("edit")
+            response = {"code": 0}
+        elif u.path == "/x/web-interface/view":
+            assert self.headers["Cookie"] == COOKIE and q["aid"] == ["12345"]
+            s.calls.append("view")
+            response = {"code": 0, "data": {"aid": 12345, "bvid": "BV_fixture", "pages": s.videos}}
+        elif u.path == "/x/upload/web/image":
+            assert self.headers["Cookie"] == COOKIE and q["csrf"] == [CSRF]
+            assert b'filename="videoroll.' in body and b"00:00:00,000 --> 00:00:00,500" in body
+            s.calls.append("upload-srt")
+            response = {"code": 0, "data": {"location": "/bfs/subtitle/sample.srt"}}
+        elif u.path == "/x/v2/dm/subtitle/draft/preSave":
+            form = parse_qs(body.decode())
+            assert form["csrf"] == [CSRF] and form["oid"] == [str(s.videos[-1]["cid"])]
+            lan = json.loads(form["files"][0])[0]["lan"]
+            s.calls.append("preSave-" + lan)
+            response = {"code": 0}
+        elif u.path == "/x/vupre/web/topic/search":
             assert self.headers["Cookie"] == COOKIE
             s.calls.append("activity")
             response = {"code": 0, "data": {"result": {"topics": [
@@ -62,7 +91,7 @@ class Platform(BaseHTTPRequestHandler):
             assert q["size"] == [str(len(s.media))]
             s.calls.append("preupload")
             response = {"OK": 1, "endpoint": "//fixture.bilivideo.com", "upos_uri": "upos://bucket/fixture.mp4",
-                        "auth": "synthetic-upos", "biz_id": 41001, "chunk_size": s.chunk}
+                        "auth": "synthetic-upos", "biz_id": 41002 if "owner" in s.calls else 41001, "chunk_size": s.chunk}
         elif u.path == "/bucket/fixture.mp4":
             assert self.headers.get("Cookie") is None and self.headers["x-upos-auth"] == "synthetic-upos"
             if self.command == "POST" and "uploads" in q:
@@ -133,12 +162,17 @@ def seed_native(root, media, with_options):
     if with_options:
         cover, srt = f"v2/artifacts/{task}/cover.png", f"v2/sub/{task}/subtitle.srt"
         patch = {"desc": "X" * 1800, "topic_id": 19, "mission_id": 20, "activity_name": "Fixture topic"}
+        timeline = json.dumps({"source_language": "en", "target_language": "zh", "translation": True,
+                               "source": [{"start_ms": 0, "end_ms": 500, "text": "sample"}],
+                               "translated": [{"start_ms": 0, "end_ms": 500, "text": "测试"}]}).encode()
         for path, kind, raw in [(cover, "cover_image", b"\x89PNG\r\n\x1a\nsynthetic"),
+                                (srt.replace("subtitle.srt", "segments.json"), "segments_json", timeline),
                                 (srt, "subtitle_srt", b"1\n00:00:00,000 --> 00:00:00,500\nfixture\n")]:
             file = root / path
-            file.parent.mkdir(parents=True)
+            file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(raw)
-            f.sql(f"""INSERT INTO assets(id,task_id,kind,storage_key) VALUES(gen_random_uuid(),'{task}','{kind}','{path}');
+            f.sql(f"""INSERT INTO assets(id,task_id,kind,storage_key,sha256,size_bytes)
+                VALUES(gen_random_uuid(),'{task}','{kind}','{path}','{hashlib.sha256(raw).hexdigest()}',{len(raw)});
               INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)
                 VALUES('{path}','{hashlib.sha256(raw).hexdigest()}',{len(raw)},'live',now()+interval '1 hour');
               INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role) VALUES('{path}','task','{task}','{kind}');""")
@@ -177,6 +211,33 @@ def admit_task(root, db, media):
     return f.sql(f"SELECT id FROM vr2_jobs WHERE task_id='{task}' AND stage='publish'"), original
 
 
+def admit_p2(root, db, job, media):
+    task = f.sql(f"SELECT task_id FROM vr2_jobs WHERE id='{job}'")
+    workflow, dub = str(uuid4()), str(uuid4())
+    video, raw, sub = f"v2/dubbing/{task}/{dub}.mp4", f"v2/raw/{task}/raw.mp4", f"v2/sub/{task}/subtitle.srt"
+    (root / video).parent.mkdir(parents=True)
+    (root / video).write_bytes(media)
+    f.sql(f"""DELETE FROM app_settings WHERE key LIKE 'runtime.bilibili.throttle.%';
+        INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)
+          VALUES('{workflow}','{task}',2,'succeeded','dubbing','{{}}');
+        INSERT INTO vr2_jobs(id,workflow_id,task_id,stage,generation,operation_key,state,result,available_at)
+          VALUES('{dub}','{workflow}','{task}','dubbing',2,'fixture:{dub}','succeeded','{{}}',now());
+        INSERT INTO assets(id,task_id,kind,storage_key) VALUES(gen_random_uuid(),'{task}','video_raw','{raw}'),
+          (gen_random_uuid(),'{task}','video_dubbed','{video}');
+        INSERT INTO storage_objects(storage_key,checksum_sha256,size_bytes,state,retain_until)
+          VALUES('{video}','{hashlib.sha256(media).hexdigest()}',{len(media)},'live',now()+interval '2 days');
+        UPDATE operation_inbox SET dubbing_source_video_key='{raw}',dubbing_source_srt_key='{sub}',
+          dubbing_output_video_key='{video}',dubbing_model_job_id=gen_random_uuid(),dubbing_model_status='succeeded',
+          dubbing_run_created_at=now() WHERE id='{dub}';""")
+    api = f.start(f.C, root, db, extra_env={"VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI": "true"})
+    try:
+        from bilibili_p2_admission_differential import call
+        response = call(api[2], (task, job), {"dubbing_job_id": dub, "title": "Dubbed"})
+        assert response[0] == 200, response
+    finally:
+        f.stop(api)
+
+
 def run(binary, root, db):
     path = root / "synthetic.mp4"
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=10",
@@ -194,6 +255,7 @@ def run(binary, root, db):
                                    ("rejected", "failed|failed||"), ("disconnect", "unknown|unknown||"),
                                    ("task-action", "succeeded|published|12345|")]:
                 s.mode, s.calls, s.errors, s.attempts, s.part_two = mode, [], [], {}, Event()
+                s.videos = [{"cid": 41001, "title": "Original", "filename": "original"}]
                 job, original = (admit_task(root, db, s.media) if mode == "task-action" else
                                  seed_native(root, s.media, mode == "shorten"))
                 args = [binary, db, root, str(s.server_port)]
@@ -210,6 +272,27 @@ def run(binary, root, db):
                 assert s.calls.count("create") == (2 if mode == "shorten" else 1)
                 if mode == "shorten":
                     assert s.calls.count("activity") == 2 and s.calls.count("cover") == 1
+                    f.sql(f"UPDATE vr2_bilibili_subtitle_syncs SET next_attempt_at=now() WHERE publish_job_id='{job}'")
+                    args.append("subtitles")
+                    child = tick()
+                    result = f.sql(f"SELECT state,last_error FROM vr2_bilibili_subtitle_syncs WHERE publish_job_id='{job}'")
+                    assert child.returncode == 0 and result == "submitted|", (result, child.stderr, s.calls, s.errors)
+                    assert s.calls.count("preSave-zh") == 1 and s.calls.count("preSave-en") == 1
+                    assert tick().stdout.strip() == "0"
+                    admit_p2(root, db, job, s.media)
+                    args[-1] = "p2"
+                    child = tick()
+                    state = f.sql(f"SELECT p2_state,p2_uploaded_cid,p2_last_error FROM operation_inbox WHERE id='{job}'")
+                    assert child.returncode == 0 and state == 'published|41002|', (state, child.stderr, s.calls, s.errors)
+                    assert tick().stdout.strip() == "0" and s.calls.count("edit") == 1 and s.calls.count("owner") == 3
+                    args[-1] = "subtitles"
+                    child = tick()
+                    sync = f.sql(f"SELECT bili_sync_state,bili_sync_parts FROM operation_inbox WHERE id='{job}'")
+                    assert sync == 'submitted|2' and child.returncode == 0, (sync, child.stderr, s.calls, s.errors)
+                    assert s.calls.count("preSave-zh") == 2 and s.calls.count("preSave-en") == 1 and not s.errors
+                    assert tick().stdout.strip() == "0"
+                    print("P2: admitted, uploaded, edited, owner CID confirmed, only new subtitle submitted", flush=True)
+                    args.pop()
                 if mode == "task-action":
                     assert s.calls.count("predict") == 1
                     assert f.sql(f"""SELECT b.state,(SELECT count(*) FROM outbox_events e WHERE e.aggregate_id=b.id::text),

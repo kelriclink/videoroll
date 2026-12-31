@@ -21,7 +21,7 @@ typedef struct {
     const char *bvid,*account,*binding_sha256;
     int64_t aid;unsigned expected_parts;
 } vr_bili_subtitle_claim_view;
-typedef struct {unsigned part;int64_t cid;char language[3],track_sha256[65];} vr_bili_subtitle_track;
+typedef struct {unsigned part;int64_t cid;char language[3],track_sha256[65];bool absent;} vr_bili_subtitle_track;
 typedef struct {
     /* Independent exclusive actor ownership of exact durable claim;
      * check before each preparatory upload, marker and presave. */

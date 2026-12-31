@@ -11,4 +11,7 @@ typedef struct { const char *data;size_t length; } vr_p2_edit_text;
 int vr_bili_p2_edit_payload(vr_p2_edit_text owner,int64_t aid,
     vr_p2_edit_text filename,int64_t cid,vr_p2_edit_text title,
     vr_p2_edit_text token,char **json,const char **detail);
+/* The production wire injects CSRF after checking the durable edit marker. */
+int vr_bili_p2_edit_without_csrf(vr_p2_edit_text owner,int64_t aid,
+    vr_p2_edit_text filename,int64_t cid,vr_p2_edit_text title,char **json,const char **detail);
 #endif
