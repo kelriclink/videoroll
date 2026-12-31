@@ -32,12 +32,20 @@ assert """if (claimed && !okay) {
         vr_error original=*error;
         if (!suspended && !vr_download_queue_paused(database,&suspended,error)) return false;
         if (suspended) return vr_download_worker_defer(database,&lease,NULL,error);
+        if (local) {
+            if (*local->stop) outside_scope="ordinary local worker stopping";
+            if (scope_local.changed) outside_scope="local raw lease or proof changed";
+            if (!outside_scope && !local_proof_current(&scope_local,NULL,error)) {
+                if (!scope_local.changed) return false;
+                outside_scope="local raw lease or proof changed";
+            }
+        }
         if (outside_scope) return vr_download_worker_scope_defer(database,&lease,outside_scope,error);
         if (original.system_errno==ENOSPC)
             return vr_download_worker_defer_io(database,&lease,&original,error);""" in ordinary
 assert "AND w.configuration->'source_recovery'=jsonb_build_object('asset_id',a.id," in recovery_proof
 assert "vr_db_query_params(database, recovery_evidence, 2, params, &row, error)" in recovery
-assert """if (worker && allow_download) {
+assert """if (worker && allow_download && !claimed) {
         if (!vr_download_claim_recovery(database,task_id,workflow_id,config->job_lease_seconds,&lease,&claimed,error)) goto done;
         if (!claimed) { okay = true; goto done; }
         if (!vr_download_queue_paused(database,&suspended,error) || suspended) goto done;
@@ -68,7 +76,7 @@ for name, flags in (("checkpoint", "false,false"), ("tick", "true,false"), ("run
     wrapper = guard[start:end]
     assert wrapper.count("return download_recovery_checkpoint(") == 1
     assert ("return download_recovery_checkpoint(database,config,task_id,workflow_id,"
-            + flags + ",settled,error);") in wrapper
+            + flags + ",NULL,settled,error);") in wrapper
 
 driver = r'''
 #include "videoroll/download_runtime.h"
