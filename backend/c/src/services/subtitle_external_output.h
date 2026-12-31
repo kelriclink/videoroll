@@ -14,6 +14,7 @@ typedef struct {
 
 typedef struct {
     vr_subtitle_file legacy,final,metadata,srt,ass;
+    const char *language;
     char *receipt;
     size_t count;
 } vr_subtitle_output;

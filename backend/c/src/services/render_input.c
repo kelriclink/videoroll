@@ -27,7 +27,7 @@ void vr_render_database_error(vr_error *error) {
 static bool read_inputs(vr_db_transaction *tx,const vr_native_stage_lease *lease,
     bool local,vr_db_result **row,vr_error *error) {
     static const char sql[]=
-        "WITH flow AS (SELECT w.configuration c,j.id,j.task_id,s.result r,s.id subtitle_job,"
+        "WITH flow AS (SELECT w.configuration c,j.task_id,s.result r,"
         " 'v2/sub/'||j.task_id::text||'/'||s.id::text||'/' sub,"
         " 'v2/render/'||j.task_id::text||'/'||j.id::text||'/subtitle-layout-v2.ass' prepared,"
         " (SELECT value_json FROM app_settings WHERE key='subtitle.auto_profile') saved,"
@@ -40,24 +40,26 @@ static bool read_inputs(vr_db_transaction *tx,const vr_native_stage_lease *lease
         " WHERE j.id=$1::uuid AND w.id=$2::uuid AND w.task_id=$3::uuid AND j.stage='render'"
         " AND j.state='running' AND j.lease_token=$4::uuid),"
         " receipts AS (SELECT flow.*,c ? 'after_render_publish' explicit,c ? 'subtitle_resume_plan' resume,"
-        " r->'no_speech'='true'::jsonb silent,r->>'srt_key'=sub||'subtitle.srt' native,"
+        " r->'no_speech'='true' silent,r->>'srt_key'=sub||'subtitle.srt' native,"
         " (r->>'ass_key' IS NULL OR r->>'ass_key'=sub||'subtitle.ass') ass_valid,"
         " CASE WHEN c ? 'after_render_publish' THEN c->'after_render_input'"
         " WHEN c ? 'subtitle_resume_plan' THEN c#>'{subtitle_resume_plan,video}' END pin FROM flow),"
-        " keys AS (SELECT receipts.*,CASE WHEN explicit OR resume THEN pin->>'key' END raw_key,"
+        " keys AS (SELECT b.*,CASE WHEN explicit OR resume THEN pin->>'key' END raw_key,"
         " CASE WHEN silent THEN NULL WHEN native THEN r->>'srt_key'"
-        " WHEN NOT(explicit OR resume) THEN (SELECT a.storage_key FROM assets a WHERE a.task_id=receipts.task_id"
-        " AND a.kind='subtitle_srt' ORDER BY a.created_at DESC,a.id DESC LIMIT 1) END srt_key,"
+        " WHEN NOT(explicit OR resume) THEN (SELECT storage_key FROM assets WHERE task_id=b.task_id"
+        " AND kind='subtitle_srt' ORDER BY created_at DESC,id DESC LIMIT 1) END srt_key,"
         " CASE WHEN silent THEN NULL WHEN native THEN r->>'ass_key'"
-        " WHEN NOT(explicit OR resume) THEN (SELECT a.storage_key FROM assets a WHERE a.task_id=receipts.task_id"
-        " AND a.kind='subtitle_ass' ORDER BY a.created_at DESC,a.id DESC LIMIT 1) END ass_key,"
+        " WHEN NOT(explicit OR resume) THEN (SELECT storage_key FROM assets WHERE task_id=b.task_id"
+        " AND kind='subtitle_ass' ORDER BY created_at DESC,id DESC LIMIT 1) END ass_key,"
         " CASE WHEN NOT COALESCE(silent,false) AND r->>'segments_key'=sub||'segments.json' THEN r->>'segments_key' END seg_key"
-        " FROM receipts)"
+        " FROM receipts b)"
         " SELECT c,saved,frozen,r,a.storage_key,a.sha256,a.size_bytes,a.id,"
         " srt_key,srt.sha256,srt.size_bytes,srt.id,ass_key,ass.sha256,ass.size_bytes,ass.id,"
         " seg_key,seg.sha256,seg.size_bytes,seg.id,prep.storage_key,prep.sha256,prep.size_bytes,prep.id,"
         " final.storage_key,final.sha256,final.size_bytes,final.id,"
-        " COALESCE(k.explicit OR k.resume,false),COALESCE(k.native,false),COALESCE(k.silent,false)"
+        " COALESCE(k.explicit OR k.resume,false),COALESCE(k.native,false),COALESCE(k.silent,false),"
+        " (SELECT language FROM subtitles WHERE task_id=k.task_id AND format='srt'"
+        " AND storage_key=k.srt_key ORDER BY version DESC,id DESC LIMIT 1)"
         " FROM keys k"
         " LEFT JOIN LATERAL (SELECT * FROM assets a WHERE a.task_id=k.task_id AND a.kind='video_raw'"
         " AND (NOT k.resume OR k.explicit OR a.storage_key=k.raw_key) ORDER BY a.created_at DESC,a.id DESC LIMIT 1) a ON true"
@@ -178,6 +180,7 @@ bool vr_render_input_load(vr_db_pool *db,const vr_config *config,const vr_native
     const char *workflow=vr_db_result_value(input->rows,0,0,NULL),*saved=vr_db_result_value(input->rows,0,1,NULL);
     if (!vr_dispatch_profile_resolve(saved,workflow,vr_db_result_value(input->rows,0,2,NULL),&input->profile,error)) return false;
     const size_t receipt_offset=4U+VR_RENDER_INPUTS*4U;
+    input->language=vr_subtitle_language_for(vr_db_result_value(input->rows,0,receipt_offset+3U,NULL));
     bool pinned_raw=!strcmp(vr_db_result_value(input->rows,0,receipt_offset,NULL),"t");
     bool current_subtitles=!strcmp(vr_db_result_value(input->rows,0,receipt_offset+1U,NULL),"t");
     for (size_t i=0;i<VR_RENDER_FINAL;++i) {

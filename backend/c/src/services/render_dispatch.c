@@ -239,14 +239,14 @@ bool vr_register_workflow_asset(vr_db_transaction *tx,const vr_native_stage_leas
 }
 
 static bool register_ass(vr_db_transaction *tx,const vr_native_stage_lease *lease,const char *key,
-    const char *sha,uint64_t size,vr_error *error) {
+    const char *sha,uint64_t size,const char *language,vr_error *error) {
     char generation[16];
     snprintf(generation,sizeof(generation),"%d",lease->generation);
     return vr_register_workflow_asset(tx,lease,"subtitle_ass",key,sha,size,error)&&
         command(tx,"INSERT INTO subtitles(id,task_id,version,format,language,storage_key)"
-        " SELECT gen_random_uuid(),$1::uuid,$2::integer,'ass','zh',$3 WHERE NOT EXISTS(SELECT 1 FROM subtitles"
-        " WHERE task_id=$1::uuid AND version=$2::integer AND format='ass' AND storage_key=$3)",3,
-        (const char *const[]){lease->task_id,generation,key},error)&&
+        " SELECT gen_random_uuid(),$1::uuid,$2::integer,'ass',$4,$3 WHERE NOT EXISTS(SELECT 1 FROM subtitles"
+        " WHERE task_id=$1::uuid AND version=$2::integer AND format='ass' AND storage_key=$3)",4,
+        (const char *const[]){lease->task_id,generation,key,language},error)&&
         command(tx,"UPDATE tasks SET status='subtitle_ready',updated_at=now() WHERE id=$1::uuid"
         " AND status IN ('created','ingested','downloaded','audio_extracted','asr_done','translated')",1,
         (const char *const[]){lease->task_id},error);
@@ -309,7 +309,7 @@ static bool settle_generated_subtitle(dispatch_guard *g,vr_db_transaction **tx,c
             subtitle->reconciliation_reason="identity_changed_before_settlement";
     }
     if (subtitle->reconciliation_reason) return reconcile_subtitle(g,tx,p,input,subtitle,error);
-    return register_ass(*tx,&g->lease,subtitle->key,subtitle->digest,input->script_size,error);
+    return register_ass(*tx,&g->lease,subtitle->key,subtitle->digest,input->script_size,input->language.db,error);
 }
 
 static bool dispatch(dispatch_guard *g,const vr_config *config,const vr_render_input *input,
@@ -329,7 +329,7 @@ static bool dispatch(dispatch_guard *g,const vr_config *config,const vr_render_i
     if (!settlement_gate(g,tx,config,p,input,error)||
         !settle_generated_subtitle(g,&tx,config,p,input,subtitle,&file,error)) goto done;
     if (prepared->fd>=0&&!register_ass(tx,lease,prepared->key,prepared->digest,
-        (uint64_t)prepared->identity.st_size,error)) goto done;
+        (uint64_t)prepared->identity.st_size,input->language.db,error)) goto done;
     if (!vr_db_transaction_query(tx,
         "INSERT INTO render_executions(id,job_id,task_id,workflow_id,state,attempt,runtime_engine,render_spec)"
         " VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,'queued',0,'rust-v2',jsonb_build_object('native_render_profile',$5::jsonb))"

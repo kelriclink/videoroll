@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "subtitle_external_output.h"
+#include "subtitle_language.h"
 #include "videoroll/json.h"
 #include "videoroll/subtitle_ass_layout.h"
 #include "videoroll/subtitle_readability.h"
@@ -38,6 +39,8 @@ bool vr_subtitle_output_prepare(const vr_external_subtitle_profile *p,const vr_n
     bool ok=false;
     const char *task=lease->task_id,*job=lease->job_id;
     out->count=count;
+    const char *source_language=language&&*language?language:p->provider.language;
+    out->language=vr_subtitle_language_for(translated?p->target:source_language).db;
     out->legacy.kind="segments_json";
     if(!d||!encode(d,vr_subtitle_cues_json(d,rows,count,true),&out->legacy,error))goto done;
     snprintf(out->legacy.key,sizeof(out->legacy.key),"sub/%s/segments_%.16s_%.8s%.4s.json",task,out->legacy.digest,job,job+9);

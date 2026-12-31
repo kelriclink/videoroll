@@ -337,12 +337,12 @@ bool vr_subtitle_remember(vr_subtitle_execution *s,const char *domain,const vr_a
 }
 
 static bool register_track(vr_subtitle_execution *s,vr_db_transaction *tx,const char *format,
-    const char *key,vr_error *error){
+    const char *key,const char *language,vr_error *error){
     char gen[16];snprintf(gen,sizeof(gen),"%d",s->lease.generation);
     return command(s,tx,"INSERT INTO subtitles(id,task_id,version,format,language,storage_key)"
-        " SELECT gen_random_uuid(),$1::uuid,$2::int,$3::subtitle_format,'zh',$4 WHERE NOT EXISTS(SELECT 1 FROM subtitles"
-        " WHERE task_id=$1::uuid AND version=$2::int AND format=$3::subtitle_format AND storage_key=$4)",4,
-        (const char *const[]){s->lease.task_id,gen,format,key},false,error);
+        " SELECT gen_random_uuid(),$1::uuid,$2::int,$3::subtitle_format,$5,$4 WHERE NOT EXISTS(SELECT 1 FROM subtitles"
+        " WHERE task_id=$1::uuid AND version=$2::int AND format=$3::subtitle_format AND storage_key=$4)",5,
+        (const char *const[]){s->lease.task_id,gen,format,key,language},false,error);
 }
 
 /* Run before advancing the subtitle cursor, under the existing workflow lock.
@@ -381,7 +381,8 @@ bool vr_subtitle_publish_output(vr_subtitle_execution *s,const vr_subtitle_outpu
         command(s,tx,"UPDATE tasks SET status='asr_done',updated_at=now() WHERE id=$1::uuid"
         " AND status IN ('created','ingested','downloaded','audio_extracted')",1,(const char *const[]){task},false,error);
     if(ok&&out->count)ok=progress(s,tx,"90","final_subtitle_segments_key",out->final.key,error)&&
-        register_track(s,tx,"srt",out->srt.key,error)&&(!out->ass.data||register_track(s,tx,"ass",out->ass.key,error))&&
+        register_track(s,tx,"srt",out->srt.key,out->language,error)&&
+        (!out->ass.data||register_track(s,tx,"ass",out->ass.key,out->language,error))&&
         command(s,tx,"UPDATE tasks SET status='subtitle_ready',updated_at=now() WHERE id=$1::uuid"
         " AND status IN ('asr_done','translated')",1,(const char *const[]){task},false,error);
     if(ok&&((out->count&&!schedule_dubbing(s,tx,error))||

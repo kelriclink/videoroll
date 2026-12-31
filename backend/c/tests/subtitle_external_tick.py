@@ -744,7 +744,18 @@ def run(root, db, server):
             "ass,srt" if rejected == 400 else "srt")
         tick(env, ids, "idle")
         c_tick(env, {"ids": ids})
+        assert sql(f"SELECT bool_and(language='en') FROM subtitles WHERE task_id='{ids[0]}'") == "t"
     print("PASS concurrent claim, 400/422 fallback, Bearer, PCM, SRT/ASS, historical records and C render", flush=True)
+
+    ids = fixture(root, audio, config={"subtitle": {"translate_enabled": False, "asr_language": "en",
+        "target_lang": "zh", "formats": ["srt", "ass"]}, "render": {"burn_in": False, "soft_sub": True}})
+    server.replies[:] = [(200, TRANSCRIPT)]
+    tick(env, ids, "worked")
+    assert sql(f"SELECT count(*) FROM subtitles WHERE task_id='{ids[0]}' AND language='en'") == "2"
+    c_tick(env, {"ids": ids})
+    key = sql(f"SELECT storage_key FROM assets WHERE task_id='{ids[0]}' AND kind='video_final'")
+    assert subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries",
+        "stream=codec_name:stream_tags=language", "-of", "csv", root / key], text=True).strip() == "stream,subrip,eng"
 
     ids = fixture(root, silent)
     server.requests.clear()
