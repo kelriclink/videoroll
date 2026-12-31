@@ -5,6 +5,7 @@
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
 #include "videoroll/storage.h"
+#include "render_receipt.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -806,8 +807,16 @@ static void end_inspection(struct inspection *item) {
     pthread_mutex_unlock(&inspections_lock);
 }
 
-/* Both passes take locks in the same order. Check the worker, pause,
- * capacity and current candidate again before committing either outcome. */
+static void skip_candidate(char *skip, size_t capacity, const vr_db_result *candidate) {
+    const char *id = vr_db_result_value(candidate, 0, 0, NULL);
+    size_t offset = strlen(skip) - 1;
+    snprintf(skip + offset, capacity - offset, "%s%s}", offset == 1 ? "" : ",", id);
+}
+
+/* Both passes use receipt admission, including the explicit parallel and
+ * post-publication P2 exceptions. Lock task -> workflow -> job -> execution,
+ * then take a fresh statement snapshot before returning a writable candidate.
+ * 206 means contention/drift: skip this ID without charging an attempt. */
 static int pick(vr_db_pool *db, vr_db_transaction **tx, const char *worker_id,
                 const char *auth_hash, const vr_json_document *request,
                 const char *skip, vr_db_result **selection, vr_error *error) {
@@ -819,20 +828,28 @@ static int pick(vr_db_pool *db, vr_db_transaction **tx, const char *worker_id,
         "FROM vr2_render_workers WHERE id=$1::uuid AND enabled AND credential_hash=$2 "
         "AND runtime_engine='rust-v2' FOR UPDATE";
     static const char picker[] =
-        "SELECT r.id::text,r.mode,r.xmin::text FROM render_executions r "
-        "JOIN vr2_jobs j ON j.id=r.job_id JOIN vr2_workflows w ON w.id=r.workflow_id "
-        "JOIN tasks t ON t.id=r.task_id WHERE w.state='running' AND j.state='awaiting' "
+        "SELECT r.id::text,r.mode,r.xmin::text,r.task_id::text,r.workflow_id::text,r.job_id::text "
+        "FROM render_executions r "
+        "JOIN vr2_jobs j ON j.id=r.job_id JOIN pipeline_runs w ON w.id=r.workflow_id "
+        "JOIN tasks t ON t.id=r.task_id WHERE w.engine='rust-v2' AND j.state='awaiting' "
         "AND j.external_ticket=r.id::text AND j.task_id=r.task_id "
         "AND j.workflow_id=r.workflow_id AND w.task_id=r.task_id "
-        "AND w.current_stage=j.stage AND t.runtime_owner='rust' "
-        "AND upper(t.status::text) NOT IN ('CANCELED','FAILED') "
+        VR_RENDER_CURRENT_PARENT
         "AND r.runtime_engine='rust-v2' AND r.id<>ALL($2::uuid[]) "
+        "AND ($3::uuid IS NULL OR r.id=$3::uuid) "
         "AND r.attempt<5 AND r.uploaded_asset_id IS NULL "
         "AND ((r.state='queued' AND (r.lease_until IS NULL OR r.lease_until<now())) "
         "OR (r.state IN ('running','uploading') AND r.lease_until<now())) "
         "AND ((j.stage='render' AND r.mode<>'dub_burn_in') "
         "OR (j.stage='dubbing' AND r.mode='dub_burn_in' AND $1::bool)) "
-        "ORDER BY t.priority DESC,r.created_at,r.id FOR UPDATE OF r SKIP LOCKED LIMIT 1";
+        "ORDER BY t.priority DESC,r.created_at,r.id LIMIT 1";
+    static const char *const parent_locks[] = {
+        "SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE SKIP LOCKED",
+        "SELECT id FROM pipeline_runs WHERE id=$1::uuid FOR UPDATE SKIP LOCKED",
+        "SELECT id FROM operation_inbox WHERE id=$1::uuid FOR UPDATE SKIP LOCKED",
+        "SELECT id FROM render_executions WHERE id=$1::uuid FOR UPDATE SKIP LOCKED"
+    };
+    static const size_t lock_columns[] = {3, 4, 5, 0};
     vr_db_result *row = NULL;
     int code = 500;
     if (!vr_db_transaction_begin(db, tx, error) ||
@@ -861,9 +878,20 @@ static int pick(vr_db_pool *db, vr_db_transaction **tx, const char *worker_id,
     if (strcmp(vr_db_result_value(row, 0U, 0U, NULL), "t") == 0 ||
         atoi(vr_db_result_value(row, 0U, 1U, NULL)) >= max_concurrency) { code = 204; goto done; }
     vr_db_result_free(row); row = NULL;
-    if (!vr_db_transaction_query(*tx, picker, 2,
-            (const char *const[]){dub_capability ? "true" : "false", skip}, selection, error)) goto done;
-    code = vr_db_result_rows(*selection) ? 200 : 204;
+    const char *args[] = {dub_capability ? "true" : "false", skip, NULL};
+    if (!vr_db_transaction_query(*tx, picker, 3, args, selection, error)) goto done;
+    if (!vr_db_result_rows(*selection)) { code = 204; goto done; }
+    for (size_t i = 0; i < sizeof(parent_locks) / sizeof(parent_locks[0]); ++i) {
+        const char *id = vr_db_result_value(*selection, 0, lock_columns[i], NULL);
+        if (!vr_db_transaction_query(*tx, parent_locks[i], 1, &id, &row, error)) goto done;
+        bool locked = vr_db_result_rows(row) == 1;
+        vr_db_result_free(row); row = NULL;
+        if (!locked) { code = 206; goto done; }
+    }
+    args[2] = vr_db_result_value(*selection, 0, 0, NULL);
+    if (!vr_db_transaction_query(*tx, picker, 3, args, &row, error)) goto done;
+    if (!same_result(*selection, row, 6)) { code = 206; goto done; }
+    code = 200;
 done:
     vr_db_result_free(row);
     return code;
@@ -1025,6 +1053,15 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         "state='queued',progress=0,lease_until=clock_timestamp()+interval '30 seconds',"
         "last_error='invalid remote render specification or input',updated_at=clock_timestamp() "
         "WHERE id=$1::uuid";
+    /* Per-input, cross-process cooldown, longer than the 5s poll interval:
+     * no remote execution happened, so do not charge an attempt. A global
+     * storage outage still returns 500, but
+     * failing high-priority inputs cannot hide healthy work on later polls. */
+    static const char defer_io[] =
+        "UPDATE vr2_render_executions SET worker_id=NULL,fence_token=NULL,"
+        "state='queued',progress=0,lease_until=clock_timestamp()+interval '30 seconds',"
+        "last_error='temporary local input I/O error; retry scheduled',updated_at=clock_timestamp() "
+        "WHERE id=$1::uuid";
     vr_json_document *request = NULL;
     vr_db_transaction *tx = NULL;
     vr_db_result *row = NULL;
@@ -1087,6 +1124,11 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         vr_error_clear(&error);
         int status = pick(db, &tx, worker_id, auth_hash, request, skip, &candidate, &error);
         if (status == 204) goto no_work;
+        if (status == 206) {
+            skip_candidate(skip, sizeof(skip), candidate);
+            vr_db_transaction_rollback(tx); tx = NULL;
+            continue;
+        }
         if (status != 200) { code = status; goto done; }
         const char *id = vr_db_result_value(candidate, 0, 0, NULL);
         const char *mode = vr_db_result_value(candidate, 0, 1, NULL);
@@ -1105,14 +1147,18 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         }
         if (!inspecting || validation == 500) {
             if (validation == 500 && !error.system_errno) goto done;
-            /* Skip busy IDs and transient file failures only for this poll. */
-            size_t offset = strlen(skip) - 1;
-            snprintf(skip + offset, sizeof(skip) - offset, "%s%s}", offset == 1 ? "" : ",", id);
-            if (validation == 500) rejected = 500;
-            continue;
+            if (!inspecting) {
+                skip_candidate(skip, sizeof(skip), candidate);
+                continue;
+            }
         }
         status = pick(db, &tx, worker_id, auth_hash, request, skip, &confirmed, &error);
         if (status == 204) goto no_work;
+        if (status == 206) {
+            skip_candidate(skip, sizeof(skip), confirmed);
+            vr_db_transaction_rollback(tx); tx = NULL;
+            continue;
+        }
         if (status != 200) { code = status; goto done; }
         /* The second picker holds the execution row lock through commit.
          * Never apply stale bytes (or a stale failure) to a changed row. */
@@ -1126,7 +1172,9 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
             continue;
         }
         vr_db_result_free(row); row = NULL;
-        if (validation == 409) {
+        if (validation == 500) {
+            if (!vr_db_transaction_query(tx, defer_io, 1, &id, &row, &error)) goto done;
+        } else if (validation == 409) {
             if (!vr_db_transaction_query(tx, defer_invalid, 1, &id, &row, &error)) goto done;
         } else {
             const char *args[] = {worker_id, fence, id,
@@ -1141,7 +1189,7 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
         tx = NULL;
         if (!committed) { free(*response); *response = NULL; goto done; }
         if (validation == 200) { code = 200; goto done; }
-        if (!rejected) rejected = 409;
+        if (validation == 500 || !rejected) rejected = validation;
     }
     code = rejected ? rejected : 409;
     goto done;
