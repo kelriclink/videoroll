@@ -173,6 +173,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/terminal_youdub.c
         src/services/terminal_youdub_bridge.c
         src/services/terminal_cleanup_run.c
+        src/services/terminal_cleanup_scan.c
         src/services/terminal_pending.c
         src/services/terminal_native.c
         src/services/storage_integrity.c

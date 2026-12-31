@@ -20,6 +20,7 @@
 #include "videoroll/social_publish_reconcile.h"
 #include "videoroll/storage_integrity.h"
 #include "videoroll/storage_retention.h"
+#include "videoroll/terminal_cleanup_scan.h"
 #include "videoroll/bili_p2_admission.h"
 #include "videoroll/native_subtitle_lease.h"
 #include "videoroll/subtitle_external.h"
@@ -99,6 +100,8 @@ static void print_usage(const char *program) {
     (void)printf("  %s worker-maintenance-tick\n", program);
     (void)printf("  %s storage-retention-worker\n", program);
     (void)printf("  %s storage-retention-tick\n", program);
+    (void)printf("  %s terminal-cleanup-worker\n", program);
+    (void)printf("  %s terminal-cleanup-tick\n", program);
     (void)printf("  %s storage-integrity-audit [--after KEY] [--limit N] [--max-hash-mib N] [--directory KEY]\n", program);
     (void)printf("  %s auth-login-limit-gc\n", program);
     (void)printf("  %s auth-login-limit-gc-tick\n", program);
@@ -741,6 +744,42 @@ static void retention_resident_tick(vr_db_pool *db, const vr_config *config, voi
 }
 #endif
 
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+static void terminal_scan_resident_tick(vr_db_pool *db, const vr_config *config, void *context) {
+    (void)context;
+    (void)vr_terminal_scan_tick(db, config, &maintenance_stopping);
+}
+#endif
+
+static int terminal_scan(bool resident) {
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    if (!vr_terminal_scan_enabled()) {
+        (void)printf("scheduled terminal cleanup disabled\n");
+        return 0;
+    }
+    vr_config config;
+    vr_error error = {0};
+    vr_db_pool *db = NULL;
+    if (!vr_config_load(&config, &error)) {
+        (void)fprintf(stderr, "terminal scan setup: %s\n", error.message);
+        return 2;
+    }
+    if (resident) return run_resident_worker(&config, "terminal scan", 15, 1U, NULL,
+                                             terminal_scan_resident_tick, NULL, NULL);
+    if (!vr_db_pool_open(config.database_url, 1U, 10U, &db, &error)) {
+        (void)fprintf(stderr, "terminal scan setup: %s\n", error.message);
+        return 1;
+    }
+    int status = vr_terminal_scan_tick(db, &config, NULL);
+    vr_db_pool_close(db);
+    return status;
+#else
+    (void)resident;
+    (void)fprintf(stderr, "terminal scan requires a build with backend libraries\n");
+    return 2;
+#endif
+}
+
 static int storage_retention(bool resident) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
     vr_config config;
@@ -1227,6 +1266,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "worker-reboot-recovery-tick") == 0 && argc == 2) {
         return worker_reboot_recovery_tick();
+    }
+    if (argc == 2 && (!strcmp(argv[1], "terminal-cleanup-worker") || !strcmp(argv[1], "terminal-cleanup-tick"))) {
+        return terminal_scan(!strcmp(argv[1], "terminal-cleanup-worker"));
     }
     if (argc == 2 && (!strcmp(argv[1], "storage-retention-worker") || !strcmp(argv[1], "storage-retention-tick"))) {
         return storage_retention(!strcmp(argv[1], "storage-retention-worker"));
