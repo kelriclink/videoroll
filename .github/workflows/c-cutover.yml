@@ -1,0 +1,100 @@
+name: C backend cutover regression checks
+
+on:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  c-cutover:
+    name: C build, CTest and PG18 regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PYTHONUNBUFFERED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Install C and fixture dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libpq-dev libcurl4-openssl-dev \
+            libssl-dev libcap-dev zlib1g-dev libicu-dev libexpat1-dev libzip-dev \
+            libavformat-dev libavcodec-dev libavutil-dev ffmpeg
+          # Hosted runners can have a /usr/local static curl that shadows the distro build.
+          echo "CURL_LIBRARY=/usr/lib/$(gcc -print-multiarch)/libcurl.so" >> "$GITHUB_ENV"
+          echo "CURL_INCLUDE_DIR=/usr/include/$(gcc -print-multiarch)" >> "$GITHUB_ENV"
+      - name: Build exact libwebsockets version (private HTTP parser ABI)
+        run: |
+          lws_src="$RUNNER_TEMP/lws-src"
+          lws_prefix="$RUNNER_TEMP/lws"
+          git init "$lws_src"
+          git -C "$lws_src" fetch --depth=1 https://github.com/warmcat/libwebsockets.git ab9df9cfc39de7a49967f18387b6b76310947442
+          git -C "$lws_src" checkout --detach FETCH_HEAD
+          cmake -S "$lws_src" -B "$RUNNER_TEMP/lws-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$lws_prefix" \
+            -DCMAKE_INSTALL_LIBDIR=lib -DLWS_WITHOUT_TESTAPPS=ON \
+            -DLWS_WITH_UNIX_SOCK=ON -DLWS_WITH_CUSTOM_HEADERS=ON \
+            -DLWS_WITH_HTTP_UNCOMMON_HEADERS=ON -DLWS_WITHOUT_EXTENSIONS=OFF
+          cmake --build "$RUNNER_TEMP/lws-build" --parallel 4
+          cmake --install "$RUNNER_TEMP/lws-build"
+          echo "CMAKE_PREFIX_PATH=$lws_prefix" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$lws_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Build full C backend and run CTest
+        run: |
+          build="$RUNNER_TEMP/videoroll-c"
+          cmake -S backend/c -B "$build" -G Ninja -DCURL_LIBRARY="$CURL_LIBRARY" -DCURL_INCLUDE_DIR="$CURL_INCLUDE_DIR"
+          sh backend/c/tools/build-backend.sh "$build"
+          ctest --test-dir "$build" --output-on-failure --no-tests=error
+          echo "VR_C_BUILD_DIR=$build" >> "$GITHUB_ENV"
+          echo "VIDEOROLL_C_TEST_BINARY=$build/videoroll-c" >> "$GITHUB_ENV"
+      - name: Enforce contract-audit report and surface the verification gap
+        run: |
+          "$VIDEOROLL_C_TEST_BINARY" contract-audit --json | tee "$RUNNER_TEMP/contract-audit.json"
+          python3 - "$RUNNER_TEMP/contract-audit.json" "$VIDEOROLL_C_TEST_BINARY" <<'PY'
+          import json
+          from pathlib import Path
+          import subprocess
+          import sys
+          report = json.loads(Path(sys.argv[1]).read_text())
+          fields = ("legacy_routes", "implemented", "partial", "verified", "service_adapters")
+          assert all(type(report[key]) is int and report[key] >= 0 for key in fields), report
+          assert report["legacy_routes"] > 0, report
+          assert report["implemented"] + report["partial"] <= report["legacy_routes"], report
+          assert report["verified"] <= report["legacy_routes"], report
+          strict = subprocess.run([sys.argv[2], "contract-audit", "--json", "--require-verified"],
+                                  capture_output=True, text=True, timeout=10)
+          assert strict.returncode == int(report["verified"] == 0), strict
+          assert json.loads(strict.stdout) == report, strict
+          if report["verified"] == 0:
+              print("::warning title=C cutover evidence missing::No legacy contracts verified; strict release audit blocks.")
+          PY
+      - name: Prepare disposable PG18 and build the Rust comparison binary
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
+        run: |
+          docker pull pgvector/pgvector:pg18
+          cargo build --manifest-path rust/Cargo.toml --locked --bin videoroll-v2
+          echo "VIDEOROLL_RUST_TEST_BINARY=$GITHUB_WORKSPACE/rust/target/debug/videoroll-v2" >> "$GITHUB_ENV"
+      - name: Check Rust/C standalone preflight parity and C Outbox ownership
+        run: |
+          python3 backend/c/tests/standalone_preflight_differential.py
+          python3 backend/c/tests/cutover_queue_gate.py
+      - name: Check P1 render worker receipt and dispatch
+        run: python3 backend/c/tests/render_worker_recovery.py
+      - name: Check P1 render subtitle retry and reconciliation
+        run: python3 backend/c/tests/render_subtitle_window.py
+      - name: Check P1 API pool recovery after a database restart
+        run: python3 backend/c/tests/db_pool_recovery.py "$VIDEOROLL_C_TEST_BINARY"
+      - name: Check P1 cookie authentication and HTTP liveness during a database outage
+        run: python3 backend/c/tests/http_auth_db_down.py "$VIDEOROLL_C_TEST_BINARY"
+      - name: Check P1 shutdown across standalone HTTP roles
+        run: python3 backend/c/tests/standalone_http_shutdown.py "$VIDEOROLL_C_TEST_BINARY"

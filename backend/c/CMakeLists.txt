@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.18)
 
 project(videoroll_c VERSION 0.1.0 LANGUAGES C)
 
+enable_testing()
+
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -497,7 +499,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_embedding_root_select_test tests/embedding_root_select_core.c)
     target_link_libraries(vr_embedding_root_select_test PRIVATE vr_services)
     target_compile_options(vr_embedding_root_select_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    enable_testing()
     add_executable(vr_auth_config_compat_test tests/auth_config_compat.c)
     target_link_libraries(vr_auth_config_compat_test PRIVATE vr_auth vr_app)
     target_compile_options(vr_auth_config_compat_test PRIVATE
@@ -787,6 +788,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_compile_options(vr_egress_policy PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     add_executable(vr_egress_policy_test tests/egress_policy.c)
+    add_test(NAME vr_egress_policy_test COMMAND vr_egress_policy_test)
     target_link_libraries(vr_egress_policy_test PRIVATE vr_egress_policy)
     target_compile_options(vr_egress_policy_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
@@ -1869,6 +1871,8 @@ endif()
 add_executable(videoroll-c src/main.c)
 target_link_libraries(videoroll-c PRIVATE vr_contracts vr_app vr_json vr_external_deps)
 target_compile_definitions(videoroll-c PRIVATE VR_VERSION="${PROJECT_VERSION}")
+add_test(NAME contract_audit_report COMMAND videoroll-c contract-audit --json)
+set_tests_properties(contract_audit_report PROPERTIES PASS_REGULAR_EXPRESSION "\"verified\":[0-9]+")
 if(VR_WITH_BACKEND_LIBRARIES)
     # Match sqlx::migrate!: include each raw migration checksum at build
     # time. Track edits as well as additions/removals; no runtime source tree.
