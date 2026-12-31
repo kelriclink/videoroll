@@ -220,6 +220,8 @@ bool vr_external_transcript_checkpoint(yyjson_val *response, const vr_external_w
         !yyjson_mut_obj_add_uint(doc,obj,"offset_ms",offset) || !yyjson_mut_obj_add_val(doc,obj,"cues",rows) ||
         !yyjson_mut_obj_add_val(doc,obj,"words",words) || !yyjson_mut_obj_add_val(doc,obj,"vad_spans",ranges) ||
         !nullable_string(doc,obj,"language",n->language)) goto allocation;
+    const char *registry=yyjson_get_str(yyjson_obj_get(provider->local,"model_registry_revision"));
+    if(registry&&!yyjson_mut_obj_add_strcpy(doc,obj,"model_registry_revision",registry))goto allocation;
     for (size_t i=0;i<n->word_count;++i) {
         const vr_semantic_word *w=&n->words[i].word;
         yyjson_mut_val *row=yyjson_mut_obj(doc);

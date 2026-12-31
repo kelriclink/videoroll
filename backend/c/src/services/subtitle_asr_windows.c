@@ -168,7 +168,7 @@ static bool process_window(vr_subtitle_execution *s,int wav,uint64_t size,const 
     free(bytes);return ok;
 }
 
-bool vr_asr_windows(vr_subtitle_execution *s,int wav,uint64_t size,double duration,
+static bool run_windows(vr_subtitle_execution *s,int *lease,int wav,uint64_t size,double duration,
     vr_asr_overlap_cue **rows,size_t *count,char **language,vr_error *e){
     vr_external_whisper *p=&s->profile.provider;
     if(!isfinite(duration)||duration<=0||duration>48*3600){
@@ -179,7 +179,7 @@ bool vr_asr_windows(vr_subtitle_execution *s,int wav,uint64_t size,double durati
     ssize_t n=readlink(link,audio,sizeof(audio));
     if(n<=0||(size_t)n>=sizeof(audio)){vr_error_set(e,VR_ERROR_INTERNAL,"ASR audio path unavailable");return false;}
     audio[n]=0;
-    if(vr_asr_is_local(p)&&(!vr_asr_local_prepare(s,wav,audio,e)||!vr_subtitle_record_assignment(s,e)))return false;
+    if(vr_asr_is_local(p)&&(!vr_asr_local_prepare(s,wav,audio,lease,e)||!vr_subtitle_record_assignment(s,e)))return false;
     p->total=duration;
     if(!p->window)p->window=duration;
     double stride=p->window-p->overlap;
@@ -197,4 +197,12 @@ bool vr_asr_windows(vr_subtitle_execution *s,int wav,uint64_t size,double durati
     }
     if(ok)ok=vr_asr_timeline_finish(&timeline,p,rows,count,language,e);
     vr_asr_timeline_clear(&timeline);return ok;
+}
+
+bool vr_asr_windows(vr_subtitle_execution *s,int wav,uint64_t size,double duration,
+    vr_asr_overlap_cue **rows,size_t *count,char **language,vr_error *e){
+    int lease=-1;
+    bool ok=run_windows(s,&lease,wav,size,duration,rows,count,language,e);
+    if(lease>=0)close(lease);
+    return ok;
 }

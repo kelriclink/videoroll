@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "subtitle_asr_worker.h"
+#include "videoroll/subtitle_model_store.h"
+#include "vr_model_registry.h"
 #include "subtitle_asr_status.h"
 #include "render_admission.h"
 #include "videoroll/local_inference_devices.h"
@@ -82,6 +84,11 @@ bool __wrap_vr_asr_infer(vr_subtitle_execution *s,const char *path,vr_asr_operat
     }
     else{
         assert(yyjson_is_str(yyjson_obj_get(s->profile.provider.local,"default_language")));
+        char *body=NULL;
+        assert(vr_subtitle_model_remove(NULL,NULL,false,"model",NULL,&body)==503);
+        free(body);
+        int reader=open(s->profile.model_path,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+        assert(reader>=0&&!flock(reader,LOCK_SH|LOCK_NB));close(reader);
         if(s->profile.provider.backend==VR_ASR_CUDA){
             char name[512];snprintf(name,sizeof(name),"%s.cuda-batches.json",path);
             if(restart_cuda){
@@ -222,6 +229,15 @@ static void windows(vr_subtitle_execution *s,int fd){
     setenv("SUBTITLE_WHISPER_MODEL_DIR",root,1);setenv("VIDEOROLL_V2_CUDA_ASR_BRIDGE","/usr/bin/true",1);
     CHECK(vr_storage_write_atomic(root,"model/model.bin","x",1,&err));
     CHECK(vr_storage_write_atomic(root,"model/config.json","{}",2,&err));
+    setenv("VIDEOROLL_V2_ALLOW_V1_SUBTITLE_SETTINGS_WRITES","1",1);
+    char executable[512];snprintf(executable,sizeof(executable),"%s/inference",root);
+    int runtime=open(executable,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0700);
+    assert(runtime>=0&&write(runtime,"v1",2)==2);
+    setenv("VIDEOROLL_C_INFERENCE",executable,1);
+    int root_fd=open(root,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+    int model_fd=openat(root_fd,"model",O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+    char digest[65];assert(model_fd>=0);close(root_fd);
+    CHECK(vr_model_revision(model_fd,true,NULL,NULL,digest,&err));
     s->profile.settings=parse("{\"default_language\":\"zh\"}");
     s->profile.provider=(vr_external_whisper){.backend=VR_ASR_OV,.model="model",.language="auto",.window=120,.overlap=5};
     CHECK(vr_asr_windows(s,fd,96044,3,&rows,&n,&lang,&err));
@@ -230,6 +246,8 @@ static void windows(vr_subtitle_execution *s,int fd){
     CHECK(vr_asr_legacy_fingerprint(&s->profile.provider,SHA,3,legacy,&err));
     CHECK(vr_external_transcript_fingerprint(&s->profile.provider,SHA,3,current,&err));
     CHECK(vr_storage_read_file(root,WORK "asr-00000.json",65536,&saved,&size,&err));
+    const char *registry=yyjson_get_str(yyjson_obj_get(s->profile.provider.local,"model_registry_revision"));
+    assert(registry&&strlen(registry)==64&&strstr(saved,registry));
     char *hash=strstr(saved,current);assert(hash&&strcmp(legacy,current));memcpy(hash,legacy,64);
     CHECK(vr_storage_write_atomic(root,WORK "asr-00000.json",saved,size,&err));free(saved);
     free(s->profile.model_path);s->profile.model_path=NULL;yyjson_doc_free(s->profile.local);s->profile.local=NULL;
@@ -238,6 +256,23 @@ static void windows(vr_subtitle_execution *s,int fd){
     assert(n==1&&requests==10&&timings==2);vr_asr_overlap_typed_free(rows,n);free(lang);
     CHECK(vr_storage_read_file(root,WORK "asr-00000.json",65536,&saved,&size,&err));
     assert(strstr(saved,current));free(saved);
+    /* Same path, file inode, size, and directory mtime. In-place edits must
+     * invalidate both the loaded process and the saved window. */
+    for(int i=0;i<3;i++){
+        char *old=strdup(s->profile.local_identity);
+        if(i==2)assert(pwrite(runtime,"v2",2,0)==2);
+        else{
+            int member=openat(model_fd,i?"config.json":"model.bin",O_WRONLY|O_CLOEXEC);
+            assert(member>=0&&pwrite(member,i?"[]":"y",i?2:1,0)==(i?2:1));close(member);
+        }
+        free(s->profile.model_path);s->profile.model_path=NULL;yyjson_doc_free(s->profile.local);s->profile.local=NULL;
+        s->profile.provider.local=NULL;
+        CHECK(vr_asr_windows(s,fd,96044,3,&rows,&n,&lang,&err));
+        assert(n==1&&requests==11U+(unsigned)i&&strcmp(old,s->profile.local_identity));free(old);
+        vr_asr_overlap_typed_free(rows,n);free(lang);
+    }
+    close(runtime);unsetenv("VIDEOROLL_C_INFERENCE");
+    assert(!flock(model_fd,LOCK_EX|LOCK_NB));close(model_fd);
     free(s->profile.model_path);s->profile.model_path=NULL;yyjson_doc_free(s->profile.local);s->profile.local=NULL;
     s->profile.provider=(vr_external_whisper){.backend=VR_ASR_CUDA,.automatic=true,.language="zh",.model="model",.window=120};
     setenv("VIDEOROLL_V2_CUDA_ASR_PYTHON",root,1);
@@ -250,8 +285,10 @@ static void windows(vr_subtitle_execution *s,int fd){
     free(s->profile.model_path);s->profile.model_path=NULL;yyjson_doc_free(s->profile.local);s->profile.local=NULL;
     s->profile.provider.model="model";s->profile.provider.local=NULL;
     CHECK(vr_asr_windows(s,fd,96044,3,&rows,&n,&lang,&err));assert(access(journal,F_OK)!=0);
-    assert(n==1&&requests==11&&timings==2&&s->profile.provider.model[0]=='/');
+    assert(n==1&&requests==14&&timings==5&&s->profile.provider.model[0]=='/');
     vr_asr_overlap_typed_free(rows,n);free(lang);
+    char *body=NULL;
+    assert(vr_subtitle_model_remove(NULL,NULL,false,"model",NULL,&body)==200);free(body);
 }
 bool __real_vr_asr_infer(vr_subtitle_execution *,const char *,vr_asr_operation,yyjson_doc **,vr_error *);
 static void admission(vr_subtitle_execution *s){
@@ -417,6 +454,9 @@ bool __wrap_vr_subtitle_chat_request(vr_db_pool *db,const vr_native_subtitle_lea
         chats==2?"{\"choices\":[{\"message\":{\"content\":\"{\\\"translations\\\":[{\\\"idx\\\":1,\\\"text\\\":\\\"你好\\\"}]}\"}}]}":
         "{\"choices\":[{\"message\":{\"content\":\"{\\\"translations\\\":[{\\\"idx\\\":2,\\\"text\\\":\\\"大家好\\\"}]}\"}}]}");
     return true;
+}
+yyjson_doc *__wrap_vr_subtitle_rag_snapshot(const vr_external_subtitle_profile *p){
+    (void)p;return parse("{}");
 }
 static void bilingual_output(vr_subtitle_execution *s){
     vr_external_subtitle_profile *p=&s->profile;p->target="zh";p->translate=p->bilingual=p->export_ass=true;p->scales[0]=p->scales[1]=100;
