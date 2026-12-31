@@ -133,6 +133,8 @@
 #define VR_HTTP_FILE_WRITE_CHUNK (64U * 1024U)
 #define VR_HTTP_HEADER_CAPACITY 4096U
 #define VR_WORKDIR_INFLIGHT_LIMIT 2U
+#define VR_UPLOAD_FINISH_THREADS 2U
+#define VR_UPLOAD_ADMISSION_LIMIT 4U
 #define VR_MANUAL_DOWNLOAD_INFLIGHT_LIMIT 2U
 #define VR_YOUTUBE_SOURCE_IO_INFLIGHT_LIMIT 2U
 #define VR_SOCIAL_ACCOUNTS_INFLIGHT_LIMIT 2U
@@ -208,6 +210,7 @@ typedef struct {
     size_t dictionary_expected;
     int64_t dictionary_deadline_ms;
     char dictionary_boundary[71];
+    vr_http_workdir_job *upload_reservation;
     vr_http_workdir_job *workdir_job;
     vr_dictionary_http_stream *dictionary_stream;
     vr_model_upload_stream *model_upload_stream;
@@ -220,10 +223,23 @@ typedef struct {
     int64_t storage_ttl_days;
 } vr_http_session;
 
+/* The limit includes bodies in flight, queued finishes and running finishes.
+ * Reserve the job before consuming a body: enqueue must be infallible. */
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    pthread_t threads[VR_UPLOAD_FINISH_THREADS];
+    size_t nthreads;
+    atomic_uint admitted;
+    bool stopping;
+    vr_http_workdir_job *head, *tail;
+} vr_upload_pool;
+
 typedef struct {
     const vr_config *config;
     vr_db_pool *database;
     const char *service_role;
+    vr_upload_pool *uploads;
     atomic_uint workdir_inflight;
     atomic_uint download_inflight;
     /* The HTTP loop alone reads/writes IDs. Detached workers only release
@@ -280,6 +296,8 @@ struct vr_http_workdir_job {
     vr_worker_output_upload *worker_upload;
     vr_task_upload *task_upload;
     const char *upload_detail;
+    vr_upload_pool *upload_pool;
+    vr_http_workdir_job *upload_next;
     bool storage_include_capabilities, storage_ttl_changed;
     int64_t storage_ttl_days;
 };
@@ -421,23 +439,22 @@ static bool upload_finish_kind(vr_http_fs_kind kind) {
 
 static bool cleanup_flag_enabled(const char *name);
 
-static void *workdir_job_run(void *argument) {
-    vr_http_workdir_job *job = argument;
-    vr_http_context *context = job->context;
-    atomic_uint *counter = job->kind == VR_FS_YOUTUBE_DOWNLOAD ? &context->download_inflight
-        : job->kind == VR_FS_BILI_DIRECT ? &context->bili_publish_inflight
-        : task_publish_kind(job->kind) ? &context->task_publish_inflight
-        : storage_settings_kind(job->kind) ? &context->storage_settings_inflight
-        : youtube_source_io_kind(job->kind) ? &context->source_io_inflight
-        : model_download_kind(job->kind) ? &context->model_download_inflight
-        : job->social_accounts ? &context->social_accounts_inflight
-        : job->dubbing_status ? &context->dubbing_status_inflight
-        : job->discovery ? &context->discovery_inflight : job->kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight :
-          job->kind==VR_FS_SYSTEM_OVERVIEW ? &context->overview_inflight : &context->workdir_inflight;
-    if (upload_finish_kind(job->kind)) {
+static void *upload_pool_run(void *argument) {
+    vr_upload_pool *pool = argument;
+    for (;;) {
+        pthread_mutex_lock(&pool->lock);
+        while (!pool->head && !pool->stopping)
+            pthread_cond_wait(&pool->ready, &pool->lock);
+        vr_http_workdir_job *job = pool->head;
+        if (job) {
+            pool->head = job->upload_next;
+            if (!pool->head) pool->tail = NULL;
+        }
+        pthread_mutex_unlock(&pool->lock);
+        if (!job) return NULL;
+
+        /* A disconnect releases the HTTP reference, never a queued file. */
         size_t length = 0U;
-        /* An admitted upload settles even if the client disconnects. As in
-         * the synchronous path, finish and abort always run on one owner. */
         if (job->kind == VR_FS_WORKER_OUTPUT_UPLOAD_FINISH) {
             job->status = (unsigned int)vr_worker_output_upload_finish(
                 job->worker_upload, &job->body, &length, &job->upload_detail);
@@ -452,7 +469,26 @@ static void *workdir_job_run(void *argument) {
         if (job->status == 200U || job->status == 201U) {
             if (job->body == NULL || length == 0U) job->status = 500U;
         }
-    } else if (storage_settings_kind(job->kind)) {
+        atomic_fetch_sub(&pool->admitted, 1U);
+        atomic_store(&job->done, true);
+        workdir_job_unref(job);
+    }
+}
+
+static void *workdir_job_run(void *argument) {
+    vr_http_workdir_job *job = argument;
+    vr_http_context *context = job->context;
+    atomic_uint *counter = job->kind == VR_FS_YOUTUBE_DOWNLOAD ? &context->download_inflight
+        : job->kind == VR_FS_BILI_DIRECT ? &context->bili_publish_inflight
+        : task_publish_kind(job->kind) ? &context->task_publish_inflight
+        : storage_settings_kind(job->kind) ? &context->storage_settings_inflight
+        : youtube_source_io_kind(job->kind) ? &context->source_io_inflight
+        : model_download_kind(job->kind) ? &context->model_download_inflight
+        : job->social_accounts ? &context->social_accounts_inflight
+        : job->dubbing_status ? &context->dubbing_status_inflight
+        : job->discovery ? &context->discovery_inflight : job->kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight :
+          job->kind==VR_FS_SYSTEM_OVERVIEW ? &context->overview_inflight : &context->workdir_inflight;
+    if (storage_settings_kind(job->kind)) {
         size_t length = 0U;
         vr_error error = {0};
         const bool ok = !atomic_load(&job->cancelled) && (job->kind == VR_FS_STORAGE_SETTINGS_PUT
@@ -1080,7 +1116,16 @@ static const char *http_method_name(int method) {
     }
 }
 
+static void release_upload_reservation(vr_http_session *session) {
+    if (session->upload_reservation) {
+        atomic_fetch_sub(&session->upload_reservation->upload_pool->admitted, 1U);
+        workdir_job_unref(session->upload_reservation);
+        session->upload_reservation = NULL;
+    }
+}
+
 static void reset_session(vr_http_session *session) {
+    release_upload_reservation(session);
     vr_dictionary_http_stream_cancel(&session->dictionary_stream);
     vr_model_upload_stream_cancel(&session->model_upload_stream);
     workdir_job_cancel(session);
@@ -5429,10 +5474,57 @@ static int probe_worker_output(struct lws *wsi, vr_http_session *session,
     return queued;
 }
 
+/* Only the event loop admits requests and starts threads. Resource failures
+ * must surface here, never when transferring ownership after the final byte. */
+static bool reserve_upload(vr_http_session *session, vr_upload_pool *pool,
+                           vr_http_fs_kind kind) {
+    if (atomic_load(&pool->admitted) >= VR_UPLOAD_ADMISSION_LIMIT) return false;
+    while (pool->nthreads < VR_UPLOAD_FINISH_THREADS) {
+        if (pthread_create(&pool->threads[pool->nthreads], NULL, upload_pool_run, pool)) break;
+        ++pool->nthreads;
+    }
+    if (!pool->nthreads) return false;
+    vr_http_workdir_job *job = calloc(1U, sizeof(*job));
+    if (!job) return false;
+    atomic_init(&job->references, 1U);
+    atomic_init(&job->cancelled, false);
+    atomic_init(&job->done, false);
+    job->upload_pool = pool;
+    job->kind = kind;
+    session->upload_reservation = job;
+    atomic_fetch_add(&pool->admitted, 1U);
+    return true;
+}
+
+static int reject_upload(struct lws *wsi, vr_http_session *session) {
+    session->dictionary_early_response = true; /* close with unread body */
+    return queue_response(wsi, session, 503U, "{\"detail\":\"upload service busy\"}");
+}
+
+static int enqueue_upload(struct lws *wsi, vr_http_session *session) {
+    vr_http_workdir_job *job = session->upload_reservation;
+    vr_upload_pool *pool = job->upload_pool;
+    job->worker_upload = session->worker_upload;
+    job->task_upload = session->task_upload;
+    session->worker_upload = NULL;
+    session->task_upload = NULL;
+    session->upload_reservation = NULL;
+    session->workdir_job = job;
+    atomic_fetch_add(&job->references, 1U);
+    pthread_mutex_lock(&pool->lock);
+    if (pool->tail) pool->tail->upload_next = job;
+    else pool->head = job;
+    pool->tail = job;
+    pthread_cond_signal(&pool->ready);
+    pthread_mutex_unlock(&pool->lock);
+    lws_set_timeout(wsi, PENDING_TIMEOUT_USER_OK, 120);
+    lws_set_timer_usecs(wsi, VR_WORKDIR_POLL_USECS);
+    return 0;
+}
+
 static int finish_worker_output_upload(struct lws *wsi, vr_http_session *session) {
-    vr_http_context *context = lws_context_user(lws_get_context(wsi));
     if (session->worker_upload_error == 0U && session->worker_upload != NULL) {
-        return start_workdir_job(wsi, session, context, VR_FS_WORKER_OUTPUT_UPLOAD_FINISH);
+        return enqueue_upload(wsi, session);
     }
     const char *detail = session->worker_upload_detail;
     const unsigned int status = session->worker_upload_error;
@@ -5485,6 +5577,8 @@ static int start_worker_output_upload(struct lws *wsi, vr_http_session *session,
             wsi, session, (unsigned int)status,
             detail == NULL ? "internal server error" : detail);
     }
+    if (!reserve_upload(session, context->uploads, VR_FS_WORKER_OUTPUT_UPLOAD_FINISH))
+        return reject_upload(wsi, session);
     session->worker_upload_request = true;
     session->worker_upload_error = 0U;
     session->worker_upload_detail = NULL;
@@ -5494,9 +5588,8 @@ static int start_worker_output_upload(struct lws *wsi, vr_http_session *session,
 }
 
 static int finish_task_upload(struct lws *wsi, vr_http_session *session) {
-    vr_http_context *context = lws_context_user(lws_get_context(wsi));
     if (session->task_upload_error == 0U && session->task_upload != NULL) {
-        return start_workdir_job(wsi, session, context, VR_FS_TASK_UPLOAD_FINISH);
+        return enqueue_upload(wsi, session);
     }
     const char *detail = session->task_upload_detail;
     const unsigned int status = session->task_upload_error;
@@ -5559,6 +5652,8 @@ static int start_task_upload(struct lws *wsi, vr_http_session *session,
     vr_crypto_clear(cookie, sizeof(cookie));
     content_length = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH);
     transfer_encoding = lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_TRANSFER_ENCODING);
+    if (!status && !reserve_upload(session, context->uploads, VR_FS_TASK_UPLOAD_FINISH))
+        return reject_upload(wsi, session);
     session->task_upload_request = true;
     session->task_upload_error = status;
     session->task_upload_detail = detail;
@@ -5752,11 +5847,6 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     job->context = context;
     job->social_accounts = social_accounts;
     job->kind = kind;
-    if (kind == VR_FS_WORKER_OUTPUT_UPLOAD_FINISH) {
-        job->worker_upload = session->worker_upload;
-    } else if (kind == VR_FS_TASK_UPLOAD_FINISH) {
-        job->task_upload = session->task_upload;
-    }
     if (kind == VR_FS_STORAGE_SETTINGS_GET) {
         job->storage_include_capabilities = session->storage_include_capabilities;
     } else if (kind == VR_FS_STORAGE_SETTINGS_PUT) {
@@ -5841,14 +5931,11 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         session->request_body=NULL;session->request_body_length=0U;
         if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE)session->dictionary_busy_owner=NULL;
     }
-    if (kind == VR_FS_WORKER_OUTPUT_UPLOAD_FINISH) session->worker_upload = NULL;
-    if (kind == VR_FS_TASK_UPLOAD_FINISH) session->task_upload = NULL;
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
      * acquisition and SQL deadlines. Never remove the connection timeout. */
     int timeout=kind==VR_FS_EGRESS_FETCH?65:model_download_kind(kind)?3620:kind==VR_FS_YOUTUBE_DOWNLOAD?3600:discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:kind==VR_FS_SYSTEM_OVERVIEW?16:(kind==VR_FS_WORKDIR_CLEANUP||kind==VR_FS_TERMINAL_CLEANUP)?3600:40;
     if (storage_settings_kind(kind)) timeout = 20;
-    if (upload_finish_kind(kind)) timeout = 120;
 #ifdef VR_WITH_KNOWLEDGE_WRITES
     if(kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_KNOWLEDGE_VALIDATE||
        kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE)timeout=225;
@@ -8521,6 +8608,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                 session->worker_upload_detail = detail;
                 vr_worker_output_upload_abort(session->worker_upload);
                 session->worker_upload = NULL;
+                release_upload_reservation(session);
             }
             return 0;
         }
@@ -8534,6 +8622,7 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                 session->task_upload_detail = detail;
                 vr_task_upload_abort(session->task_upload);
                 session->task_upload = NULL;
+                release_upload_reservation(session);
             }
             return 0;
         }
@@ -8921,6 +9010,9 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
         }
     }
 
+    vr_upload_pool uploads = {.lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER};
+    atomic_init(&uploads.admitted, 0U);
+    http_context.uploads = &uploads;
     if(!strcmp(service_role,"orchestrator_api")){
         http_context.overview=vr_overview_create(database,config->worker_count);
         http_context.resources=vr_resource_runtime_create(config->storage_root);
@@ -8936,6 +9028,15 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     atomic_store(&bili_state.stopping,true);
     atomic_store(&queue_state.stopping,true);
     lws_context_destroy(context);
+    /* Session reset aborts partial bodies. Drain completed bodies while DB
+     * and storage are still alive, including those whose sockets closed. */
+    pthread_mutex_lock(&uploads.lock);
+    uploads.stopping = true;
+    pthread_cond_broadcast(&uploads.ready);
+    pthread_mutex_unlock(&uploads.lock);
+    for (size_t i = 0; i < uploads.nthreads; ++i) pthread_join(uploads.threads[i], NULL);
+    pthread_cond_destroy(&uploads.ready);
+    pthread_mutex_destroy(&uploads.lock);
     if(uds_parent>=0){
         uds_cleanup(uds_parent,config->http_socket_path,&uds_socket);
         if(!uds_empty_directory(uds_parent)){
