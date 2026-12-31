@@ -93,16 +93,12 @@ static bool white(UChar32 c){
         (c>=0x2000&&c<=0x200a)||c==0x2028||c==0x2029||c==0x202f||c==0x205f||c==0x3000;
 }
 static bool cjk(UChar32 c){return (c>=0x3040&&c<=0x30ff)||(c>=0x3400&&c<=0x9fff)||(c>=0xf900&&c<=0xfaff);}
-static bool alnum(UChar32 c){
-    return (c>='0'&&c<='9')||(c>='A'&&c<='Z')||(c>='a'&&c<='z')||
-        (c>=0xff10&&c<=0xff19)||(c>=0xff21&&c<=0xff3a)||(c>=0xff41&&c<=0xff5a);
-}
 static bool join_punct(UChar32 c){
     return (c>0&&c<=0x7f&&strchr(",.!?;:)]}",(int)c))||c==0xff0c||c==0x3002||c==0xff01||
       c==0xff1f||c==0xff1b||c==0xff1a||c==0x3001||c==0xff09||c==0x3011||
       c==0x300b||c==0x300d||c==0x300f||c==0x201d||c==0x2019;
 }
-/* Explicit qualified domain: all CJK scalars are independently NFKC
+/* Synthetic oracle only: all CJK scalars are independently NFKC
  * tokens (even unassigned scalars, as original range check); non-CJK
  * only ASCII/fullwidth ASCII, exact whitespace and listed punctuation.
  * Thus no context-sensitive non-ASCII case/composition groups. */
@@ -111,6 +107,13 @@ static bool icu_version(void){UVersionInfo v;u_getUnicodeVersion(v);return v[0]=
 static bool qualify_text(span s){
     if(s.n>MAX_TEXT)return false;
     for(int32_t i=0;i<(int32_t)s.n;){UChar32 cp;U8_NEXT((const uint8_t*)s.s,i,(int32_t)s.n,cp);if(!supported(cp))return false;}
+    return true;
+}
+static bool valid_utf8(span s){
+    for(int32_t i=0;i<(int32_t)s.n;){
+        UChar32 cp;U8_NEXT((const uint8_t *)s.s,i,(int32_t)s.n,cp);
+        if(cp<0)return false;
+    }
     return true;
 }
 static size_t chars(span s){
@@ -185,14 +188,14 @@ static bool norm_cjk(UChar32 cp,buffer *out,work *w){
     return append(out,utf8,(size_t)bytes,w);
 }
 static bool norm_word(span s,buffer *out,work *w){
-    /* Qualified non-CJK grouped tokens contain only ASCII/fullwidth
-     * letters/digits and at most one ASCII/curly apostrophe. */
+    /* Normalize comparison keys only; token offsets still refer to the
+     * original UTF-8 so stitching never rewrites the displayed spelling. */
     for(int32_t i=0;i<(int32_t)s.n;){
-        int32_t at=i;UChar32 cp;U8_NEXT((const uint8_t*)s.s,i,(int32_t)s.n,cp);
+        UChar32 cp;U8_NEXT((const uint8_t*)s.s,i,(int32_t)s.n,cp);
         if(cp>=0xff10&&cp<=0xff5a)cp-=0xfee0;
-        if(cp>='A'&&cp<='Z')cp+='a'-'A';
-        if(cp<0x80){char c=(char)cp;if(!append(out,&c,1U,w))return false;}
-        else if(!append(out,s.s+at,(size_t)(i-at),w))return false;
+        uint8_t encoded[U8_MAX_LENGTH];int32_t n=0;
+        U8_APPEND_UNSAFE(encoded,n,(uint32_t)u_tolower(cp));
+        if(!append(out,(const char *)encoded,(size_t)n,w))return false;
     }
     return true;
 }
@@ -202,14 +205,14 @@ static bool tokenize(span s,tokens *out,work *w){
         int32_t start=i;UChar32 cp;U8_NEXT((const uint8_t*)s.s,i,(int32_t)s.n,cp);
         buffer norm={0};bool ok=true;
         if(cjk(cp))ok=norm_cjk(cp,&norm,w);
-        else if(alnum(cp)){
+        else if(u_isalnum(cp)){
             bool apostrophe=false;
             while(i<(int32_t)s.n){
                 int32_t next=i;UChar32 c;U8_NEXT((const uint8_t*)s.s,next,(int32_t)s.n,c);
-                if(!cjk(c)&&alnum(c)){i=next;continue;}
+                if(!cjk(c)&&(u_isalnum(c)||(U_GET_GC_MASK(c)&U_GC_M_MASK))){i=next;continue;}
                 if(!apostrophe&&(c=='\''||c==0x2019)&&next<(int32_t)s.n){
                     int32_t look=next;UChar32 after;U8_NEXT((const uint8_t*)s.s,look,(int32_t)s.n,after);
-                    if(!cjk(after)&&alnum(after)){apostrophe=true;i=next;continue;}
+                    if(!cjk(after)&&u_isalnum(after)){apostrophe=true;i=next;continue;}
                 }
                 break;
             }
@@ -389,7 +392,7 @@ void vr_asr_overlap_typed_free(vr_asr_overlap_cue *rows,size_t count){
 }
 bool vr_asr_overlap_reconcile_typed(const vr_asr_overlap_cue *rows,size_t n,
     vr_asr_overlap_cue **result,size_t *count){
-    if(!result||*result||!count||(!rows&&n)||n>MAX_CUES||!icu_version())return false;
+    if(!result||*result||!count||(!rows&&n)||n>MAX_CUES)return false;
     *count=0;cue *cues=calloc(n?n:1U,sizeof(*cues));cue **out=malloc((n?n:1U)*sizeof(*out));
     bool ok=false;size_t no=0,owned=0;vr_asr_overlap_cue *finished=NULL;
     if(!cues||!out)goto done;
@@ -400,7 +403,7 @@ bool vr_asr_overlap_reconcile_typed(const vr_asr_overlap_cue *rows,size_t n,
         if(bytes>MAX_TEXT||secondary>MAX_TEXT)goto done;
         cues[i]=(cue){.start=r->start_ms,.end=r->end_ms,.text={r->text,bytes},
             .secondary={r->secondary_text,secondary},.ordinal=i,.has_confidence=r->has_confidence,.confidence=r->confidence};
-        if(!qualify_text(cues[i].text))goto done;
+        if(!valid_utf8(cues[i].text)||!valid_utf8(cues[i].secondary))goto done;
     }
     if(reconcile_core(cues,n,out,&no)!=200)goto done;
     if(no){finished=calloc(no,sizeof(*finished));if(!finished)goto done;}

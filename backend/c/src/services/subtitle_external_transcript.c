@@ -3,6 +3,7 @@
 #include "subtitle_external_transcript.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
+#include <unicode/uscript.h>
 
 typedef struct vr_remote_asr_normalized vr_remote_asr_normalized;
 #define VR_NATIVE_EXTERNAL_NORMALIZE
@@ -86,13 +87,17 @@ static bool fingerprint_for(const vr_external_whisper *p,const char *digest,bool
         yyjson_mut_obj_add_real(doc,obj,"overlap_seconds",p->overlap) &&
         yyjson_mut_obj_add_bool(doc,obj,"cloudflare_asr",p->backend==VR_ASR_CF);
     const char *native=vr_asr_native_path();
-    if(okay&&(vr_asr_vad_enabled()||p->backend==VR_ASR_OV)){
+    bool timing_vad=vr_asr_vad_enabled();
+    if(okay&&(timing_vad||p->backend==VR_ASR_OV)){
         const char *ov=getenv("VIDEOROLL_V2_OPENVINO_RUNTIME"),*silero=getenv("VIDEOROLL_V2_SILERO_RUNTIME");
         yyjson_mut_val *rev=yyjson_mut_obj_add_obj(doc,obj,"native_inference_revision");
         okay=rev&&yyjson_mut_obj_add_str(doc,rev,"backend","c-openvino-v1")&&
             yyjson_mut_obj_add_str(doc,rev,"executable",native)&&
             yyjson_mut_obj_add_str(doc,rev,"openvino",ov?ov:"/opt/videoroll/runtime/openvino-2026.4.1")&&
             yyjson_mut_obj_add_str(doc,rev,"silero",silero?silero:"/opt/videoroll/runtime/silero-v6-ort-1.30.0");
+        /* OV always has a native revision, even without timing VAD. Bind both
+         * current and migration keys so prior ambiguous checkpoints miss. */
+        if(okay&&p->backend==VR_ASR_OV)okay=yyjson_mut_obj_add_bool(doc,rev,"timing_vad_enabled",timing_vad);
     }
     if (okay) {
         yyjson_mut_doc_set_root(doc,obj);
@@ -406,16 +411,24 @@ static int span_order(const void *left,const void *right){
     const vr_asr_timing_span *a=left,*b=right;
     return (a->start_ms>b->start_ms)-(a->start_ms<b->start_ms);
 }
+/* The sparse-speech heuristic needs speech units, not a dictionary tokenizer.
+ * Count CJK letters individually even when ASR omits every space. */
+static bool cjk_letter(UChar32 c){
+    if(!u_isalpha(c))return false;
+    int32_t script=u_getIntPropertyValue(c,UCHAR_SCRIPT);
+    return script==USCRIPT_HAN||script==USCRIPT_HIRAGANA||script==USCRIPT_KATAKANA||script==USCRIPT_HANGUL;
+}
 static void credible_openvino(vr_asr_overlap_cue *rows,size_t *count){
     size_t total=0,kept=0;bool credible=false;
     for(size_t i=0;i<*count;i++){
         const uint8_t *text=(const uint8_t *)rows[i].text;
-        int32_t length=(int32_t)strlen(rows[i].text);size_t letters=0,words=0;bool space=true;
+        int32_t length=(int32_t)strlen(rows[i].text);size_t letters=0,words=0;bool in_word=false;
         for(int32_t j=0;j<length;){
             UChar32 c;U8_NEXT(text,j,length,c);
             if(u_isUAlphabetic(c))letters++;
-            if(space&&!norm_white(c))words++;
-            space=norm_white(c);
+            if(cjk_letter(c)){words++;in_word=false;}
+            else if(norm_white(c))in_word=false;
+            else if(!in_word&&u_isalnum(c)){words++;in_word=true;}
         }
         total+=letters;credible|=letters>=2||total>=8;
         uint64_t ms=rows[i].end_ms-rows[i].start_ms;
