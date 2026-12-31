@@ -625,16 +625,57 @@ static bool run_wave(translation_batch *batch,size_t n,vr_subtitle_execution *s,
     return ok;
 }
 
-static bool existing_serial_checkpoint(vr_subtitle_execution *s){
+static bool reusable_serial_rows(yyjson_mut_doc *doc,bool partial){
+    yyjson_mut_val *root=yyjson_mut_doc_get_root(doc),*note=yyjson_mut_obj_get(root,"summary"),*row;
+    if(partial&&strlen(yyjson_mut_get_str(note))!=yyjson_mut_get_len(note))return false;
+    bool any=false;
+    size_t i,n;
+    yyjson_mut_arr_foreach(yyjson_mut_obj_get(root,partial?"rows":"translated"),i,n,row){
+        const char *text=yyjson_mut_get_str(row);
+        size_t len=yyjson_mut_get_len(row),start,trimmed;
+        if(strlen(text)!=len)return false;
+        if(!len)continue; /* Empty slots in a partial checkpoint still need translation. */
+        if(!vr_management_trim_unicode_space(text,len,&start,&trimmed)||!trimmed)return false;
+        any=true;
+    }
+    return any;
+}
+
+/* Reconstruct batch zero as the serial worker would, before generating an
+ * overview or packing short scenes. A stale filename alone is not a plan. */
+static bool existing_serial_checkpoint(vr_subtitle_execution *s,const translation_profile *options,
+    const vr_asr_overlap_cue *source,vr_asr_overlap_cue *out,size_t count,size_t stride,const char *domain){
     const char *names[]={"translation-00000.json","translation-00000.progress.json"};
+    translation_profile serial=*options;
+    serial.parallelism=1;
+    vr_subtitle_scene_plan plan={0};
+    translation_batch b={.execution=*s,.options=serial,.source=source,.out=out,.count=count,.domain=domain,.openai=true};
+    bool reusable=false;
     for(size_t i=0;i<sizeof(names)/sizeof(*names);i++){
         char key[160];
         bool exists=false,regular=false,nonempty=false;
         vr_error ignored={0};
         snprintf(key,sizeof(key),"v2/sub/%s/%s/work/%s",s->lease.task_id,s->lease.job_id,names[i]);
-        if(vr_storage_probe_leaf(s->config->storage_root,key,&exists,&regular,&nonempty,&ignored)&&exists)return true;
+        if(!vr_storage_probe_leaf(s->config->storage_root,key,&exists,&regular,&nonempty,&ignored)||
+           !exists||!regular||!nonempty)continue;
+        if(!b.context){
+            if(!vr_subtitle_scene_plan_build(source,count,stride,false,&plan,&ignored)||!plan.batch_count)break;
+            b.span=plan.batches[0];
+            if(!prepare_batch(&b,&plan,0,&serial,&ignored))break;
+        }
+        char *raw=NULL;
+        size_t len=0;
+        if(!vr_storage_read_file(s->config->storage_root,key,TRANSLATION_CHECKPOINT_LIMIT,&raw,&len,&ignored))continue;
+        bool partial=i==1,accepted=false;
+        yyjson_mut_doc *doc=NULL;
+        vr_translation_checkpoint_kind kind=partial?VR_TRANSLATION_CHECKPOINT_PARTIAL:VR_TRANSLATION_CHECKPOINT_FINAL;
+        reusable=vr_translation_checkpoint_restore(raw,len,kind,true,1,b.hash,64,b.span.end-b.span.start,
+            &accepted,&doc,&ignored)&&accepted&&reusable_serial_rows(doc,partial);
+        free(raw);yyjson_mut_doc_free(doc);
+        if(reusable)break;
     }
-    return false;
+    yyjson_doc_free(b.context);vr_subtitle_scene_plan_clear(&plan);
+    return reusable;
 }
 
 bool vr_subtitle_translate_rows(vr_subtitle_execution *s,const vr_asr_overlap_cue *source,
@@ -678,15 +719,15 @@ bool vr_subtitle_translate_rows(vr_subtitle_execution *s,const vr_asr_overlap_cu
     yyjson_val *parallel=yyjson_obj_get(profile,"translate_parallelism");
     if(!yyjson_is_uint(parallel))parallel=yyjson_obj_get(settings,"default_parallelism");
     uint64_t n=yyjson_is_uint(parallel)?yyjson_get_uint(parallel):4;
-    options.parallelism=!openai||n<2||(options.resume&&existing_serial_checkpoint(s))?1:
+    if(!out||!issues||!vr_translation_glossary_validate(options.glossary,error)||
+       !source_hash(source,count,options.source_hash,error)||
+       !vr_rag_subtitle_prepare(s,source,count,openai,&rag,error))goto done;
+    options.parallelism=!openai||n<2||(options.resume&&existing_serial_checkpoint(s,&options,source,out,count,stride,domain))?1:
         n>TRANSLATION_PARALLEL_LIMIT?TRANSLATION_PARALLEL_LIMIT:(unsigned)n;
     size_t preferred=options.parallelism==1&&stride>16?16:stride;
     bool share_memory=!yyjson_is_false(yyjson_obj_get(settings,"default_share_memory"));
     bool pack=!yyjson_is_false(yyjson_obj_get(settings,"default_merge_short_scenes"));
-    if(!out||!issues||!vr_translation_glossary_validate(options.glossary,error)||
-       !vr_subtitle_scene_plan_build(source,count,stride,options.parallelism>1&&pack,&plan,error)||
-       !source_hash(source,count,options.source_hash,error)||
-       !vr_rag_subtitle_prepare(s,source,count,openai,&rag,error))goto done;
+    if(!vr_subtitle_scene_plan_build(source,count,stride,options.parallelism>1&&pack,&plan,error))goto done;
     vr_translation_progress stats={.batches=plan.batch_count,.rows=count,.parallelism=options.parallelism};
     if(options.parallelism>1&&options.summary&&!vr_subtitle_report_progress(s,55,NULL,error))goto done;
     if(options.parallelism>1&&options.summary&&!video_overview(s,&options,settings,source,count,auto_shrink,error))goto done;
@@ -721,12 +762,12 @@ bool vr_subtitle_translate_rows(vr_subtitle_execution *s,const vr_asr_overlap_cu
        !yyjson_mut_obj_add_val(meta,root,"translation_scenes",vr_subtitle_scene_json(meta,&plan,settings,options.parallelism))||
        !quality(meta,issues,source,out,count,error)||!add_copy(meta,root,"context_memory",state_value(&options,"memory"))||
        !yyjson_mut_obj_add_strcpy(meta,root,"running_summary",string(yyjson_doc_get_root(options.state),"summary")))goto done;
-    if(machine&&!vr_subtitle_remember(s,domain,source,out,count,error)){
-        if(error->code==VR_ERROR_CONFLICT||s->db_failed||s->commit_uncertain)goto done;
-        vr_error_clear(error);
-    }
     if(!vr_subtitle_report_progress(s,94,NULL,error))goto done;
     if(!(*metadata=yyjson_mut_val_imut_copy(root,NULL)))goto done;
+    if(machine){
+        s->pending_memory.source=source;s->pending_memory.target=out;
+        s->pending_memory.domain=domain;s->pending_memory.count=count;
+    }
     *translated=out;out=NULL;ok=true;
 done:
     if(!ok&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_INTERNAL,"cannot assemble subtitle translation checkpoint");

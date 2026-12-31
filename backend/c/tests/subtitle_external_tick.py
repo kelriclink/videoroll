@@ -600,12 +600,13 @@ def translation_memory_differential(root, audio, env, rust_env, server, cfg):
         learned = [row for row in rows if row[0] == str(memory_id(ids[0], row[1]))]
         assert len(rows) == 5 and len(learned) == 4, rows
         for _, source, norm, target, lang, domain, kind, status, uses, job_id in learned:
-            assert norm == source.lower() and lang == "zh" and uses == 0 and job_id is None
+            assert norm == source.lower() and lang == "zh" and uses == 0
+            assert job_id == (native[2] if ids == native and source != voltage else None), learned
             if source == voltage:
                 assert (target, domain, kind, status) == ("审核电压译文", "other", "human", "approved"), learned
             else:
                 assert (target, domain, kind, status) == (MODEL_TARGETS[source], "electronics", "machine", "machine"), learned
-        contents.append([row[1:] for row in learned])
+        contents.append([row[1:-1] for row in learned])  # C records machine provenance; Rust does not.
     assert contents[0] == contents[1]
     compare_artifacts(root, rust, native, ("work/translation-00000.json", "work/translation-00001.json", "subtitle.srt"))
     setting("subtitle.translate", {})

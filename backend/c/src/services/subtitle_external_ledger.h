@@ -14,6 +14,12 @@ typedef struct {
     atomic_bool *wave_cancel;
     unsigned window_progress;
     bool paused,stale,db_failed,commit_uncertain;
+    /* Borrowed from the tick until output publication; never commit before registration. */
+    struct {
+        const vr_asr_overlap_cue *source,*target;
+        const char *domain;
+        size_t count;
+    } pending_memory;
 } vr_subtitle_execution;
 
 typedef struct {
