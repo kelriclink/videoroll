@@ -477,6 +477,8 @@ static bool execute_query(vr_db_connection *slot, bool prepared, const char *sql
         const vr_error_code error_code =
             sqlstate != NULL && strcmp(sqlstate, "55P03") == 0
                 ? VR_ERROR_LOCK_BUSY
+                : sqlstate != NULL && strcmp(sqlstate, "57014") == 0
+                ? VR_ERROR_QUERY_CANCELED
                 : VR_ERROR_INTERNAL;
         PQclear(query_result);
         vr_error_set(error, error_code, "PostgreSQL rejected a parameterized query");

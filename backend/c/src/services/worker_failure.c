@@ -615,6 +615,15 @@ bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_
     " AND NOT EXISTS(SELECT 1 FROM vr2_dubbing_runs WHERE job_id=j.id)" \
     " AND NOT EXISTS(SELECT 1 FROM vr2_workflows n WHERE n.task_id=t.id AND n.generation>w.generation))"
 
+static bool worker_exhausted_limits(vr_db_transaction *tx, vr_error *error) {
+    vr_db_result *settings=NULL;
+    const bool okay=vr_db_transaction_query(tx,
+        "SELECT set_config('lock_timeout','1s',true),set_config('statement_timeout','3s',true)",
+        0,NULL,&settings,error);
+    vr_db_result_free(settings);
+    return okay;
+}
+
 /* The global Rust loop reconciles crashed final attempts independently of
  * queue pause. This one bounded maintenance primitive does not claim or
  * execute jobs, quarantine publication, or start a worker. Each candidate
@@ -626,7 +635,7 @@ static bool worker_reconcile_exhausted_one(vr_db_pool *database,const char *id,
     vr_db_result *row=NULL,*updated=NULL;
     bool okay=false;
     *changed=false;
-    if (!vr_db_transaction_begin(database,&tx,error)) goto done;
+    if (!vr_db_transaction_begin(database,&tx,error) || !worker_exhausted_limits(tx,error)) goto done;
     if (!vr_db_transaction_query(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust'"
         " AND status<>'canceled'::task_status FOR UPDATE",1,(const char *const[]){task},&row,error)) goto done;
     if (vr_db_result_rows(row)==0U) {okay=true;goto done;}
@@ -1292,6 +1301,7 @@ done:
 
 static bool reconcile_exhausted(vr_db_pool *database, const char *scope,
                                 unsigned long *changed,vr_error *error) {
+    vr_db_transaction *scan=NULL;
     vr_db_result *candidates=NULL;
     bool okay=false;
     if (!database || !changed || !error) {
@@ -1299,7 +1309,8 @@ static bool reconcile_exhausted(vr_db_pool *database, const char *scope,
         return false;
     }
     *changed=0UL;
-    if (!vr_db_query_params(database,
+    if (!vr_db_transaction_begin_read_only(database,&scan,error) || !worker_exhausted_limits(scan,error) ||
+        !vr_db_transaction_query(scan,
         "SELECT j.id::text,j.task_id::text,j.workflow_id::text FROM vr2_jobs j"
         " JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id"
         " WHERE t.runtime_owner='rust' AND t.status<>'canceled'::task_status"
@@ -1316,9 +1327,7 @@ static bool reconcile_exhausted(vr_db_pool *database, const char *scope,
     if (vr_db_result_columns(candidates)!=3U || vr_db_result_rows(candidates)>100U) {
         vr_error_set(error,VR_ERROR_INTERNAL,"invalid exhausted job candidates");goto done;
     }
-    /* Copy bounded UUID rows while PGresult owns them. The pool wrapper
-     * leases its connection until result_free; release before transactions
-     * so even a single-connection maintenance caller cannot deadlock. */
+    /* Release the scan's connection before per-candidate transactions. */
     char identities[100][3][37];
     const size_t count=vr_db_result_rows(candidates);
     for (size_t i=0U;i<count;++i) {
@@ -1333,6 +1342,11 @@ static bool reconcile_exhausted(vr_db_pool *database, const char *scope,
         }
     }
     vr_db_result_free(candidates);candidates=NULL;
+    const bool scanned=vr_db_transaction_commit(scan,error);
+    scan=NULL;
+    if (!scanned) goto done;
+    /* Stop on the first failure: don't spend another lock/statement timeout
+     * for each remaining candidate before the resident can attempt a claim. */
     for (size_t i=0U;i<count;++i) {
         bool updated=false;
         if (!worker_reconcile_exhausted_one(database,identities[i][0],identities[i][1],
@@ -1342,6 +1356,7 @@ static bool reconcile_exhausted(vr_db_pool *database, const char *scope,
     vr_error_clear(error);okay=true;
 done:
     vr_db_result_free(candidates);
+    if (scan) vr_db_transaction_rollback(scan);
     return okay;
 }
 
