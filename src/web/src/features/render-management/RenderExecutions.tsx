@@ -1,3 +1,4 @@
+import { RenderMetrics } from "../RenderMetrics";
 import { Link } from "react-router-dom";
 import type { RenderExecution } from "../../api/renderManagement";
 import { Button, DataTable, EmptyState, InlineNotice, Metric, Section, TechnicalDetails } from "../../components/ui";
@@ -135,6 +136,7 @@ export function RenderExecutions({
             </div>
           ) : null}
 
+          <RenderMetrics metrics={selected.metrics} />
           {selected.error_message ? (
             <InlineNotice className="mt-4" title="本次执行失败" tone="danger">
               渲染执行没有完成。原始错误保留在技术详情中。

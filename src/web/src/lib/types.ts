@@ -18,6 +18,7 @@ export type SourceType = "youtube" | "local" | "url";
 export type SourceLicense = "own" | "authorized" | "cc" | "unknown";
 
 export type Task = {
+  render_metrics?: Record<string, unknown> | null;
   id: string;
   source_type: SourceType;
   source_url?: string | null;
