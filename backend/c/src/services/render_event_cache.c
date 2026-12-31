@@ -242,6 +242,17 @@ static yyjson_mut_val *plan_result(yyjson_mut_doc *d,yyjson_mut_val *plan,const 
     if(!yyjson_mut_obj_add_strcpy(d,v,"reason",reason))return NULL;
     return v;
 }
+size_t vr_render_cache_batch(uint32_t width,uint32_t height,uint64_t budget){
+    /* Budget transient PNGs separately from retained textures. Allow for
+     * RGBA scanlines, compression overhead and small image metadata. */
+    uint64_t pixels=(uint64_t)width*height;
+    if(!pixels||pixels>(UINT64_MAX-65536U)/5U)return 1U;
+    uint64_t capacity=budget/(5U*pixels+65536U);
+    size_t limit=pixels<=320000U?256U:128U;
+    if(capacity>limit)return limit;
+    return capacity?(size_t)capacity:1U;
+}
+
 int vr_render_plan_event_cache(const char *ass,size_t size,const char *rate_text,size_t rate_size,
     double duration,vr_render_cache_plan *result){
     *result=(vr_render_cache_plan){0};
