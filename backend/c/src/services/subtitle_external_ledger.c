@@ -152,6 +152,7 @@ bool vr_subtitle_mirror_start(vr_subtitle_execution *s,vr_error *error){
         " SELECT j.id,j.task_id,'running',0,$3::jsonb,$4,j.operation_key,j.created_at,j.lease_token::text,j.lease_until,now()"
         " FROM vr2_jobs j WHERE j.id=$1::uuid AND j.lease_token=$2::uuid AND j.lease_until>clock_timestamp()"
         " ON CONFLICT(id) DO UPDATE SET status='running',error_message=NULL,lease_owner=EXCLUDED.lease_owner,"
+        " request_json=subtitle_jobs.request_json|| (EXCLUDED.request_json-'artifacts'),"
         " lease_until=EXCLUDED.lease_until,heartbeat_at=now(),updated_at=now()"
         " WHERE subtitle_jobs.task_id=EXCLUDED.task_id AND subtitle_jobs.operation_key=EXCLUDED.operation_key"
         " AND subtitle_jobs.status IN ('queued','running') AND subtitle_jobs.logs_key=EXCLUDED.logs_key"
@@ -250,10 +251,14 @@ static bool progress(vr_subtitle_execution *s,vr_db_transaction *tx,const char *
         (const char *const[]){l->job_id,l->lease_token,value,name,key},true,error);
 }
 
+/* Bump when the mono 16 kHz PCM extraction contract changes. */
+#define AUDIO_EXTRACT_REVISION "1"
+
 bool vr_subtitle_audio_reuse(vr_subtitle_execution *s,int *fd,uint64_t *size,vr_error *error){
     vr_db_result *r=NULL;
     const vr_native_subtitle_lease *l=&s->lease;
-    const char *const p[]={l->job_id,l->task_id,l->lease_token,s->profile.raw.key};
+    const char *const p[]={l->job_id,l->task_id,l->lease_token,s->profile.raw.key,
+        s->profile.raw.digest,s->profile.raw_size};
     *fd=-1;*size=0;
     /* Use a transaction result so hashing can heartbeat even on a one-slot pool. */
     vr_db_transaction *tx=NULL;
@@ -261,7 +266,10 @@ bool vr_subtitle_audio_reuse(vr_subtitle_execution *s,int *fd,uint64_t *size,vr_
     bool ok=query(s,tx,"SELECT a.storage_key,a.sha256,a.size_bytes::text FROM subtitle_jobs m JOIN assets a"
         " ON a.task_id=m.task_id AND a.storage_key=m.request_json#>>'{artifacts,audio_key}' AND a.kind='audio_wav'"
         " WHERE m.id=$1::uuid AND m.task_id=$2::uuid AND m.lease_owner=$3 AND m.request_json#>>'{input,key}'=$4"
-        " ORDER BY a.created_at DESC,a.id DESC LIMIT 1",4,p,&r,error);
+        " AND m.request_json->'artifacts' @> jsonb_build_object('audio_sha256',a.sha256,"
+        " 'source_video_key',$4::text,'source_video_sha256',$5::text,'source_video_size',$6::bigint,"
+        " 'audio_extract_revision'," AUDIO_EXTRACT_REVISION ")"
+        " ORDER BY a.created_at DESC,a.id DESC LIMIT 1",6,p,&r,error);
     vr_db_transaction_rollback(tx);
     if(ok&&vr_db_result_rows(r)){
         vr_render_asset a={.fd=-1,.key=vr_db_result_value(r,0,0,NULL),.digest=vr_db_result_value(r,0,1,NULL)};
@@ -308,7 +316,15 @@ bool vr_subtitle_audio_publish(vr_subtitle_execution *s,vr_storage_new_stream **
         if(ready)*fd=existing.fd;
         else close(existing.fd);
     }
+    /* Publish provenance atomically with the asset and audio_key. Legacy WAVs
+     * without this proof must be extracted again, even if their hash is valid. */
     ready=ready&&register_asset(s,tx,"audio_wav",key,digest,size,error)&&
+        command(s,tx,"UPDATE subtitle_jobs SET request_json=jsonb_set(request_json,'{artifacts}',"
+            " COALESCE(request_json->'artifacts','{}')||jsonb_build_object('audio_sha256',$3::text,"
+            " 'source_video_key',$4::text,'source_video_sha256',$5::text,'source_video_size',$6::bigint,"
+            " 'audio_extract_revision'," AUDIO_EXTRACT_REVISION ")) WHERE id=$1::uuid AND lease_owner=$2",6,
+            (const char *const[]){s->lease.job_id,s->lease.lease_token,digest,s->profile.raw.key,
+                s->profile.raw.digest,s->profile.raw_size},true,error)&&
         progress(s,tx,"25","audio_key",key,error)&&command(s,tx,"UPDATE tasks SET status='audio_extracted',updated_at=now()"
         " WHERE id=$1::uuid AND status IN ('created','ingested','downloaded')",1,
         (const char *const[]){s->lease.task_id},false,error);

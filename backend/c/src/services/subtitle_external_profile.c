@@ -24,17 +24,18 @@ static const char profile_sql[]=
     " (SELECT value_json FROM app_settings WHERE key='subtitle.translate') translation,"
     " (SELECT value_json FROM app_settings WHERE key='subtitle.rag') rag,"
     " (SELECT value_json FROM app_settings WHERE key='subtitle.asr') asr,"
-    " a.id,a.storage_key,a.sha256,a.size_bytes"
+    " a.id,a.storage_key,a.sha256,a.size_bytes,s.request_json prior,s.request_json->'execution_v1' frozen"
     " FROM vr2_workflows w JOIN tasks t ON t.id=w.task_id"
     " JOIN LATERAL (SELECT id,storage_key,sha256,size_bytes FROM assets WHERE task_id=t.id AND kind='video_raw'"
     " ORDER BY created_at DESC,id DESC LIMIT 1) a ON true"
+    " JOIN vr2_jobs j ON j.workflow_id=w.id AND j.generation=w.generation"
+    " LEFT JOIN subtitle_jobs s ON s.id=j.id"
     " WHERE t.id=$1::uuid AND w.id=$2::uuid AND w.current_stage='subtitle'"
-    " AND EXISTS(SELECT 1 FROM vr2_jobs j WHERE j.workflow_id=w.id AND j.generation=w.generation"
     " AND j.stage='subtitle' AND j.attempts<j.max_attempts AND (j.state='pending' AND j.available_at<=now()"
     " OR j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp()))"
-    " AND NOT EXISTS(SELECT 1 FROM subtitle_jobs s WHERE s.id=j.id AND (s.task_id<>j.task_id"
-    " OR s.operation_key IS DISTINCT FROM j.operation_key OR s.status::text NOT IN ('queued','running')"
-    " OR s.lease_until>clock_timestamp() OR s.request_json#>>'{input,key}' IS DISTINCT FROM a.storage_key)))"
+    " AND (s.id IS NULL OR (s.task_id=j.task_id AND s.operation_key=j.operation_key"
+    " AND s.status::text IN ('queued','running') AND (s.lease_until IS NULL OR s.lease_until<=clock_timestamp())"
+    " AND s.request_json#>>'{input,key}'=a.storage_key))"
     " AND NOT EXISTS(SELECT 1 FROM subtitle_jobs s WHERE s.task_id=t.id AND s.lease_until>clock_timestamp()"
     " AND s.status::text IN ('queued','running'))"
     " AND NOT EXISTS(SELECT 1 FROM assets WHERE task_id=t.id AND kind='subtitle_srt')"
@@ -51,13 +52,26 @@ static const char profile_sql[]=
     " WHEN c->'legacy_auto_runtime_profile'='true'::jsonb THEN global||sub ELSE sub END opts,"
     " CASE WHEN sub ?| ARRAY['youtube_subtitle_mode','prefer_youtube_subtitles'] THEN sub ELSE global END youtube"
     " FROM normalized)"
-    " SELECT id::text,storage_key,sha256,size_bytes::text,c,global,profile,youtube,source_type,"
-    " COALESCE(asr,'{}')||CASE WHEN jsonb_typeof(opts->'asr_engine')='string' AND opts->>'asr_engine'<>'auto'"
+    " SELECT id::text,storage_key,sha256,size_bytes::text,"
+    " CASE WHEN frozen IS NULL THEN c ELSE c||jsonb_build_object('render',prior#>'{output,render}') END,"
+    " CASE WHEN frozen IS NULL THEN global ELSE '{}' END,"
+    /* Pre-snapshot jobs can prove only a subset of the original settings.
+     * Preserve that subset and fill missing fields once at upgrade. */
+    " COALESCE(frozen->'profile',profile||jsonb_strip_nulls(jsonb_build_object("
+    " 'target_lang',prior#>'{translate,target_lang}','bilingual',prior#>'{translate,bilingual}',"
+    " 'translate_enabled',prior#>'{translate,enabled}','translate_provider',prior#>'{translate,provider}',"
+    " 'translate_style',prior#>'{translate,style}','translate_batch_size',prior#>'{translate,batch_size}',"
+    " 'translate_parallelism',prior#>'{translate,parallelism}','translate_enable_summary',prior#>'{translate,enable_summary}',"
+    " 'asr_language',prior#>'{asr,language}','formats',prior#>'{output,formats}'))),"
+    " CASE WHEN frozen IS NULL THEN youtube ELSE prior END,source_type,"
+    " CASE WHEN frozen IS NOT NULL THEN (COALESCE(asr,'{}')-'default_engine'-'default_model')||(frozen->'asr')"
+    " ELSE COALESCE(asr,'{}')||CASE WHEN jsonb_typeof(opts->'asr_engine')='string' AND opts->>'asr_engine'<>'auto'"
     " THEN CASE WHEN asr->'default_engine' IS DISTINCT FROM opts->'asr_engine' THEN '{\"default_model\":null}'::jsonb ELSE '{}' END"
     " ||jsonb_build_object('default_engine',opts->'asr_engine') ELSE '{}' END"
     " ||CASE WHEN jsonb_typeof(opts->'asr_model')='string' AND opts->>'asr_model'<>''"
     " THEN jsonb_build_object('default_model',opts->'asr_model') ELSE '{}' END"
-    ",source_url,COALESCE(translation,'{}'),COALESCE(rag,'{}') FROM merged";
+    " END,source_url,COALESCE(frozen->'translation',translation,'{}'),COALESCE(frozen->'rag',rag,'{}'),"
+    " frozen->'asr_options' FROM merged";
 
 static const char *str(yyjson_val *v) {
     const char *s=yyjson_get_str(v);
@@ -119,6 +133,45 @@ static bool put(yyjson_mut_doc *d,yyjson_mut_val *o,const char *key,yyjson_val *
     return v?yyjson_mut_obj_add_val(d,o,key,yyjson_val_mut_copy(d,v)):yyjson_mut_obj_add_null(d,o,key);
 }
 
+/* Only snapshot execution inputs. In particular, never persist raw ASR,
+ * translation or RAG settings: these may contain service credentials. */
+static bool snapshot_fields(yyjson_mut_doc *d,yyjson_mut_val *snapshot,const char *name,
+    yyjson_val *source,const char *const fields[]){
+    yyjson_mut_val *out=yyjson_mut_obj_add_obj(d,snapshot,name);
+    if(!out)return false;
+    for(size_t i=0;fields[i];++i){
+        yyjson_val *v=yyjson_obj_get(source,fields[i]);
+        if(v&&!put(d,out,fields[i],v))return false;
+    }
+    return true;
+}
+
+static bool freeze_execution(yyjson_mut_doc *d,yyjson_mut_val *request,const vr_external_subtitle_profile *p){
+    static const char *const fields[]={"translate_enabled","target_lang","bilingual","formats","asr_language",
+        "translate_provider","translate_style","translate_batch_size","translate_parallelism","translate_enable_summary",
+        "translate_model_provider_id","translate_model_id","translate_glossary",NULL};
+    static const char *const defaults[]={"default_enable_summary","default_resume_checkpoints","default_auto_shrink",
+        "default_auto_recover","default_batch_size","default_parallelism","default_share_memory","default_merge_short_scenes",
+        "summary_model_provider_id","summary_model_id","rag_enabled","rag_domain","rag_top_k","rag_min_score",
+        "rag_auto_discover_terms","index_batch_size","index_context_chars","index_domain","index_glossary",
+        "index_instruction","index_max_tokens","index_timeout_seconds","index_temperature",NULL};
+    static const char *const retrieval[]={"enabled","collection","max_items","max_context_chars","max_research_steps",
+        "max_web_searches","research_provider_id","research_model_id","research_blocking","use_embedding",
+        "research_enabled","wiki_enabled","page_text_enabled","learn_pending",NULL};
+    yyjson_doc *rag=vr_subtitle_rag_snapshot(p);
+    yyjson_mut_val *snap=yyjson_mut_obj_add_obj(d,request,"execution_v1");
+    yyjson_mut_val *asr=snap?yyjson_mut_obj_add_obj(d,snap,"asr"):NULL;
+    const vr_external_whisper *w=&p->provider;
+    bool ok=asr&&(w->backend==VR_ASR_GENERIC||yyjson_mut_obj_add_str(d,asr,"default_engine",w->automatic?"auto-local":w->engine))&&
+        yyjson_mut_obj_add_str(d,asr,"default_model",w->model)&&yyjson_mut_obj_add_str(d,asr,"default_language",w->language)&&
+        (!w->options||put(d,snap,"asr_options",w->options))&&
+        snapshot_fields(d,snap,"profile",yyjson_doc_get_root(p->profile),fields)&&
+        snapshot_fields(d,snap,"translation",yyjson_doc_get_root(p->translation_settings),defaults)&&
+        snapshot_fields(d,snap,"rag",yyjson_doc_get_root(rag),retrieval);
+    yyjson_doc_free(rag);
+    return ok;
+}
+
 static bool request(vr_external_subtitle_profile *p,yyjson_val *flow,yyjson_val *profile,
     const char *mode,yyjson_val *render,vr_error *error) {
     yyjson_mut_doc *d=yyjson_mut_doc_new(NULL);
@@ -142,7 +195,7 @@ static bool request(vr_external_subtitle_profile *p,yyjson_val *flow,yyjson_val 
         yyjson_mut_obj_put(render_out,yyjson_mut_str(d,"primary_font_scale_percent"),yyjson_mut_uint(d,p->scales[0]))&&
         yyjson_mut_obj_put(render_out,yyjson_mut_str(d,"secondary_font_scale_percent"),yyjson_mut_uint(d,p->scales[1]))&&
         yyjson_mut_obj_add_val(d,output,"render",render_out)&&yyjson_mut_obj_add_obj(d,r,"artifacts")&&
-        yyjson_mut_obj_add_strcpy(d,r,"output_prefix",prefix);
+        yyjson_mut_obj_add_strcpy(d,r,"output_prefix",prefix)&&freeze_execution(d,r,p);
     for(size_t i=0;ok&&i<sizeof(tx_fields)/sizeof(*tx_fields);++i){
         char field[48];
         snprintf(field,sizeof(field),"%s%s",i==0||i==6?"":"translate_",tx_fields[i]);
@@ -360,6 +413,13 @@ bool vr_external_subtitle_admit(vr_db_transaction *tx,void *context,bool *eligib
         if(!p->youtube)goto done;
         p->captions_only=true;
         p->provider=(vr_external_whisper){.engine="youtube",.model="youtube",.language="auto"};
+    }
+    const char *options=vr_db_result_value(p->rows,0,13,NULL);
+    if(options&&p->provider.options){
+        yyjson_doc_free(p->options);
+        p->options=json(options);
+        p->provider.options=yyjson_doc_get_root(p->options);
+        if(!yyjson_is_obj(p->provider.options))goto done;
     }
     if(p->provider.backend==VR_ASR_CF&&!strcmp(p->provider.language,"auto")&&
        !yyjson_obj_get(yyjson_obj_get(configuration,"subtitle"),"asr_language")){

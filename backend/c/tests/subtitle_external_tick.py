@@ -626,6 +626,7 @@ def expire_subtitle_lease(ids):
 def translation_resume(root, audio, env, server, rust, names):
     cfg = translation_config("mock")
     for resume in (True, False):
+        setting("subtitle.translate", {"default_resume_checkpoints": resume})
         ids = fixture(root, audio, config=cfg)
         server.requests.clear()
         server.replies[:] = [(200, TRANSLATION_TRANSCRIPT)]
@@ -648,8 +649,8 @@ def translation_resume(root, audio, env, server, rust, names):
         changed = json.loads(invalid.read_bytes())
         changed.update(fingerprint="0" * 64, translated=["must not be reused"])
         invalid.write_text(json.dumps(changed))
-        if not resume:
-            setting("subtitle.translate", {"default_resume_checkpoints": False})
+        # Changing a global default cannot change a running job's policy.
+        setting("subtitle.translate", {"default_resume_checkpoints": not resume})
         try:
             expire_subtitle_lease(ids)
             paths = [work / name for name in names]
@@ -664,6 +665,70 @@ def translation_resume(root, audio, env, server, rust, names):
         finally:
             setting("subtitle.translate", {})
     print("PASS Rust translation checkpoint reuse, invalid fingerprint replacement and disabled resume after rollback", flush=True)
+
+
+def retry_identity(root, audio, env, server):
+    replacement = root / "replacement.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(audio), "-f", "lavfi", "-i",
+                    "sine=frequency=880:duration=3", "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+                    "-c:a", "aac", "-shortest", str(replacement)], check=True, timeout=15)
+    data = replacement.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    defaults = {"auto_dub_p2": False, "auto_publish": False}
+    profile = dict(defaults, **translation_config("mock")["subtitle"])
+    ids = fixture(root, audio, config={"legacy_auto_runtime_profile": True, "subtitle": {}})
+    task, flow, subtitle = ids
+    server.requests.clear()
+    server.replies[:] = [(200, TRANSCRIPT)] * 3
+    setting("subtitle.auto_profile", profile)
+    try:
+        render_gate(flow, True)
+        try:
+            failed = subprocess.run([str(f.C), "subtitle-tick", task, flow], env=env,
+                                    text=True, capture_output=True, timeout=35)
+            assert failed.returncode != 0 and "PostgreSQL rejected" in failed.stderr, failed
+        finally:
+            render_gate(flow, False)
+        assert job(ids)[:2] == ["running", 1] and len(server.requests) == 1
+        (root / "raw" / task / "original.mp4").write_bytes(data)
+        sql(f"UPDATE assets SET sha256='{digest}',size_bytes={len(data)} WHERE task_id='{task}' AND kind='video_raw'")
+        setting("subtitle.auto_profile", dict(profile, target_lang="ja", bilingual=False))
+        expire_subtitle_lease(ids)
+        tick(env, ids, "worked")
+        assert job(ids)[:2] == ["succeeded", 2] and len(server.requests) == 2
+        request = json.loads(sql(f"SELECT request_json FROM subtitle_jobs WHERE id='{subtitle}'"))
+        meta = json.loads((subtitle_dir(root, ids) / "segments.json").read_bytes())
+        assert meta["target_language"] == request["translate"]["target_lang"] == "zh"
+        assert meta["render_bilingual"] is request["translate"]["bilingual"] is True
+        artifacts = request["artifacts"]
+        assert artifacts["source_video_sha256"] == meta["source_video_sha256"] == digest
+        assert artifacts["source_video_size"] == len(data) and artifacts["source_video_key"] == request["input"]["key"]
+        assert artifacts["audio_sha256"] == hashlib.sha256((root / artifacts["audio_key"]).read_bytes()).hexdigest()
+    finally:
+        setting("subtitle.auto_profile", defaults)
+    tick(env, fixture(root, replacement), "worked")
+    before, retry, fresh = [hashlib.sha256(fields["file"]).hexdigest() for _, _, fields in server.requests]
+    assert before != retry == fresh, (before, retry, fresh)
+    print("PASS same-key replacement reaches ASR and retry preserves the original subtitle profile", flush=True)
+
+    # A pre-upgrade request has an audio key but no extraction proof. Even
+    # unchanged media must be re-extracted once rather than trusting the WAV.
+    ids = fixture(root, audio)
+    server.replies[:] = [(200, TRANSCRIPT)]
+    render_gate(ids[1], True)
+    try:
+        failed = subprocess.run([str(f.C), "subtitle-tick", *ids[:2]], env=env,
+                                text=True, capture_output=True, timeout=35)
+        assert failed.returncode != 0 and "PostgreSQL rejected" in failed.stderr, failed
+    finally:
+        render_gate(ids[1], False)
+    sql(f"UPDATE subtitle_jobs SET request_json=(request_json-'execution_v1') #- '{{artifacts,source_video_sha256}}' "
+        f"WHERE id='{ids[2]}'")
+    expire_subtitle_lease(ids)
+    tick(env, ids, "worked")
+    assert job(ids)[:2] == ["succeeded", 2], job(ids)
+    assert (root / log_key(ids)).read_text().count("ffmpeg: extract audio") == 2
+    print("PASS legacy audio without provenance is extracted again", flush=True)
 
 
 def unsupported_translation(root, audio, env, server):
@@ -837,6 +902,7 @@ def run(root, db, server):
     tick(env, ids, "idle")
     assert before == exact({"ids": ids})
     print("PASS render admission rollback, expired lease restart, WAV and checkpoint reuse, read-only replay", flush=True)
+    retry_identity(root, audio, env, server)
     unsupported_translation(root, audio, env, server)
 
     if f.RUST.exists():
