@@ -90,6 +90,16 @@ int vr_media_worker_main(vr_media_role worker) {
             okay = (dubbing ? vr_worker_reconcile_exhausted_youdub :
                     render ? vr_worker_reconcile_exhausted_renders : vr_worker_reconcile_exhausted_downloads)
                 (database, &exhausted, &error);
+            /* Maintenance has released its transaction. A canceled statement
+             * or a task-local error must not block admission on a usable pool. */
+            if (!okay && vr_db_pool_snapshot(database).available != 0U) {
+                const char *reason = error.code == VR_ERROR_LOCK_BUSY ? "lock busy" :
+                    error.code == VR_ERROR_QUERY_CANCELED ? "query canceled" : "maintenance error";
+                (void)fprintf(stderr, "%s exhausted cleanup deferred (%s, code %d)\n",
+                              role, reason, (int)error.code);
+                vr_error_clear(&error);
+                okay = true;
+            }
         }
         if (okay && !stopping) {
             if (worker == VR_MEDIA_SUBTITLE) {
