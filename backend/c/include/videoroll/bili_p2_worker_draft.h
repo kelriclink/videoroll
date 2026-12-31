@@ -8,6 +8,8 @@ typedef struct {
     const char *publish,*task,*dubbing,*key,*title,*state,*claimed_at,*updated_at;
     const char *filename,*operator_evidence;
     int64_t aid,cid;int32_t attempt;bool historical;
+    /* Borrowed only by the synchronous native upload callback. */
+    vr_bili_p2_worker *upload_owner;
 } vr_bili_p2_claim_view;
 /* Actual authority must mint all three: exact runtime, source+selected
  * credential ownership, and actual authenticated provider observations. */
