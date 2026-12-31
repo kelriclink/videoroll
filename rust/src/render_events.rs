@@ -5,6 +5,20 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
+/// Admission for a NEW external write (not an idempotent receipt read).
+/// j=operation_inbox, w=pipeline_runs, t=tasks. Keep aligned with
+/// C render_receipt.h::VR_RENDER_CURRENT_PARENT. All recovery, claim and
+/// settlement paths use this predicate, including after acquiring parents.
+pub(crate) const CURRENT_PARENT_SQL: &str = "
+    AND w.generation=j.generation AND w.state='running' AND t.runtime_owner='rust'
+    AND t.stopped_status IS NULL AND t.status NOT IN ('canceled','failed')
+    AND NOT EXISTS(SELECT FROM vr2_workflows n WHERE n.task_id=t.id AND n.generation>w.generation)
+    AND ((NOT (w.request_json ? 'post_publish_p2') AND t.status NOT IN ('publishing','published')
+      AND (w.current_stage=j.stage OR (j.stage='dubbing' AND w.current_stage IN ('render','publish')
+        AND (w.request_json->'parallel_echo'='true'::jsonb OR w.request_json->'parallel_youdub'='true'::jsonb))))
+    OR (j.stage='dubbing' AND w.current_stage='dubbing' AND t.status='published'
+      AND jsonb_typeof(w.request_json->'post_publish_p2')='string'))";
+
 pub(crate) async fn record_p2_failure(
     tx: &mut Transaction<'_, Postgres>,
     task: Uuid,
@@ -253,13 +267,25 @@ async fn recover_uploaded(
         ));
     }
     let mut tx = db.pool.begin().await?;
-    let task_ok:Option<bool>=sqlx::query_scalar("SELECT runtime_owner='rust' AND status::text NOT IN ('canceled','failed','publishing','published') FROM tasks WHERE id=$1 FOR UPDATE")
+    let task_ok:Option<Uuid>=sqlx::query_scalar("SELECT id FROM tasks WHERE id=$1 FOR UPDATE")
         .bind(task).fetch_optional(&mut *tx).await?;
-    let flow_ok:Option<bool>=sqlx::query_scalar("SELECT engine='rust-v2' AND task_id=$2 AND state='running' AND current_stage=$3 FROM pipeline_runs WHERE id=$1 FOR UPDATE")
-        .bind(flow).bind(task).bind(crate::remote_render::output_stage(&mode)).fetch_optional(&mut *tx).await?;
-    let job_ok:Option<bool>=sqlx::query_scalar("SELECT runtime_engine='rust-v2' AND stage=$5 AND task_id=$2 AND workflow_id=$3 AND status='awaiting' AND external_ticket=$4 FROM operation_inbox WHERE id=$1 FOR UPDATE")
-        .bind(job).bind(task).bind(flow).bind(id.to_string()).bind(crate::remote_render::output_stage(&mode)).fetch_optional(&mut *tx).await?;
-    if task_ok != Some(true) || flow_ok != Some(true) || job_ok != Some(true) {
+    let flow_ok:Option<Uuid>=sqlx::query_scalar("SELECT id FROM pipeline_runs WHERE id=$1 AND task_id=$2 FOR UPDATE")
+        .bind(flow).bind(task).fetch_optional(&mut *tx).await?;
+    // Lock the operation first, then use a NEW snapshot for current-parent
+    // admission. Hashing above gives stop/generation changes time to commit.
+    let job_ok:Option<Uuid>=sqlx::query_scalar("SELECT id FROM operation_inbox WHERE id=$1 AND task_id=$2 AND workflow_id=$3 FOR UPDATE")
+        .bind(job).bind(task).bind(flow).fetch_optional(&mut *tx).await?;
+    if task_ok.is_none() || flow_ok.is_none() || job_ok.is_none() {
+        return Ok(());
+    }
+    let current:bool=sqlx::query_scalar(&format!("SELECT EXISTS(SELECT FROM operation_inbox j
+        JOIN pipeline_runs w ON w.id=j.workflow_id AND w.engine='rust-v2'
+        JOIN tasks t ON t.id=w.task_id AND t.id=j.task_id
+        WHERE j.id=$1 AND j.task_id=$2 AND j.workflow_id=$3 AND j.runtime_engine='rust-v2'
+        AND j.status='awaiting' AND j.external_ticket=$4 AND j.stage=$5 {CURRENT_PARENT_SQL})"))
+        .bind(job).bind(task).bind(flow).bind(id.to_string()).bind(crate::remote_render::output_stage(&mode))
+        .fetch_one(&mut *tx).await?;
+    if !current {
         return Ok(());
     }
     let result = crate::remote_render::receipt(id, Some(asset), Some(&key), &mode);
@@ -298,25 +324,23 @@ pub async fn tick(db: &Database, config: &Config, limit: i64) -> AppResult<u64> 
     // Resume only after the former lease is drained. Keep uploaded asset
     // evidence and original fence for completed-receipt replay; the claim
     // path excludes uploaded assets. Do not reset the attempt budget.
-    sqlx::query("WITH ready AS (SELECT e.id FROM render_executions e JOIN operation_inbox j ON j.id=e.job_id JOIN pipeline_runs w ON w.id=e.workflow_id JOIN tasks t ON t.id=e.task_id
+    sqlx::query(&format!("WITH ready AS (SELECT e.id FROM render_executions e JOIN operation_inbox j ON j.id=e.job_id JOIN pipeline_runs w ON w.id=e.workflow_id JOIN tasks t ON t.id=e.task_id
       WHERE e.runtime_engine='rust-v2' AND e.state='paused' AND (e.lease_until IS NULL OR e.lease_until<=now())
         AND j.runtime_engine='rust-v2' AND ((j.stage='render' AND e.mode<>'dub_burn_in') OR (j.stage='dubbing' AND e.mode='dub_burn_in')) AND j.status='awaiting' AND j.task_id=e.task_id AND j.workflow_id=e.workflow_id AND j.external_ticket=e.id::text
-        AND w.engine='rust-v2' AND w.task_id=e.task_id AND w.state='running' AND w.current_stage=j.stage
-        AND t.runtime_owner='rust' AND t.status::text NOT IN ('canceled','failed','publishing','published')
+        AND w.engine='rust-v2' AND w.task_id=e.task_id {CURRENT_PARENT_SQL}
       ORDER BY e.updated_at,e.id LIMIT $1 FOR UPDATE OF e SKIP LOCKED)
       UPDATE render_executions e SET state='queued',lease_until=NULL,error_message=NULL,updated_at=now(),progress=CASE WHEN e.uploaded_asset_id IS NULL THEN 0 ELSE e.progress END,
-        worker_id=CASE WHEN e.uploaded_asset_id IS NULL THEN NULL ELSE e.worker_id END,fence_token=CASE WHEN e.uploaded_asset_id IS NULL THEN NULL ELSE e.fence_token END FROM ready WHERE e.id=ready.id")
+        worker_id=CASE WHEN e.uploaded_asset_id IS NULL THEN NULL ELSE e.worker_id END,fence_token=CASE WHEN e.uploaded_asset_id IS NULL THEN NULL ELSE e.fence_token END FROM ready WHERE e.id=ready.id"))
        .bind(limit.clamp(1,100)).execute(&db.pool).await?;
     // Limit expensive full-file verification per tick. Preserve bad evidence
     // for manual reconciliation rather than silently re-rendering or posting.
-    let uploads=sqlx::query("SELECT e.* FROM render_executions e JOIN operation_inbox j ON j.id=e.job_id
+    let uploads=sqlx::query(&format!("SELECT e.* FROM render_executions e JOIN operation_inbox j ON j.id=e.job_id
       JOIN pipeline_runs w ON w.id=e.workflow_id JOIN tasks t ON t.id=e.task_id
       WHERE e.runtime_engine='rust-v2' AND j.runtime_engine='rust-v2' AND ((j.stage='render' AND e.mode<>'dub_burn_in') OR (j.stage='dubbing' AND e.mode='dub_burn_in'))
         AND j.task_id=e.task_id AND j.workflow_id=e.workflow_id AND j.status='awaiting'
-        AND j.external_ticket=e.id::text AND w.engine='rust-v2' AND w.task_id=e.task_id AND w.state='running' AND w.current_stage=j.stage
-        AND t.runtime_owner='rust' AND t.status::text NOT IN ('canceled','failed','publishing','published')
+        AND j.external_ticket=e.id::text AND w.engine='rust-v2' AND w.task_id=e.task_id {CURRENT_PARENT_SQL}
         AND e.uploaded_asset_id IS NOT NULL AND (e.state='queued' OR (e.state IN ('running','uploading') AND e.lease_until<=now()))
-      ORDER BY e.updated_at,e.id LIMIT $1").bind(limit.clamp(1,4)).fetch_all(&db.pool).await?;
+      ORDER BY e.updated_at,e.id LIMIT $1")).bind(limit.clamp(1,4)).fetch_all(&db.pool).await?;
     for row in uploads {
         if let Err(error) = recover_uploaded(db, &store, &row).await {
             let id: Uuid = row.try_get("id")?;
@@ -329,29 +353,27 @@ pub async fn tick(db: &Database, config: &Config, limit: i64) -> AppResult<u64> 
     // must obey the same budget as callback-driven retries. Persist terminal
     // evidence first so an interrupted tick is recovered by the receipt scan.
     // Do not touch an active lease, paused flow, unrelated ticket or legacy row.
-    sqlx::query("WITH exhausted AS (
+    sqlx::query(&format!("WITH exhausted AS (
       SELECT e.id FROM render_executions e JOIN operation_inbox j ON j.id=e.job_id
       JOIN pipeline_runs w ON w.id=e.workflow_id JOIN tasks t ON t.id=e.task_id
       WHERE e.runtime_engine='rust-v2' AND j.runtime_engine='rust-v2' AND ((j.stage='render' AND e.mode<>'dub_burn_in') OR (j.stage='dubbing' AND e.mode='dub_burn_in'))
         AND j.task_id=e.task_id AND j.workflow_id=e.workflow_id AND j.status='awaiting'
-        AND j.external_ticket=e.id::text AND w.engine='rust-v2' AND w.task_id=e.task_id AND w.state='running'
-        AND t.runtime_owner='rust' AND t.status::text NOT IN ('canceled','failed')
+        AND j.external_ticket=e.id::text AND w.engine='rust-v2' AND w.task_id=e.task_id {CURRENT_PARENT_SQL}
         AND e.uploaded_asset_id IS NULL AND e.attempt >= $1 AND (e.state='queued' OR
           (e.state IN ('running','uploading') AND e.lease_until<=now()))
       ORDER BY e.updated_at,e.id LIMIT $2 FOR UPDATE OF e SKIP LOCKED
     ) UPDATE render_executions e SET state='failed',lease_until=NULL,
       error_message='remote render attempt budget exhausted after worker lease expiry',
-      finished_at=now(),updated_at=now() FROM exhausted WHERE e.id=exhausted.id")
+      finished_at=now(),updated_at=now() FROM exhausted WHERE e.id=exhausted.id"))
         .bind(crate::remote_render::MAX_RENDER_ATTEMPTS)
         .bind(limit.clamp(1,100)).execute(&db.pool).await?;
-    let rows=sqlx::query("SELECT e.* FROM render_executions e JOIN operation_inbox j ON j.id=e.job_id
+    let rows=sqlx::query(&format!("SELECT e.* FROM render_executions e JOIN operation_inbox j ON j.id=e.job_id
       JOIN pipeline_runs w ON w.id=e.workflow_id JOIN tasks t ON t.id=e.task_id
       WHERE e.runtime_engine='rust-v2' AND j.runtime_engine='rust-v2' AND ((j.stage='render' AND e.mode<>'dub_burn_in') OR (j.stage='dubbing' AND e.mode='dub_burn_in'))
         AND j.task_id=e.task_id AND j.workflow_id=e.workflow_id AND j.status='awaiting'
-        AND j.external_ticket=e.id::text AND w.engine='rust-v2' AND w.task_id=e.task_id AND w.state='running'
-        AND t.runtime_owner='rust' AND t.status::text<>'canceled'
+        AND j.external_ticket=e.id::text AND w.engine='rust-v2' AND w.task_id=e.task_id {CURRENT_PARENT_SQL}
         AND e.state IN ('completed','failed')
-      ORDER BY e.updated_at,e.id LIMIT $1").bind(limit.clamp(1,100)).fetch_all(&db.pool).await?;
+      ORDER BY e.updated_at,e.id LIMIT $1")).bind(limit.clamp(1,100)).fetch_all(&db.pool).await?;
     let mut n = 0;
     for row in rows {
         let id: Uuid = row.try_get("id")?;

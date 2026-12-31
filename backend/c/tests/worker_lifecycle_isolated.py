@@ -33,14 +33,14 @@ def render(f, binary, env):
 
 def drift(f, binary, env):
     held = []
-    for state in ('uploading', 'completed', 'failed'):
+    for state in ('uploading', 'completed', 'failed', 'paused', 'queued'):
         for change in ("UPDATE pipeline_runs SET generation=2 WHERE id='@w'",
                        "UPDATE pipeline_runs SET current_stage='cleanup' WHERE id='@w'",
                        "UPDATE tasks SET stopped_status='subtitle_ready' WHERE id='@t'",
                        "UPDATE tasks SET status='canceled' WHERE id='@t'",
                        "INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage)"
                        " VALUES(gen_random_uuid(),'@t',2,'running','download')"):
-            item = seed(f, state=state, proof=state != 'failed', lease=-20 if state == 'uploading' else None)
+            item = seed(f, state=state, proof=state not in ('failed', 'queued'), lease=-20 if state == 'uploading' else None)
             f.sql(change.replace('@w', item[2]).replace('@t', item[3].split('/')[2]))
             held.append(item)
     before = [snapshot(f, item) for item in held]
@@ -49,7 +49,7 @@ def drift(f, binary, env):
     assert result.stdout == 'settled render receipts: 1\n', result
     success(f, good)
     assert [snapshot(f, item) for item in held] == before
-    print('PASS stale generation/cursor, stopped, canceled and superseded upload/completed/failed unchanged')
+    print('PASS stale generation/cursor, stopped, canceled and superseded upload/completed/failed/paused/queued unchanged')
 
 
 def callback(f, binary, env):
@@ -143,10 +143,18 @@ def side_branches(f, binary, env):
         f.sql(f"UPDATE pipeline_runs SET current_stage='{stage}',request_json='{json.dumps(config)}' WHERE id='{w}'")
         if stage == 'dubbing':
             f.sql(f"UPDATE tasks SET status='published' WHERE id='{item[3].split('/')[2]}'")
+        task_before = f.sql(f"SELECT to_jsonb(t) FROM tasks t WHERE id='{item[3].split('/')[2]}'")
         render(f, binary, env)
         assert status(f, item) == ('failed|failed|true' if failed else 'completed|succeeded|true')
         assert f.sql(f"SELECT state,current_stage FROM pipeline_runs WHERE id='{w}'") == (
             'succeeded|dubbing' if stage == 'dubbing' else 'running|' + stage)
+        assert f.sql(f"SELECT to_jsonb(t) FROM tasks t WHERE id='{item[3].split('/')[2]}'") == task_before
+        event = 'render.remote_failed' if failed else 'job.succeeded'
+        assert f.sql(f"SELECT count(*) FROM workflow_events WHERE workflow_id='{w}' AND kind='{event}'") == '1'
+        assert f.sql(f"SELECT count(*) FROM workflow_events WHERE workflow_id='{w}' AND kind='workflow.succeeded'") == '0'
+        if not failed:
+            branch = 'post_publish' if stage == 'dubbing' else 'parallel'
+            assert f.sql(f"SELECT count(*) FROM workflow_events WHERE workflow_id='{w}' AND kind='workflow.{branch}_dubbing_completed'") == '1'
     print('PASS early parallel P2 success/failure leaves P1 intact; published P2 completes at dubbing only')
 
 

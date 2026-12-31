@@ -434,18 +434,17 @@ async fn claim(
         return Ok(empty());
     }
     let row = sqlx::query(
-        r#"WITH ready AS(
+        &format!(r#"WITH ready AS(
           SELECT r.id FROM vr2_render_executions r
-          JOIN vr2_jobs j ON j.id=r.job_id
-          JOIN vr2_workflows w ON w.id=r.workflow_id
+          JOIN operation_inbox j ON j.id=r.job_id AND j.runtime_engine='rust-v2'
+          JOIN pipeline_runs w ON w.id=r.workflow_id AND w.engine='rust-v2'
           JOIN tasks t ON t.id=r.task_id
-          WHERE w.state='running' AND j.state='awaiting'
+          WHERE j.status='awaiting'
             AND j.external_ticket=r.id::text
             AND j.task_id=r.task_id AND j.workflow_id=r.workflow_id AND ((j.stage='render' AND r.mode<>'dub_burn_in') OR (j.stage='dubbing' AND r.mode='dub_burn_in' AND $5))
-            AND w.task_id=r.task_id AND w.current_stage=j.stage AND t.runtime_owner='rust'
+            AND w.task_id=r.task_id {}
             AND r.attempt < $4
             AND r.uploaded_asset_id IS NULL
-            AND upper(t.status::text) NOT IN ('CANCELED','FAILED')
             AND (
               r.state='queued'
               OR (r.state IN ('running','uploading') AND r.lease_until<now())
@@ -457,7 +456,7 @@ async fn claim(
           worker_id=$1,fence_token=$2,attempt=r.attempt+1,state='running',
           progress=0,lease_until=now()+($3*interval '1 second'),
           updated_at=now()
-        FROM ready WHERE r.id=ready.id RETURNING r.*"#,
+        FROM ready WHERE r.id=ready.id RETURNING r.*"#, crate::render_events::CURRENT_PARENT_SQL),
     )
     .bind(id)
     .bind(strong_token())

@@ -75,10 +75,11 @@ def fixture():
     add("download-null-lease",True,state="running",attempts=1,until="NULL")
     add("pending-final",True,state="pending",attempts=1,available="now()+interval '1 hour'")
     for label,matching in (("subtitle-mirror",True),("subtitle-unrelated",False)):
-        t,w,j=add(label,True,state="running",attempts=1,until=expired,stage="subtitle",workflow_stage="subtitle")
+        t,w,j=add(label,matching,state="running",attempts=1,until=expired,stage="subtitle",workflow_stage="subtitle")
         op=f"ordinary-test:{j}" if matching else "unrelated"
+        token=sql(f"SELECT lease_token::text FROM vr2_jobs WHERE id='{j}'")
         sql(f"INSERT INTO subtitle_jobs(id,task_id,status,operation_key,lease_owner,lease_until,heartbeat_at)"
-            f" VALUES('{j}','{t}','running','{op}','old',now()-interval '1 minute',now())")
+            f" VALUES('{j}','{t}','running','{op}','{token}',now()-interval '1 minute',now())")
     add("render",True,state="running",attempts=1,until=expired,stage="render",workflow_stage="render")
     add("cleanup-published",True,state="running",attempts=1,until=expired,stage="cleanup",workflow_stage="cleanup",task_state="published")
     for name in ("parallel_echo","parallel_youdub"):

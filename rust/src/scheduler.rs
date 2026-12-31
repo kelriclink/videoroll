@@ -1580,98 +1580,130 @@ impl Scheduler {
         }
         Ok(count)
     }
-    /// Release expired subtitle leases even if every execution slot is busy.
-    /// Fence the original operation and its UI projection in one transaction.
-    /// Skip live mirrors before LIMIT, then lock and recheck after locking
-    /// the operation so a heartbeat or reboot hold cannot be overwritten.
-    pub async fn requeue_expired_subtitles(&self) -> AppResult<u64> {
-        let mut tx = self.db.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
-            .execute(&mut *tx)
-            .await?;
-        let count = sqlx::query_scalar::<_, i64>(
-            "WITH candidates AS (
-                SELECT j.id,j.operation_key FROM operation_inbox j
-                JOIN pipeline_runs w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
-                WHERE j.runtime_engine='rust-v2' AND j.stage='subtitle' AND j.status='running'
-                  AND j.lease_until<=clock_timestamp() AND j.attempt_count<j.max_attempts
-                  AND w.state='running' AND w.generation=j.generation AND w.current_stage=j.stage
-                  AND t.runtime_owner='rust' AND t.status<>'canceled'
-                  AND NOT EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=j.id AND s.lease_until>clock_timestamp())
-                ORDER BY j.lease_until,j.id LIMIT 100 FOR UPDATE OF j SKIP LOCKED
-             ), reset AS (
-                UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_until=NULL,
-                    available_at=now(),updated_at=now()
-                FROM candidates c WHERE j.id=c.id AND (NOT EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=c.id)
-                    OR EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=c.id AND (s.lease_until IS NULL
-                    OR s.lease_until<=clock_timestamp()) FOR UPDATE OF s SKIP LOCKED)) RETURNING j.id,j.operation_key
-             ), mirrored AS (
-                UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,
-                    heartbeat_at=NULL,updated_at=now()
-                FROM reset r WHERE s.id=r.id AND s.operation_key=r.operation_key
-                AND s.status='running' RETURNING s.id
-             ) SELECT count(*) FROM reset",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(count as u64)
-    }
-    /// Clear expired local claims for a paused generation without reopening
-    /// its workflow or touching externally visible publication receipts.
-    pub async fn reclaim_paused_media_leases(&self) -> AppResult<u64> {
-        let mut tx = self.db.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
-            .execute(&mut *tx).await?;
-        let count = sqlx::query_scalar::<_, i64>(
-            "WITH candidates AS (
-                SELECT j.id,j.workflow_id,j.operation_key,j.lease_until,j.attempt_count
-                FROM operation_inbox j JOIN pipeline_runs w ON w.id=j.workflow_id
-                JOIN tasks t ON t.id=j.task_id
-                WHERE j.runtime_engine='rust-v2' AND j.stage IN ('download','subtitle','render','dubbing')
-                  AND j.status='running' AND j.lease_until<=clock_timestamp()
-                  AND w.state='paused' AND w.generation=j.generation AND t.runtime_owner='rust'
-                  AND (w.current_stage=j.stage OR (j.stage='dubbing' AND
-                     (w.request_json->'parallel_youdub'='true'::jsonb OR w.request_json->'parallel_echo'='true'::jsonb)))
-                  AND NOT EXISTS(SELECT 1 FROM render_executions e WHERE e.job_id=j.id
-                       AND e.state IN ('running','uploading') AND e.lease_until>now())
-                ORDER BY j.lease_until,j.id LIMIT 100 FOR UPDATE OF j SKIP LOCKED
-            ), reset AS (
-                UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_owner=NULL,
-                    lease_until=NULL,heartbeat_at=NULL,available_at=now(),updated_at=now()
-                FROM candidates c WHERE j.id=c.id
-                RETURNING j.id,j.workflow_id,j.operation_key,c.lease_until,c.attempt_count
-            ), mirrored AS (
-                UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,
-                    heartbeat_at=NULL,updated_at=now()
-                FROM reset r WHERE s.id=r.id AND s.operation_key=r.operation_key
-                    AND s.status='running' RETURNING s.id
-            ), audit AS (
-                INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)
-                SELECT gen_random_uuid(),workflow_id,id,'job.paused_lease_reclaimed',
+    /// Re-read the mirror in a new statement AFTER Task -> Workflow -> Job
+    /// locks. A heartbeat finishing during lock acquisition must be visible.
+    /// Keep the original token until its mirror has been checked and reset.
+    async fn reclaim_media_leases(&self, mode: &str) -> AppResult<u64> {
+        const MIRROR_OWNED: &str = "COALESCE(s.task_id=j.task_id AND s.operation_key=j.operation_key AND
+            ((s.status='queued' AND s.lease_owner IS NULL AND s.lease_until IS NULL) OR
+             (s.status='running' AND s.lease_owner=j.lease_token::text AND s.lease_until<=clock_timestamp())),false)";
+        const SCOPE: &str = " FROM operation_inbox j
+            JOIN pipeline_runs w ON w.id=j.workflow_id AND w.task_id=j.task_id
+            JOIN tasks t ON t.id=j.task_id
+            WHERE j.runtime_engine='rust-v2' AND j.status='running'
+            AND j.lease_until<=clock_timestamp() AND w.generation=j.generation AND t.runtime_owner='rust'
+            AND t.status<>'canceled' AND t.stopped_status IS NULL
+            AND (($1='paused' AND w.state='paused' AND j.stage IN ('download','subtitle','render','dubbing')
+              AND (w.current_stage=j.stage OR (j.stage='dubbing' AND
+                (w.request_json->'parallel_youdub'='true'::jsonb OR w.request_json->'parallel_echo'='true'::jsonb)))
+              AND NOT EXISTS(SELECT FROM render_executions e WHERE e.job_id=j.id
+                AND e.state IN ('running','uploading') AND e.lease_until>clock_timestamp()))
+            OR ($1='subtitle' AND j.stage='subtitle' AND j.attempt_count<j.max_attempts
+              AND w.state='running' AND w.current_stage=j.stage))";
+        let candidates = sqlx::query(&format!("SELECT j.id,j.task_id,j.workflow_id{SCOPE}
+            ORDER BY EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=j.id AND NOT {MIRROR_OWNED}),j.lease_until,j.id LIMIT 100"))
+            .bind(mode).fetch_all(&self.db.pool).await?;
+        let mut count = 0;
+        for candidate in candidates {
+            let id: Uuid = candidate.try_get("id")?;
+            let task: Uuid = candidate.try_get("task_id")?;
+            let flow: Uuid = candidate.try_get("workflow_id")?;
+            let mut tx = self.db.pool.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout='3s'").execute(&mut *tx).await?;
+            let parent: Option<Uuid> = sqlx::query_scalar("SELECT id FROM tasks WHERE id=$1 FOR UPDATE")
+                .bind(task).fetch_optional(&mut *tx).await?;
+            if parent.is_none() { continue; }
+            let parent: Option<Uuid> = sqlx::query_scalar("SELECT id FROM pipeline_runs WHERE id=$1 AND task_id=$2 FOR UPDATE")
+                .bind(flow).bind(task).fetch_optional(&mut *tx).await?;
+            if parent.is_none() { continue; }
+            let stage: Option<String> = sqlx::query_scalar(&format!("SELECT j.stage{SCOPE}
+                AND j.id=$2 AND j.task_id=$3 AND j.workflow_id=$4 FOR UPDATE OF j SKIP LOCKED"))
+                .bind(mode).bind(id).bind(task).bind(flow).fetch_optional(&mut *tx).await?;
+            let Some(stage) = stage else { continue; };
+            if stage == "subtitle" {
+                let mirror: Option<bool> = sqlx::query_scalar(&format!("SELECT {MIRROR_OWNED}
+                    FROM subtitle_jobs s JOIN operation_inbox j ON j.id=s.id WHERE j.id=$1 FOR UPDATE OF s"))
+                    .bind(id).fetch_optional(&mut *tx).await?;
+                if mirror == Some(false) {
+                    tracing::warn!(job_id=%id, action=mode, "subtitle maintenance held: mirror ownership or active lease conflict");
+                    sqlx::query("INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)
+                        SELECT gen_random_uuid(),j.workflow_id,j.id,'job.maintenance_held',
+                        jsonb_build_object('stage','subtitle','reason','subtitle mirror ownership or active lease conflict',
+                          'action',$1::text,'lease_token',j.lease_token::text) FROM operation_inbox j WHERE j.id=$2
+                        AND NOT EXISTS(SELECT FROM workflow_events e WHERE e.job_id=j.id
+                          AND (e.kind='job.reboot_held' OR (e.kind='job.maintenance_held' AND e.details->>'action'=$1))
+                          AND e.details->>'lease_token' IS NOT DISTINCT FROM j.lease_token::text)")
+                        .bind(mode).bind(id).execute(&mut *tx).await?;
+                    tx.commit().await?;
+                    continue;
+                }
+                sqlx::query("UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,updated_at=now()
+                    FROM operation_inbox j WHERE j.id=$1 AND s.id=j.id AND s.task_id=j.task_id
+                    AND s.operation_key=j.operation_key AND s.status='running' AND s.lease_owner=j.lease_token::text
+                    AND s.lease_until<=clock_timestamp()")
+                    .bind(id).execute(&mut *tx).await?;
+            }
+            if mode == "paused" {
+                sqlx::query("INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)
+                    SELECT gen_random_uuid(),workflow_id,id,'job.paused_lease_reclaimed',
                     jsonb_build_object('previous_lease_until',lease_until,'attempts_preserved',attempt_count)
-                FROM reset RETURNING id
-            ) SELECT count(*) FROM reset"
-        ).fetch_one(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(count as u64)
+                    FROM operation_inbox WHERE id=$1").bind(id).execute(&mut *tx).await?;
+            }
+            sqlx::query("UPDATE operation_inbox SET status='pending',lease_token=NULL,lease_until=NULL,
+                lease_owner=CASE WHEN $1='paused' THEN NULL ELSE lease_owner END,
+                heartbeat_at=CASE WHEN $1='paused' THEN NULL ELSE heartbeat_at END,available_at=now(),updated_at=now()
+                WHERE id=$2").bind(mode).bind(id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            count += 1;
+        }
+        Ok(count)
+    }
+    pub async fn requeue_expired_subtitles(&self) -> AppResult<u64> {
+        self.reclaim_media_leases("subtitle").await
+    }
+    pub async fn reclaim_paused_media_leases(&self) -> AppResult<u64> {
+        self.reclaim_media_leases("paused").await
     }
     /// A crashed worker consumes its claimed attempt, just like a normal
     /// stage failure. Terminalize only the current reversible stage after
     /// the last lease expired; paused/canceled/older generations are untouched.
     pub async fn reconcile_exhausted_jobs(&self) -> AppResult<u64> {
-        let candidates=sqlx::query("SELECT j.id,j.task_id,j.workflow_id FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
+        // Same restricted admission as the C subtitle lane, including BEFORE
+        // LIMIT. An unrelated mirror must not consume the page or be retired.
+        const SUBTITLE_PARENT: &str = "w.task_id=j.task_id AND w.current_stage=j.stage
+            AND t.stopped_status IS NULL AND t.status NOT IN ('failed','canceled','published','publishing')
+            AND j.external_ticket IS NULL
+            AND NOT EXISTS(SELECT FROM vr2_workflows n WHERE n.task_id=t.id AND n.generation>w.generation)";
+        let mirror_scope = |lock: &str| format!("(NOT EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=j.id) OR EXISTS(
+            SELECT FROM subtitle_jobs s WHERE s.id=j.id AND s.task_id=j.task_id AND s.operation_key=j.operation_key
+            AND ((s.status='queued' AND s.lease_owner IS NULL AND s.lease_until IS NULL) OR
+            (s.status='running' AND s.lease_owner=j.lease_token::text AND s.lease_until<=clock_timestamp())){lock}))");
+        let conflicts = sqlx::query_scalar::<_, Uuid>(&format!("SELECT j.id FROM vr2_jobs j
+            JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
+            WHERE j.stage='subtitle' AND w.state='running' AND w.generation=j.generation AND t.runtime_owner='rust'
+            AND j.attempts>=j.max_attempts
+            AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))
+            AND {SUBTITLE_PARENT} AND NOT {} ORDER BY j.updated_at,j.id LIMIT 100", mirror_scope("")))
+            .fetch_all(&self.db.pool).await?;
+        for id in conflicts {
+            tracing::warn!(job_id=%id, "subtitle exhaustion held: mirror ownership or active lease conflict");
+        }
+        let candidates=sqlx::query(&format!("SELECT j.id,j.task_id,j.workflow_id FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
             WHERE t.runtime_owner='rust' AND t.status<>'canceled'::task_status
               AND w.state='running' AND (w.current_stage=j.stage OR (j.stage='dubbing' AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb))) AND w.generation=j.generation
               AND j.stage<>'publish' AND j.attempts>=j.max_attempts
               AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))
-            ORDER BY j.updated_at,j.id LIMIT 100").fetch_all(&self.db.pool).await?;
+              AND (j.stage<>'subtitle' OR ({SUBTITLE_PARENT} AND {}))
+            ORDER BY j.updated_at,j.id LIMIT 100", mirror_scope(""))).fetch_all(&self.db.pool).await?;
         let mut changed = 0;
         for candidate in candidates {
             let id: Uuid = candidate.try_get("id")?;
             let task: Uuid = candidate.try_get("task_id")?;
             let flow: Uuid = candidate.try_get("workflow_id")?;
             let mut tx = self.db.pool.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout='1s'").execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout='3s'").execute(&mut *tx).await?;
             let active:Option<Uuid>=sqlx::query_scalar("SELECT id FROM tasks WHERE id=$1 AND runtime_owner='rust' AND status<>'canceled'::task_status FOR UPDATE").bind(task).fetch_optional(&mut *tx).await?;
             if active.is_none() {
                 continue;
@@ -1679,6 +1711,21 @@ impl Scheduler {
             let active:Option<Uuid>=sqlx::query_scalar("SELECT id FROM vr2_workflows WHERE id=$1 AND task_id=$2 AND state='running' FOR UPDATE").bind(flow).bind(task).fetch_optional(&mut *tx).await?;
             if active.is_none() {
                 continue;
+            }
+            let stage: Option<String> = sqlx::query_scalar("SELECT stage FROM vr2_jobs
+                WHERE id=$1 AND task_id=$2 AND workflow_id=$3 FOR UPDATE SKIP LOCKED")
+                .bind(id).bind(task).bind(flow).fetch_optional(&mut *tx).await?;
+            let Some(locked_stage) = stage else { continue; };
+            if locked_stage == "subtitle" {
+                let eligible: Option<Uuid> = sqlx::query_scalar(&format!("SELECT j.id FROM vr2_jobs j
+                    JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id
+                    WHERE j.id=$1 AND j.task_id=$2 AND j.workflow_id=$3
+                    AND {SUBTITLE_PARENT} AND {}", mirror_scope(" FOR UPDATE OF s SKIP LOCKED")))
+                    .bind(id).bind(task).bind(flow).fetch_optional(&mut *tx).await?;
+                if eligible.is_none() {
+                    tracing::warn!(job_id=%id, "subtitle exhaustion held: mirror ownership or active lease conflict");
+                    continue;
+                }
             }
             let row=sqlx::query("UPDATE vr2_jobs j SET state='failed',last_error='stage attempt budget exhausted after worker lease expiry',lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()
                 WHERE j.id=$1 AND j.task_id=$2 AND j.workflow_id=$3 AND j.stage<>'publish' AND j.attempts>=j.max_attempts
@@ -1692,7 +1739,7 @@ impl Scheduler {
             let attempts: i32 = row.try_get("attempts")?;
             let error = "stage attempt budget exhausted after worker lease expiry";
             if stage == "subtitle" {
-                sqlx::query("UPDATE subtitle_jobs s SET status='failed',error_message=$2,lease_owner=NULL,lease_until=NULL,updated_at=now() FROM vr2_jobs j WHERE j.id=$1 AND s.id=j.id AND s.operation_key=j.operation_key").bind(id).bind(error).execute(&mut *tx).await?;
+                sqlx::query("UPDATE subtitle_jobs s SET status='failed',error_message=$2,lease_owner=NULL,lease_until=NULL,updated_at=now() FROM vr2_jobs j WHERE j.id=$1 AND s.id=j.id AND s.task_id=j.task_id AND s.operation_key=j.operation_key").bind(id).bind(error).execute(&mut *tx).await?;
             }
             let independent:bool=sqlx::query_scalar("SELECT $2='dubbing' AND COALESCE((configuration->'parallel_echo'='true'::jsonb OR configuration->'parallel_youdub'='true'::jsonb),false) AND current_stage<>'dubbing' FROM vr2_workflows WHERE id=$1").bind(flow).bind(&stage).fetch_one(&mut *tx).await?;
             if !independent {
@@ -2441,17 +2488,10 @@ impl Scheduler {
         stage: &str,
         generation: i32,
     ) -> AppResult<bool> {
-        sqlx::query_scalar("SELECT w.current_stage<>j.stage FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id
+        sqlx::query_scalar(&format!("SELECT w.current_stage<>j.stage FROM operation_inbox j JOIN pipeline_runs w ON w.id=j.workflow_id AND w.engine='rust-v2'
             JOIN tasks t ON t.id=w.task_id AND t.id=j.task_id
             WHERE j.id=$1 AND j.task_id=$2 AND j.workflow_id=$3 AND j.stage=$4 AND j.generation=$5
-            AND w.generation=j.generation AND w.state='running' AND t.runtime_owner='rust'
-            AND t.stopped_status IS NULL AND t.status NOT IN ('canceled','failed')
-            AND NOT EXISTS(SELECT FROM vr2_workflows n WHERE n.task_id=t.id AND n.generation>w.generation)
-            AND ((NOT (w.configuration ? 'post_publish_p2') AND t.status NOT IN ('publishing','published')
-            AND (w.current_stage=j.stage OR (j.stage='dubbing' AND w.current_stage IN ('render','publish')
-            AND (w.configuration->'parallel_echo'='true'::jsonb OR w.configuration->'parallel_youdub'='true'::jsonb))))
-            OR (j.stage='dubbing' AND w.current_stage='dubbing' AND t.status='published'
-            AND jsonb_typeof(w.configuration->'post_publish_p2')='string'))")
+            AND j.runtime_engine='rust-v2' {}", crate::render_events::CURRENT_PARENT_SQL))
             .bind(job).bind(task).bind(flow).bind(stage).bind(generation)
             .fetch_optional(&mut **tx).await?
             .ok_or_else(|| AppError::Conflict("stale render operation".into()))
