@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "bilibili_auto_youtube.inc"
 
 /* The scheduler's advisory lock serializes claims and respects the existing
  * pause fence. No stale/running row is ever selected for another POST. */
@@ -19,7 +20,7 @@ static const char claim_sql[]=
     " AND j.attempt_count=0 AND j.max_attempts=1 AND j.available_at<=now() AND j.lease_token IS NULL"
     " AND j.operation_key='vr2:'||w.id::text||':publish:'||w.generation::text"
     " AND t.runtime_owner='rust' AND t.status='publishing' AND t.stopped_status IS NULL"
-    " AND t.source_type::text<>'youtube' AND t.source_license::text<>'unknown'"
+    " AND t.source_license::text<>'unknown' AND " VR_BILI_SOURCE_SCOPE
     " AND w.state='running' AND w.current_stage='publish'"
     " AND w.configuration->'auto_publish_platforms'=jsonb_build_array('bilibili'::text)"
     " AND w.configuration#>>'{bilibili_direct_v1,typeid_mode}' IN ('meta','bilibili_predict')"
@@ -52,7 +53,10 @@ bool vr_bilibili_native_tick(vr_db_pool *db,const vr_config *cfg,const atomic_bo
     if(!vr_db_transaction_query(tx,"SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",0,NULL,&r,e))goto done;
     vr_db_result_free(r);r=NULL;
     if(!vr_db_transaction_query(tx,claim_sql,0,NULL,&r,e))goto done;
-    if(!vr_db_result_rows(r)){ok=true;goto done;}
+    if(!vr_db_result_rows(r)){
+        vr_db_transaction_rollback(tx);tx=NULL;
+        ok=prepare_auto(db,cfg,cancel,worked,e);goto done;
+    }
     const char *field[5];
     for(size_t i=0;i<5;i++)if(!(field[i]=vr_db_result_value(r,0,i,NULL)))goto done;
     errno=0;char *end=NULL;long generation=strtol(field[4],&end,10);

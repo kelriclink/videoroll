@@ -108,7 +108,8 @@ static int enabled(vr_db_pool *db,const vr_config *cfg,char bound[65],vr_error *
 static bool active(const atomic_bool *cancel){return !cancel||!atomic_load(cancel);}
 static int prepare_candidate_core(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,bool v1,
     const char *body,size_t length,const atomic_bool *cancel,
-    vr_bili_direct_candidate *c,bool *plain_error,vr_error *e){
+    vr_bili_direct_candidate *c,bool *plain_error,const char **phase,vr_error *e){
+    if(phase)*phase="metadata";
     if(!c||!plain_error)return fail(e,500,"internal server error");
     memset(c,0,sizeof(*c));*plain_error=false;vr_error_clear(e);
 #if !defined(VR_ENABLE_QUALIFIED_BILIBILI_PREPARE) || VR_ENABLE_QUALIFIED_BILIBILI_PREPARE != 1
@@ -138,6 +139,7 @@ static int prepare_candidate_core(vr_db_pool *db,const vr_config *cfg,vr_publish
         goto done;
     }
     if(!active(cancel)){status=fail(e,503,"Bilibili preparation canceled");goto done;}
+    if(phase)*phase="platform";
     status=enabled(db,cfg,scope?c->platform_row_digest:NULL,e);if(status!=200)goto done;
     if(force){status=fail(e,409,"force_retry risks duplicate external archives; reconcile before retry");goto done;}
     if(!equals(mode,"meta")&&!equals(mode,"bilibili_predict")&&!equals(mode,"ai_summary")){
@@ -146,11 +148,14 @@ static int prepare_candidate_core(vr_db_pool *db,const vr_config *cfg,vr_publish
     /* ArchiveMeta is a serde Value; normalize aliases/defaults/last-wins
      * BEFORE the original media business checks. Full typed DTO was already
      * deserialized above, including all typed part fields. */
+    if(phase)*phase="metadata";
     size_t meta_n=0;meta=yyjson_val_write(raw_meta,0,&meta_n);
     if(!meta){status=fail(e,500,"internal server error");goto done;}
     status=vr_bili_prepared_meta(meta,meta_n,&c->archive_meta_json,e);if(status!=200)goto done;
+    if(phase)*phase="media";
     status=vr_bili_direct_media_plan_build(&media,mode,&c->media_plan_json,e);if(status!=200)goto done;
     if(!active(cancel)){status=fail(e,503,"Bilibili preparation canceled");goto done;}
+    if(phase)*phase="credential";
     const char *account=c->has_account?c->account_id:NULL;
     if(scope)status=vr_bili_prepared_credential_fingerprint_bound_draft(db,cfg,scope,c->task_id,account,
         &c->has_fingerprint,c->cookie_fingerprint,c->credential_row_digest,cancel,e);
@@ -168,11 +173,16 @@ done:
 
 int vr_bili_direct_prepare_candidate(vr_db_pool *db,const vr_config *cfg,const char *body,size_t length,const atomic_bool *cancel,
     vr_bili_direct_candidate *c,bool *plain_error,vr_error *e){
-    return prepare_candidate_core(db,cfg,NULL,false,body,length,cancel,c,plain_error,e);
+    return prepare_candidate_core(db,cfg,NULL,false,body,length,cancel,c,plain_error,NULL,e);
+}
+int vr_bili_direct_prepare_auto(vr_db_pool *db,const vr_config *cfg,const char *body,size_t length,
+    const atomic_bool *cancel,vr_bili_direct_candidate *c,const char **phase,vr_error *e){
+    bool plain=false;
+    return prepare_candidate_core(db,cfg,NULL,true,body,length,cancel,c,&plain,phase,e);
 }
 int vr_bili_direct_prepare_v1(vr_db_pool *db,const vr_config *cfg,const char *body,size_t length,
     const atomic_bool *cancel,vr_bili_direct_candidate *c,bool *plain_error,vr_error *e){
-    return prepare_candidate_core(db,cfg,NULL,true,body,length,cancel,c,plain_error,e);
+    return prepare_candidate_core(db,cfg,NULL,true,body,length,cancel,c,plain_error,NULL,e);
 }
 int vr_bili_direct_prepare_bound_draft(vr_db_pool *db,const vr_config *cfg,vr_publish_media_scope *scope,
     const char *body,size_t length,const atomic_bool *cancel,vr_bili_direct_candidate *c,bool *plain_error,vr_error *e){
@@ -183,6 +193,6 @@ int vr_bili_direct_prepare_bound_draft(vr_db_pool *db,const vr_config *cfg,vr_pu
     char task[37]={0},account[37]={0};bool selected=false;
     int status=vr_bili_direct_scope_identity_draft(body,length,task,account,&selected,plain_error,e);if(status!=200)return status;
     status=vr_publish_media_direct_scope_verify_draft(scope,db,cfg,task,cancel,e);if(status!=200)return status;
-    return prepare_candidate_core(db,cfg,scope,false,body,length,cancel,c,plain_error,e);
+    return prepare_candidate_core(db,cfg,scope,false,body,length,cancel,c,plain_error,NULL,e);
 #endif
 }

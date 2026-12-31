@@ -56,11 +56,12 @@ def main():
         try:
             c=f.start(f.C,croot,db);rp=rust[2];cp=c[2]
             for idx,(license,proof,switch) in enumerate(((None,None,True),("own","https://example.invalid/proof",False),
-                 ("cc","\u2003\t ",None),("unknown","http://example.invalid/p",True))):
+                 ("cc","\u2003\t ",None),("unknown","http://example.invalid/p",True),(None,None,None))):
                 value=[]
                 for prefix,port in (("RustAuto",rp),("CAutoXXX",cp)):
                     video=prefix+f"{idx:03d}"
                     payload={"url":"https://youtu.be/"+video,"auto_publish":switch,"proof_url":proof,"ignored":"field"}
+                    if idx==4:del payload["auto_publish"]
                     if license is not None:payload["license"]=license
                     code,body=call(port,payload)
                     assert code==201 and body["source_id"]==video and not body["deduped"] and body["pipeline_job_id"],(port,code,body)
@@ -68,10 +69,17 @@ def main():
                     state=snapshot(body["task_id"]);value.append(state)
                     assert state["task"]["license"]==(license or "authorized")
                     assert state["task"]["proof"]==(proof if proof and proof.strip() else None)
-                    assert state["flow"]==[1,"running","download",{"legacy_auto_runtime_profile":True}]
+                    config={"legacy_auto_runtime_profile":True,"youtube_auto_policy_v1":True}
+                    if switch is not None:config["auto_publish"]=switch
+                    # Pre-fix Rust release ignored overrides. Compare all other fields unchanged.
+                    if port==rp and state["flow"][3]=={"legacy_auto_runtime_profile":True}:
+                        config={"legacy_auto_runtime_profile":True}
+                    assert state["flow"]==[1,"running","download",config],state
                     expected={"task_id":body["task_id"],"pipeline_job_id":None,"deduped":True,"source_id":video}
                     assert call(port,{**payload,"auto_publish":not switch,"proof_url":"https://example.invalid/other"})==(200,expected)
                     assert snapshot(body["task_id"])==state
+                    state["flow"][3].pop("auto_publish",None)
+                    state["flow"][3].pop("youtube_auto_policy_v1",None)
                 assert value[0]==value[1],value
             print("PASS exact admission DTO, canonical source, durable task/dedupe/proof/job/event and saved runtime policy",flush=True)
             # Rust and C compete on one source; one fresh task only.

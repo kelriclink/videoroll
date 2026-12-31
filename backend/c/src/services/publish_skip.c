@@ -33,7 +33,7 @@ static const char candidate_sql[] =
     " AND j.operation_key='vr2:'||w.id::text||':'||j.stage||':'||w.generation::text AND j.status='pending'"
     " AND j.available_at<=now() AND j.attempt_count=0 AND j.external_ticket IS NULL AND j.lease_token IS NULL"
     " AND j.lease_owner IS NULL AND j.lease_until IS NULL AND j.started_at IS NULL AND j.finished_at IS NULL"
-    " AND j.completed_at IS NULL AND j.heartbeat_at IS NULL AND j.last_error IS NULL AND j.recovery_count=0"
+    " AND j.completed_at IS NULL AND j.heartbeat_at IS NULL AND (j.last_error IS NULL OR (j.stage='publish' AND starts_with(j.last_error,'auto_publish_blocked:'))) AND j.recovery_count=0"
     " AND j.restart_token IS NULL AND j.request_json='{}' AND COALESCE(j.result_json,'{}')='{}'"
     " AND ((j.stage='publish' AND j.max_attempts=1 AND NOT EXISTS(SELECT 1 FROM operation_inbox c"
     " WHERE c.workflow_id=w.id AND c.stage='cleanup')) OR (j.stage='cleanup' AND j.max_attempts=5"
@@ -57,7 +57,7 @@ static const char candidate_sql[] =
 /* Receipt, next stage and both events commit together, or none do. A
  * duplicate cleanup key fails instead of adopting someone else's job. */
 static const char complete_sql[] =
-    "WITH done AS (UPDATE vr2_jobs SET state='succeeded',attempts=attempts+1,started_at=now(),finished_at=now(),"
+    "WITH done AS (UPDATE vr2_jobs SET state='succeeded',last_error=NULL,attempts=attempts+1,started_at=now(),finished_at=now(),"
     " updated_at=now(),result=jsonb_build_object('skipped',$6::text) WHERE id=$1::uuid AND workflow_id=$2::uuid"
     " AND task_id=$3::uuid AND generation=$4::int AND stage=$5 AND state='pending' AND attempts=0"
     " RETURNING id,workflow_id,task_id,generation,stage,result,attempts),"

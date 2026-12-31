@@ -242,7 +242,10 @@ async fn auto_youtube(
         return Err(AppError::Invalid("invalid YouTube license".into()));
     }
     let proof = verify_proof(req.proof_url.as_deref())?;
-    let config = json!({"legacy_auto_runtime_profile":true});
+    let mut config = json!({"legacy_auto_runtime_profile":true,"youtube_auto_policy_v1":true});
+    if let Some(publish) = req._auto_publish {
+        config["auto_publish"] = json!(publish);
+    }
     let (task, flow, deduped) = state
         .scheduler
         .create_auto_youtube_with_proof(&req.url, &req.license, 0, config, proof.as_deref())

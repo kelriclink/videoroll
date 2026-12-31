@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "social_publish_v1.h"
+#include "bilibili_direct_private.h"
 #include "videoroll/publish_prepared_admission.h"
 #include "videoroll/publish_all_guard.h"
 #include "videoroll/agent_verification.h"
@@ -336,7 +337,7 @@ static int awaiting_auto_parent(vr_db_transaction *tx,const locked_auto_parent *
     return 200;
 }
 static int bili_publish_prepared_tx_core(vr_db_transaction *tx,const vr_bili_prepared_publish *x,const char *batch_id,
-    bool task_action,const locked_auto_parent *parent,vr_bili_direct_locked_check direct_check,void *direct_context,
+    bool task_action,const char *auto_flow,const locked_auto_parent *parent,vr_bili_direct_locked_check direct_check,void *direct_context,
     const atomic_bool *cancel,char **response,vr_error *e){
     if(!response||!tx)return fail(e,500,"internal server error");
     *response=NULL;
@@ -393,9 +394,9 @@ static int bili_publish_prepared_tx_core(vr_db_transaction *tx,const vr_bili_pre
     if(!strcmp(task_state,"CANCELED")||(!bound&&(!strcmp(task_state,"PUBLISHED")||!strcmp(task_state,"PUBLISHING")))){
         status=fail(e,409,"conflict: terminal or already publishing task cannot publish again");goto done;
     }
-    if(parent){
-        status=current_auto_parent(tx,parent,e);if(status!=200)goto done;status=500;
-        const char *ap[]={task,account,parent->flow};
+    if(parent||auto_flow){
+        if(parent){status=current_auto_parent(tx,parent,e);if(status!=200)goto done;status=500;}
+        const char *ap[]={task,account,auto_flow?auto_flow:parent->flow};
         if(!predicate(tx,"SELECT EXISTS(SELECT 1 FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id"
             " WHERE j.task_id=$1::uuid AND w.id<>$3::uuid AND j.stage='publish'"
             " AND j.state IN ('pending','running','awaiting','unknown','succeeded')"
@@ -467,21 +468,32 @@ static int bili_publish_prepared_tx_core(vr_db_transaction *tx,const vr_bili_pre
         bound=batch;
     }
     if(!active(cancel,e)){status=503;goto done;}
-    if(!q(tx,"SELECT (COALESCE(MAX(generation),0)+1)::text FROM vr2_workflows WHERE task_id=$1::uuid",1,t,&r,e))goto done;
+    if(auto_flow){
+        if(!q(tx,"SELECT generation::text FROM vr2_workflows WHERE id=$1::uuid AND task_id=$2::uuid"
+            " AND state='running' AND current_stage='publish' AND configuration->'youtube_auto_policy_v1'='true'::jsonb"
+            " AND NOT configuration ? 'bilibili_direct_v1' FOR UPDATE",2,(const char *[]){auto_flow,task},&r,e))goto done;
+    }else if(!q(tx,"SELECT (COALESCE(MAX(generation),0)+1)::text FROM vr2_workflows WHERE task_id=$1::uuid",1,t,&r,e))goto done;
     v=vr_db_result_value(r,0,0,&n);if(!v||!n||n>=sizeof(generation))goto done;memcpy(generation,v,n);generation[n]=0;
     vr_db_result_free(r);r=NULL;
     if(!uuid4(workflow)||!uuid4(job)||!uuid4(stage)||!uuid4(inbox))goto done;
     snprintf(operation,sizeof(operation),"publish-job:%s",job);
     snprintf(stage_op,sizeof(stage_op),"vr2:%s:publish:%s",workflow,generation);
-    const char *wp[]={workflow,task,generation,job,x->archive_meta_json,x->parts[0].key,x->parts[0].title,
+    const char *wp[]={auto_flow?auto_flow:workflow,task,generation,job,x->archive_meta_json,x->parts[0].key,x->parts[0].title,
         x->part_count==2U?x->parts[1].key:NULL,x->part_count==2U?x->parts[1].title:NULL,x->cover_key,x->typeid_mode,account,x->cookie_fingerprint};
-    if(!cmd(tx,"INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
-        " VALUES($1::uuid,$2::uuid,$3::int,'running','publish',jsonb_build_object('auto_publish',true,"
-        " 'auto_publish_platforms',jsonb_build_array('bilibili'),'bilibili_direct_v1',jsonb_build_object("
-        " 'publish_job_id',$4::uuid,'meta',$5::jsonb,'parts',jsonb_build_array(jsonb_build_object('key',$6::text,'title',$7::text,'kind','video_final'))"
-        " || CASE WHEN $8::text IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object('key',$8::text,'title',$9::text,'kind','video_dubbed')) END,"
-        " 'cover_key',$10::text,'typeid_mode',$11::text,'account_id',$12::uuid,'cookie_fingerprint',$13::text)))",13,wp,true,e))goto done;
-    if(!cmd(tx,"INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
+    if(!q(tx,"SELECT $1::uuid,$2::uuid,$3::int,jsonb_build_object('auto_publish_platforms',jsonb_build_array('bilibili'),"
+        "'bilibili_direct_v1',jsonb_build_object("
+        "'publish_job_id',$4::uuid,'meta',$5::jsonb,'parts',jsonb_build_array(jsonb_build_object('key',$6::text,'title',$7::text,'kind','video_final'))"
+        "|| CASE WHEN $8::text IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object('key',$8::text,'title',$9::text,'kind','video_dubbed')) END,"
+        "'cover_key',$10::text,'typeid_mode',$11::text,'account_id',$12::uuid,'cookie_fingerprint',$13::text))",13,wp,&r,e)||!vr_db_result_rows(r))goto done;
+    const char *binding=vr_db_result_value(r,0,3,NULL);
+    if(!binding||!cmd(tx,auto_flow?
+        "UPDATE vr2_workflows SET configuration=(configuration-'parallel_youdub')||$4::jsonb,updated_at=now()"
+        " WHERE id=$1::uuid AND task_id=$2::uuid AND generation=$3::int":
+        "INSERT INTO vr2_workflows(id,task_id,generation,state,current_stage,configuration)"
+        " VALUES($1::uuid,$2::uuid,$3::int,'running','publish',jsonb_build_object('auto_publish',true)||$4::jsonb)",
+        4,(const char *[]){wp[0],task,generation,binding},true,e))goto done;
+    vr_db_result_free(r);r=NULL;
+    if(!auto_flow&&!cmd(tx,"INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
         " VALUES($1::uuid,$2::uuid,$3::uuid,'publish',$4::int,$5::text,'{}'::jsonb,1,'rust-v2')",
         5,(const char *const[]){stage,workflow,task,generation,stage_op},true,e))goto done;
     const char *pj[]={job,task,bound,account,x->archive_meta_json,x->video_key,x->video_parts_json,x->typeid_mode,x->cover_key,operation};
@@ -500,12 +512,19 @@ done:
     if(status!=200){free(*response);*response=NULL;if(status==500)fail(e,500,"internal server error");}
     return status;
 }
+int vr_bili_youtube_bind_tx(vr_db_transaction *tx,const vr_bili_prepared_publish *x,const char *flow,
+    const atomic_bool *cancel,vr_error *e){
+    char *response=NULL;
+    if(!uuid(flow))return fail(e,409,"invalid automatic workflow");
+    int status=bili_publish_prepared_tx_core(tx,x,NULL,true,flow,NULL,NULL,NULL,cancel,&response,e);
+    free(response);return status;
+}
 int vr_bili_publish_prepared_tx(vr_db_transaction *tx,const vr_bili_prepared_publish *x,const char *batch_id,
     bool task_action,const char *parent,const atomic_bool *cancel,char **response,vr_error *e){
     if(!response||!tx)return fail(e,500,"internal server error");
     *response=NULL;
     if(parent)return fail(e,501,"Bilibili prepared admission proof is not qualified");
-    return bili_publish_prepared_tx_core(tx,x,batch_id,task_action,NULL,NULL,NULL,cancel,response,e);
+    return bili_publish_prepared_tx_core(tx,x,batch_id,task_action,NULL,NULL,NULL,NULL,cancel,response,e);
 }
 int vr_bili_publish_prepared_tx_locked_draft(vr_db_transaction *tx,const vr_bili_prepared_publish *x,
     const char *batch,vr_bili_direct_locked_check check,void *context,const atomic_bool *cancel,char **response,vr_error *e){
@@ -517,7 +536,7 @@ int vr_bili_publish_prepared_tx_locked_draft(vr_db_transaction *tx,const vr_bili
     if(authority!=200)return authority;
 #endif
     if(!tx||!check)return fail(e,501,"Bilibili locked direct proof not qualified");
-    return bili_publish_prepared_tx_core(tx,x,batch,false,NULL,check,context,cancel,response,e);
+    return bili_publish_prepared_tx_core(tx,x,batch,false,NULL,NULL,check,context,cancel,response,e);
 }
 static bool add_platform(char **body,const char *platform_name){
     yyjson_doc *d=document(*body,JSON_MAX);yyjson_mut_doc *m=NULL;char *out=NULL;
@@ -787,7 +806,7 @@ static int mixed_publish_prepared_core(vr_db_pool *db,const vr_mixed_prepared_pu
     /* Bilibili is inserted first within the SAME transaction. No commit
      * or worker handoff until all native targets and receipt are durable. */
     for(size_t i=0;i<x->target_count;i++)if(x->targets[i].bilibili){
-        status=bili_publish_prepared_tx_core(tx,x->targets[i].bilibili,batch,false,parent?&locked:NULL,NULL,NULL,cancel,&bili_response,e);
+        status=bili_publish_prepared_tx_core(tx,x->targets[i].bilibili,batch,false,NULL,parent?&locked:NULL,NULL,NULL,cancel,&bili_response,e);
         if(status!=200)goto done;status=500;free(bili_response);bili_response=NULL;
     }
     const char *keys[]={x->video_key,x->cover_key},*kinds[]={"video_final","cover_image"};

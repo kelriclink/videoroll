@@ -368,8 +368,7 @@ static bool settle_confirmed(vr_db_transaction *tx,const vr_bili_worker_proof *p
 #else
     (void)cancel;
 #endif
-    /* Direct nonbatch, no parallel P2. Same original Scheduler::settle_success
-     * and normal Publish->Cleanup. Durable next operation only. */
+    /* Only a confirmed single-target batch owns a durable cleanup handoff. */
     if(!settle_batch(tx,p,true,r,e)||!changed(tx,"UPDATE tasks SET status='published'::task_status,error_code=NULL,error_message=NULL,updated_at=now()"
        " WHERE id=$1::uuid AND status<>'canceled'::task_status",1,(const char *const[]){p->task},r,e)||
        !changed(tx,"UPDATE vr2_jobs SET state='succeeded',result=$1::jsonb,last_error=NULL,lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()"
@@ -377,6 +376,24 @@ static bool settle_confirmed(vr_db_transaction *tx,const vr_bili_worker_proof *p
        !changed(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
        " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.succeeded',jsonb_build_object('stage','publish','result',$3::jsonb))",
        3,(const char *const[]){p->workflow,p->job,c->result},r,e))return false;
+    /* settle_batch just inserted this batch's delayed cleanup in this transaction.
+     * Record delegation, not deletion. Never adopt a pre-existing cleanup job.
+     * Non-batch publications have no such owner and follow the normal cursor. */
+    if(*p->batch){
+        const char *handoff[]={p->workflow,p->task,p->generation,p->batch};
+        return changed(tx,"WITH receipt AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,"
+            " request_json,max_attempts,runtime_engine,status,attempt_count,started_at,finished_at,result_json)"
+            " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'cleanup',$3::int,'vr2:'||$1::uuid::text||':cleanup:'||$3::int::text,"
+            " '{}',5,'rust-v2','succeeded',1,now(),now(),jsonb_build_object('delegated_to','publish-cleanup:'||$4::uuid::text))"
+            " RETURNING id,workflow_id,result_json), events AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+            " SELECT gen_random_uuid(),workflow_id,id,kind,details FROM receipt CROSS JOIN LATERAL (VALUES"
+            " ('job.claimed',jsonb_build_object('stage','cleanup','executor','c-bilibili-outbox')),"
+            " ('job.succeeded',jsonb_build_object('stage','cleanup','result',result_json)),"
+            " ('workflow.succeeded','{}'::jsonb)) event(kind,details))"
+            " UPDATE vr2_workflows SET current_stage='cleanup',state='succeeded',updated_at=now()"
+            " WHERE id=$1::uuid AND task_id=$2::uuid AND generation=$3::int AND state='running' AND current_stage='publish'",
+            4,handoff,r,e);
+    }
     /* Scheduler insert_job uses idempotent operation key, but reject a
      * conflicting pre-existing nonmatching cleanup operation instead of
      * advancing an arbitrary row. */

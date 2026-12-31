@@ -85,7 +85,7 @@ static bool claim(vr_dubbing *d,const char *task,const char *flow,bool *claimed,
         " JOIN tasks t ON t.id=j.task_id WHERE ($1::uuid IS NULL OR t.id=$1::uuid)"
         " AND ($2::uuid IS NULL OR w.id=$2::uuid) AND t.runtime_owner='rust'"
         " AND ($1::uuid IS NOT NULL OR (w.configuration->'parallel_youdub'='true'::jsonb"
-        " AND w.configuration->'auto_publish'='false'::jsonb AND NOT w.configuration ? 'post_publish_p2'))"
+        " AND NOT w.configuration ? 'post_publish_p2'))"
         " AND t.stopped_status IS NULL AND t.status NOT IN ('canceled','failed','published','publishing')"
         " AND w.state='running' AND " DUB_STAGE " AND j.stage='dubbing' AND j.attempts<j.max_attempts"
         " AND NOT EXISTS(SELECT 1 FROM vr2_workflows n WHERE n.task_id=t.id AND n.generation>w.generation)"

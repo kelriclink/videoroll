@@ -354,7 +354,7 @@ static bool schedule_dubbing(vr_subtitle_execution *s,vr_db_transaction *tx,vr_e
     if(!parallel)return true;
     return command(s,tx,
         "WITH planned AS (UPDATE vr2_workflows SET configuration=configuration||jsonb_build_object("
-        " 'parallel_youdub',true,'auto_publish',false,'dubbing',jsonb_build_object('enabled',true)),updated_at=now()"
+        " 'parallel_youdub',true,'dubbing',jsonb_build_object('enabled',true)),updated_at=now()"
         " WHERE id=$1::uuid AND state='running' AND current_stage='subtitle' RETURNING id,task_id,generation),"
         " queued AS (INSERT INTO operation_inbox(id,workflow_id,task_id,stage,generation,operation_key,request_json,max_attempts,runtime_engine)"
         " SELECT gen_random_uuid(),id,task_id,'dubbing',generation,'vr2:'||id::text||':dubbing:'||generation::text,"

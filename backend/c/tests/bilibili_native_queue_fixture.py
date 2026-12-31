@@ -90,9 +90,10 @@ class Platform(BaseHTTPRequestHandler):
             assert self.headers["Cookie"] == COOKIE
             assert q["size"] == [str(len(s.media))]
             s.calls.append("preupload")
-            response = {"OK": 1, "endpoint": "//fixture.bilivideo.com", "upos_uri": "upos://bucket/fixture.mp4",
-                        "auth": "synthetic-upos", "biz_id": 41002 if "owner" in s.calls else 41001, "chunk_size": s.chunk}
-        elif u.path == "/bucket/fixture.mp4":
+            second = "owner" in s.calls or s.calls.count("preupload") == 2
+            response = {"OK": 1, "endpoint": "//fixture.bilivideo.com", "upos_uri": "upos://bucket/second.mp4" if second else "upos://bucket/fixture.mp4",
+                        "auth": "synthetic-upos", "biz_id": 41002 if second else 41001, "chunk_size": s.chunk}
+        elif u.path in ("/bucket/fixture.mp4", "/bucket/second.mp4"):
             assert self.headers.get("Cookie") is None and self.headers["x-upos-auth"] == "synthetic-upos"
             if self.command == "POST" and "uploads" in q:
                 s.calls.append("init")
@@ -120,6 +121,11 @@ class Platform(BaseHTTPRequestHandler):
             assert self.headers["Cookie"] == COOKIE and q["csrf"] == [CSRF]
             data = json.loads(body)
             assert data["csrf"] == CSRF and data["videos"][0]["cid"] == 41001
+            if s.mode == "youtube":
+                assert [v['cid'] for v in data['videos']] == s.expected_cids
+                assert data['title'] == '【测试】Original' and data['tid'] == 21
+                assert data['copyright'] == 2 and data['source'] == 'https://www.youtube.com/watch?v=UIKmSQqp8wY'
+                assert 'Fixture summary' in data['desc']
             if s.mode == "shorten":
                 assert data["cover"] == "https://i0.hdslb.com/bfs/fixture.png" and data["mission_id"] == 20
             if s.mode == "task-action":
@@ -298,6 +304,14 @@ def run(binary, root, db):
                     assert f.sql(f"""SELECT b.state,(SELECT count(*) FROM outbox_events e WHERE e.aggregate_id=b.id::text),
                         p.response_json#>>'{{typeid,selected}}' FROM publish_jobs p JOIN publish_batches b ON b.id=p.batch_id
                         WHERE p.id='{original}'""") == "succeeded|2|21"
+                    assert f.sql(f"""SELECT w.state,c.state,e.status,e.available_at>=b.finished_at+interval '24 hours'
+                        FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id JOIN vr2_jobs c ON c.workflow_id=w.id
+                        JOIN publish_batches b ON b.task_id=w.task_id JOIN outbox_events e ON e.aggregate_id=b.id::text
+                        WHERE j.id='{job}' AND c.stage='cleanup' AND c.result->>'delegated_to'=e.operation_key
+                        AND e.task_name='rust.publish.cleanup'""") == 'succeeded|succeeded|native_pending|t'
+                elif mode in ('rejected', 'disconnect'):
+                    assert f.sql(f"""SELECT count(*) FROM vr2_jobs c JOIN vr2_jobs j ON j.workflow_id=c.workflow_id
+                        WHERE j.id='{job}' AND c.stage='cleanup'""") == '0'
                 before = list(s.calls)
                 child = tick()
                 assert child.returncode == 0 and child.stdout.strip() == "0" and before == s.calls
