@@ -86,6 +86,7 @@
 #include "videoroll/remote_auto_youtube.h"
 #include "videoroll/workdir_maintenance.h"
 #include "videoroll/terminal_cleanup_run.h"
+#include "videoroll/terminal_cleanup_scan.h"
 #include "videoroll/system_resource_runtime.h"
 #include "videoroll/system_overview_draft.h"
 #include "videoroll/realtime.h"
@@ -2233,28 +2234,50 @@ static bool cleanup_flag_enabled(const char *name) {
     return value != NULL && (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
 }
 
+static bool storage_capabilities_requested(struct lws *wsi, bool *requested) {
+    static const char key[] = "include_capabilities";
+    const size_t key_length = sizeof(key) - 1U;
+    /* libwebsockets copies the whole decoded argument, not just its value. */
+    char fragment[VR_HTTP_HEADER_CAPACITY];
+    bool seen = false;
+
+    *requested = false;
+    for (int index = 0;; ++index) {
+        const int length = lws_hdr_copy_fragment(wsi, fragment, (int)sizeof(fragment),
+                                                 WSI_TOKEN_HTTP_URI_ARGS, index);
+        if (length < 0)
+            return lws_hdr_fragment_length(wsi, WSI_TOKEN_HTTP_URI_ARGS, index) <= 0;
+        if ((size_t)length < key_length || memcmp(fragment, key, key_length) != 0 ||
+            ((size_t)length > key_length && fragment[key_length] != '='))
+            continue;
+        if (seen || (size_t)length == key_length)
+            return false;
+        seen = true;
+
+        const char *value = fragment + key_length + 1U;
+        const size_t value_length = (size_t)length - key_length - 1U;
+        if (value_length == 4U && memcmp(value, "true", 4U) == 0)
+            *requested = true;
+        else if (value_length != 5U || memcmp(value, "false", 5U) != 0)
+            return false;
+    }
+}
+
 static int get_storage_settings(struct lws *wsi, vr_http_session *session,
                                 const vr_http_context *context) {
-    char raw[16] = {0};
     char *response = NULL;
     size_t response_length = 0U;
-    const int raw_length = lws_get_urlarg_by_name_safe(
-        wsi, "include_capabilities", raw, (int)sizeof(raw));
-    bool include_capabilities = false;
+    bool include_capabilities;
     vr_error error;
 
-    if (raw_length >= 0) {
-        if (strcmp(raw, "true") == 0) {
-            include_capabilities = true;
-        } else if (strcmp(raw, "false") != 0) {
-            return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
-                                  "{\"detail\":\"include_capabilities must be a boolean\"}");
-        }
+    if (!storage_capabilities_requested(wsi, &include_capabilities)) {
+        return queue_response(wsi, session, HTTP_STATUS_BAD_REQUEST,
+                              "{\"detail\":\"include_capabilities must be a boolean\"}");
     }
     if (!vr_settings_storage_json(
             context->database, include_capabilities,
             cleanup_flag_enabled("VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP"),
-            cleanup_flag_enabled("VIDEOROLL_V2_ALLOW_V1_SCHEDULED_CLEANUP"),
+            vr_terminal_scan_enabled(),
             context->config->cleanup_grace_seconds / 3600U,
             &response, &response_length, &error)) {
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
