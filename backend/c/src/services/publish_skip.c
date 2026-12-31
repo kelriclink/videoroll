@@ -8,13 +8,14 @@
 /* Deliberately limited to the untouched ordinary local path. Do not claim
  * enabled, legacy, manual, stale generation or uncertain publication work. */
 static const char candidate_sql[] =
-    "SELECT j.id,w.id,t.id,w.generation,j.stage FROM vr2_workflows w"
+    "SELECT j.id,w.id,t.id,w.generation,j.stage,d.status FROM vr2_workflows w"
     " JOIN tasks t ON t.id=w.task_id JOIN operation_inbox j ON j.workflow_id=w.id"
     " AND j.task_id=t.id AND j.generation=w.generation AND j.runtime_engine='rust-v2'"
     " JOIN operation_inbox r ON r.workflow_id=w.id AND r.task_id=t.id AND r.generation=w.generation"
     " AND r.stage='render' AND r.runtime_engine='rust-v2' AND r.status='succeeded' AND r.external_ticket IS NULL"
     " JOIN operation_inbox d ON d.workflow_id=w.id AND d.task_id=t.id AND d.generation=w.generation"
-    " AND d.stage='dubbing' AND d.runtime_engine='rust-v2' AND d.status='succeeded' AND d.external_ticket IS NULL"
+    " AND d.stage='dubbing' AND d.runtime_engine='rust-v2' AND d.external_ticket IS NULL"
+    " AND (d.status='succeeded' OR (d.status='failed' AND w.configuration->'parallel_youdub'='true'::jsonb))"
     " CROSS JOIN LATERAL (SELECT COALESCE(w.configuration->'auto_publish_platforms',"
     " (SELECT value_json->'auto_publish_platforms' FROM app_settings WHERE key='subtitle.auto_profile'),'[]'::jsonb) AS v) targets"
     " WHERE ($1::uuid IS NULL OR j.id=$1::uuid) AND w.state='running' AND w.current_stage=j.stage"
@@ -73,7 +74,8 @@ static const char complete_sql[] =
     " AND w.task_id=d.task_id AND w.generation=d.generation AND w.state='running' AND w.current_stage=d.stage"
     " RETURNING w.id,d.id AS job_id,d.stage),"
     " completed AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
-    " SELECT gen_random_uuid(),id,job_id,'workflow.succeeded','{}' FROM advanced WHERE stage='cleanup')"
+    " SELECT gen_random_uuid(),id,job_id,'workflow.succeeded',CASE WHEN $7='failed'"
+    " THEN jsonb_build_object('warning','parallel_youdub_failed') ELSE '{}'::jsonb END FROM advanced WHERE stage='cleanup')"
     " SELECT id FROM advanced";
 
 bool vr_publish_skip_tick(vr_db_pool *db, bool *worked, vr_error *error) {
@@ -94,10 +96,11 @@ bool vr_publish_skip_tick(vr_db_pool *db, bool *worked, vr_error *error) {
     const char *id=vr_db_result_value(first,0,0,NULL);
     if (!vr_db_transaction_query(tx,candidate_sql,1,&id,&locked,error)) goto out;
     if (!vr_db_result_rows(locked)) goto commit;
-    const char *p[6];
+    const char *p[7];
     for (size_t i=0;i<5;i++) p[i]=vr_db_result_value(locked,0,i,NULL);
     p[5]=!strcmp(p[4],"publish")?PUBLISH_SKIP:CLEANUP_SKIP;
-    if (!vr_db_transaction_query(tx,complete_sql,6,p,&done,error)) goto out;
+    p[6]=vr_db_result_value(locked,0,5,NULL);
+    if (!vr_db_transaction_query(tx,complete_sql,7,p,&done,error)) goto out;
     if (vr_db_result_rows(done)!=1) {
         vr_error_set(error,VR_ERROR_CONFLICT,"publish skip lost the active cursor");goto out;
     }

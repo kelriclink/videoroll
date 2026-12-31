@@ -93,9 +93,7 @@ static bool recover_upload(vr_db_pool *database, const char *root,
     const bool p2 = strcmp(receipt->mode, "dub_burn_in") == 0;
     const char *stage = p2 ? "dubbing" : "render";
     const char *kind = p2 ? "video_dubbed" : "video_final";
-    vr_render_asset asset;
-    char file_sha[65];
-    uint64_t file_size;
+    vr_receipt_asset asset;
     char size_text[32];
     vr_db_transaction *transaction = NULL;
     vr_db_result *result = NULL;
@@ -105,13 +103,8 @@ static bool recover_upload(vr_db_pool *database, const char *root,
 
     // Verify the committed upload before taking the parent locks.
     if (strcmp(receipt->mode, "noop") == 0 ||
-        !vr_render_read_output_asset(database, receipt, true, &asset)) return false;
-    int fd = vr_storage_open_file(root, asset.key, &file_size, &error);
-    if (fd < 0) return false;
-    (void)close(fd);
-    if (file_size != asset.size ||
-        !vr_storage_file_sha256(root, asset.key, file_sha, &file_size, &error) ||
-        file_size != asset.size || strcmp(file_sha, asset.sha256) != 0) return false;
+        !vr_artifact_verify_for_settlement(database, root, receipt, NULL, false, &asset))
+        return false;
     if (stopped(stopping)) return true;
     (void)snprintf(size_text, sizeof(size_text), "%" PRIu64, asset.size);
     if (!vr_db_transaction_begin(database, &transaction, &error)) return false;
@@ -127,6 +120,7 @@ static bool recover_upload(vr_db_pool *database, const char *root,
         goto done;
     }
 
+    if (!vr_receipt_asset_unchanged(root, &asset)) goto done;
     if (!vr_db_transaction_query(transaction, complete_sql, 10, (const char *const[]){
             receipt->id, receipt->task_id, receipt->workflow_id, receipt->job_id,
             receipt->mode, receipt->asset_id, asset.key, asset.sha256, size_text, kind

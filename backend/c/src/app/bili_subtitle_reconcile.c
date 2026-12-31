@@ -8,7 +8,7 @@
 
 typedef enum { CONFIRMED, FAILED, UNCONFIRMED } outcome;
 typedef struct {
-    unsigned long unknown, retry, released;
+    unsigned long unknown, retry, released, failed;
     size_t recovered, skipped;
     bool disabled;
 } totals;
@@ -58,16 +58,21 @@ static outcome expire(vr_db_pool *pool, totals *counts, vr_error *error) {
             " WHERE state='submitting' AND lease_until<now()", 0, NULL, error) ||
         !vr_db_result_affected_rows(r, &staged.unknown) ||
         !query(tx, &r,
+            "UPDATE vr2_bilibili_subtitle_syncs SET state='failed',lease_token=NULL,lease_until=NULL,"
+            " last_error='subtitle preparation expired; attempt budget exhausted',updated_at=now()"
+            " WHERE attempts>=8 AND ((state='running' AND lease_until<now()) OR state='retry')", 0, NULL, error) ||
+        !vr_db_result_affected_rows(r, &staged.failed) ||
+        !query(tx, &r,
             "UPDATE vr2_bilibili_subtitle_syncs SET state='retry',lease_token=NULL,lease_until=NULL,"
             " next_attempt_at=now()+interval '60 seconds',last_error='subtitle preparation ownership expired',updated_at=now()"
-            " WHERE state='running' AND lease_until<now()", 0, NULL, error) ||
+            " WHERE state='running' AND attempts<8 AND lease_until<now()", 0, NULL, error) ||
         !vr_db_result_affected_rows(r, &staged.retry)) goto done;
 
     /* P2 reopening renews this deadline and re-pins the same keys. Lock
      * the parent before deleting, so an intervening renewal is rechecked. */
     if (!query(tx, &r,
             "WITH due AS MATERIALIZED (SELECT s.publish_job_id FROM vr2_bilibili_subtitle_syncs s"
-            " WHERE s.reference_deadline<now() AND EXISTS (SELECT 1 FROM storage_object_refs r"
+            " WHERE (s.reference_deadline<now() OR s.state='failed') AND EXISTS (SELECT 1 FROM storage_object_refs r"
             " WHERE r.owner_id=s.publish_job_id AND r.owner_type='bilibili_subtitle' AND r.role='native_srt')"
             " ORDER BY s.publish_job_id FOR UPDATE OF s)"
             " DELETE FROM storage_object_refs r USING due WHERE r.owner_id=due.publish_job_id"
@@ -75,7 +80,7 @@ static outcome expire(vr_db_pool *pool, totals *counts, vr_error *error) {
         !vr_db_result_affected_rows(r, &staged.released)) goto done;
     ok = query(tx, &r,
         "SELECT 1 FROM vr2_bilibili_subtitle_syncs s WHERE (s.state IN ('running','submitting') AND s.lease_until<now())"
-        " OR (s.reference_deadline<now() AND EXISTS (SELECT 1 FROM storage_object_refs r"
+        " OR ((s.reference_deadline<now() OR s.state='failed') AND EXISTS (SELECT 1 FROM storage_object_refs r"
         " WHERE r.owner_id=s.publish_job_id AND r.owner_type='bilibili_subtitle' AND r.role='native_srt')) LIMIT 1",
         0, NULL, error) && !vr_db_result_rows(r) && enabled(tx, NULL, &allowed, error) && allowed;
 done:
@@ -247,15 +252,15 @@ int vr_bili_subtitle_reconcile_tick(const volatile sig_atomic_t *stop) {
     vr_db_pool_close(pool);
     if (status != CONFIRMED) {
         fprintf(stderr, "Subtitle reconciliation %s; inspect durable state before restart"
-                " (confirmed unknown=%lu retry=%lu released=%lu recovered=%zu)\n",
+                " (confirmed unknown=%lu retry=%lu released=%lu recovered=%zu failed=%lu)\n",
                 status == UNCONFIRMED ? "unconfirmed" : "failed",
-                counts.unknown, counts.retry, counts.released, counts.recovered);
+                counts.unknown, counts.retry, counts.released, counts.recovered, counts.failed);
         return 1;
     }
-    if (!stop || counts.unknown || counts.retry || counts.released || counts.recovered || counts.skipped) {
+    if (!stop || counts.unknown || counts.retry || counts.failed || counts.released || counts.recovered || counts.skipped) {
         if (counts.disabled) puts("Subtitle reconciliation: disabled");
-        else printf("Subtitle reconciliation: unknown=%lu retry=%lu released=%lu recovered=%zu skipped=%zu\n",
-                    counts.unknown, counts.retry, counts.released, counts.recovered, counts.skipped);
+        else printf("Subtitle reconciliation: unknown=%lu retry=%lu released=%lu recovered=%zu skipped=%zu failed=%lu\n",
+                    counts.unknown, counts.retry, counts.released, counts.recovered, counts.skipped, counts.failed);
         fflush(stdout);
     }
     return 0;

@@ -20,11 +20,16 @@ static bool exclusive(void *context,const vr_bili_subtitle_claim_view *view,cons
 /* A lost submitting lease is quarantined, never taken for a new preSave.
  * Running means preparation only; individual previous ACKs stay in submitted. */
 static const char recover_sql[]=
-    "UPDATE vr2_bilibili_subtitle_syncs s SET state=CASE WHEN state='submitting' THEN 'unknown' ELSE 'retry' END,"
-    " lease_token=NULL,lease_until=NULL,next_attempt_at=now()+interval '60 seconds',updated_at=now(),"
-    " last_error=CASE WHEN state='submitting' THEN 'subtitle preSave expired; verify before retry' ELSE 'subtitle preparation expired' END"
-    " WHERE state IN ('running','submitting') AND lease_until<now() AND EXISTS(SELECT 1 FROM vr2_workflows w"
-    " WHERE w.id=s.workflow_id AND w.configuration ? 'bilibili_direct_v1')";
+    "WITH expired AS (UPDATE vr2_bilibili_subtitle_syncs s SET state=CASE WHEN state='submitting' THEN 'unknown'"
+    " WHEN attempts>=8 THEN 'failed' ELSE 'retry' END,lease_token=NULL,lease_until=NULL,"
+    " next_attempt_at=now()+interval '60 seconds',updated_at=now(),"
+    " last_error=CASE WHEN state='submitting' THEN 'subtitle preSave expired; verify before retry'"
+    " WHEN attempts>=8 THEN 'subtitle preparation expired; attempt budget exhausted' ELSE 'subtitle preparation expired' END"
+    " WHERE ((state IN ('running','submitting') AND lease_until<now()) OR (state='retry' AND attempts>=8))"
+    " AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=s.workflow_id AND w.configuration ? 'bilibili_direct_v1')"
+    " RETURNING publish_job_id,state) DELETE FROM storage_object_refs r USING expired"
+    " WHERE expired.state='failed' AND r.owner_id=expired.publish_job_id"
+    " AND r.owner_type='bilibili_subtitle' AND r.role='native_srt'";
 /* Recover across a crash between confirmed P2 and the next subtitle tick.
  * Keep P1 ACKs and reacquire both live pins before exposing the new track. */
 static const char reopen_sql[]=

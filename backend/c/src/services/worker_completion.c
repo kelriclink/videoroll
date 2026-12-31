@@ -201,25 +201,22 @@ static bool completion_key_matches(const char *task_id, const char *execution_id
         strcmp(legacy, key) == 0;
 }
 
-static bool completion_file_info(const char *root, const char *key,
-                                 uint64_t *size, char sha256[65],
-                                 bool hash_file) {
+/* Reopen through the safe storage walker: fstat on the hashed descriptor
+ * alone cannot detect a concurrent rename over the registered key. */
+bool vr_receipt_asset_unchanged(const char *root, const vr_receipt_asset *asset) {
     vr_error error;
-    uint64_t opened_size = 0U;
-    int descriptor;
-    if (root == NULL || key == NULL || size == NULL) return false;
-    descriptor = vr_storage_open_file(root, key, &opened_size, &error);
-    if (descriptor < 0) return false;
-    (void)close(descriptor);
-    if (opened_size == 0U || opened_size > (uint64_t)INT64_MAX) return false;
-    if (hash_file) {
-        uint64_t hashed_size = 0U;
-        if (sha256 == NULL ||
-            !vr_storage_file_sha256(root, key, sha256, &hashed_size, &error) ||
-            hashed_size != opened_size) return false;
-    }
-    *size = opened_size;
-    return true;
+    uint64_t size;
+    struct stat now;
+    const struct stat *before = &asset->identity;
+    int fd = vr_storage_open_file(root, asset->key, &size, &error);
+    if (fd < 0) return false;
+    bool okay = fstat(fd, &now) == 0 && size == asset->size &&
+        now.st_dev == before->st_dev && now.st_ino == before->st_ino &&
+        now.st_size == before->st_size &&
+        now.st_mtim.tv_sec == before->st_mtim.tv_sec && now.st_mtim.tv_nsec == before->st_mtim.tv_nsec &&
+        now.st_ctim.tv_sec == before->st_ctim.tv_sec && now.st_ctim.tv_nsec == before->st_ctim.tv_nsec;
+    (void)close(fd);
+    return okay;
 }
 
 static bool completion_receipt_json(vr_db_pool *database,
@@ -353,36 +350,41 @@ done:
     return okay;
 }
 
-bool vr_render_read_output_asset(vr_db_pool *database,
-                                 const vr_render_receipt *receipt,
-                                 bool require_digest, vr_render_asset *asset) {
+bool vr_artifact_verify_for_settlement(vr_db_pool *database, const char *root,
+                                       const vr_render_receipt *receipt,
+                                       const char *noop_key, bool registering,
+                                       vr_receipt_asset *asset) {
+    /* A first noop promotes the registered raw input. All committed outputs,
+     * including noop replays, must also have a live workflow pin. */
     static const char query[] =
-        "SELECT task_id::text,kind::text,storage_key,sha256,size_bytes::text"
-        " FROM assets WHERE id=$1::uuid";
+        "SELECT a.storage_key,a.sha256,a.size_bytes::text FROM assets a"
+        " WHERE a.task_id=$1::uuid AND a.kind::text=$2"
+        " AND (($3::uuid IS NOT NULL AND a.id=$3::uuid) OR ($3::uuid IS NULL AND a.storage_key=$4))"
+        " AND ($2='video_raw' OR EXISTS(SELECT 1 FROM storage_objects o"
+        " JOIN storage_object_refs r ON r.storage_key=o.storage_key"
+        " WHERE o.storage_key=a.storage_key AND o.state='live' AND o.checksum_sha256=a.sha256"
+        " AND o.size_bytes=a.size_bytes AND r.owner_type='workflow' AND r.owner_id=$5::uuid AND r.role=$2))";
     vr_db_result *result = NULL;
     vr_error error;
     bool is_null = false;
     bool okay = false;
     char size_text[32];
-    const char *kind = strcmp(receipt->mode, "dub_burn_in") == 0 ? "video_dubbed" : "video_final";
-    if (receipt->asset_id == NULL) return false;
-    if (!vr_db_query_params(database, query, 1,
-                            (const char *const[]){receipt->asset_id}, &result, &error) ||
-        vr_db_result_rows(result) != 1U) goto done;
-    const char *owner = vr_db_result_value(result, 0U, 0U, NULL);
-    const char *saved_kind = vr_db_result_value(result, 0U, 1U, NULL);
-    if (owner == NULL || strcmp(owner, receipt->task_id) != 0 || saved_kind == NULL ||
-        strcmp(saved_kind, kind) != 0 ||
-        !completion_cell_copy(result, 0U, 2U, asset->key, sizeof(asset->key),
-                              false, &is_null) ||
-        !completion_key_matches(receipt->task_id, receipt->id,
-                                receipt->mode, asset->key)) goto done;
-    if (require_digest) {
+    bool noop = strcmp(receipt->mode, "noop") == 0;
+    const char *kind = noop && registering ? "video_raw" :
+        (strcmp(receipt->mode, "dub_burn_in") == 0 ? "video_dubbed" : "video_final");
+    if (noop != (noop_key != NULL) || noop != (receipt->asset_id == NULL)) return false;
+    if (!vr_db_query_params(database, query, 5, (const char *const[]){receipt->task_id,
+            kind, receipt->asset_id, noop_key, receipt->workflow_id}, &result, &error) ||
+        vr_db_result_rows(result) != 1U ||
+        !completion_cell_copy(result, 0U, 0U, asset->key, sizeof(asset->key), false, &is_null) ||
+        (!noop && !completion_key_matches(receipt->task_id, receipt->id,
+                                           receipt->mode, asset->key))) goto done;
+    {
         char *end = NULL;
         unsigned long long parsed;
-        if (!completion_cell_copy(result, 0U, 3U, asset->sha256, sizeof(asset->sha256),
+        if (!completion_cell_copy(result, 0U, 1U, asset->sha256, sizeof(asset->sha256),
                                   false, &is_null) || strlen(asset->sha256) != 64U ||
-            !completion_cell_copy(result, 0U, 4U, size_text, sizeof(size_text),
+            !completion_cell_copy(result, 0U, 2U, size_text, sizeof(size_text),
                                   false, &is_null)) goto done;
         errno = 0;
         parsed = strtoull(size_text, &end, 10);
@@ -393,6 +395,15 @@ bool vr_render_read_output_asset(vr_db_pool *database,
     okay = true;
 done:
     vr_db_result_free(result);
+    if (!okay) return false;
+    uint64_t size;
+    char sha[65];
+    int fd = vr_storage_open_file(root, asset->key, &size, &error);
+    if (fd < 0) return false;
+    okay = size == asset->size && fstat(fd, &asset->identity) == 0 &&
+        vr_storage_fd_sha256(fd, sha, &size, &error) && size == asset->size &&
+        strcmp(sha, asset->sha256) == 0 && vr_receipt_asset_unchanged(root, asset);
+    (void)close(fd);
     return okay;
 }
 
@@ -431,7 +442,8 @@ static bool completion_p2_settlement(vr_db_transaction *transaction,
                               storage_key, asset_id, result_json}, true);
 }
 
-static bool completion_settle_external(vr_db_pool *database,
+static bool completion_settle_external(vr_db_pool *database, const char *root,
+                                       const vr_receipt_asset *verified,
                                        const char *job_id,
                                        const char *ticket,
                                        const char *result_json,
@@ -448,6 +460,20 @@ static bool completion_settle_external(vr_db_pool *database,
     static const char job_lock_sql[] =
         "SELECT status,external_ticket,COALESCE(result_json=$2::jsonb,false)::text"
         " FROM operation_inbox WHERE id=$1::uuid AND runtime_engine='rust-v2' FOR UPDATE";
+    /* Rebind the hashed bytes to the locked parent. The upload or its pin
+     * may have been replaced while SHA-256 ran outside the transaction. */
+    static const char evidence_sql[] =
+        "SELECT e.id FROM render_executions e JOIN assets a ON a.task_id=e.task_id"
+        " AND (a.id=e.uploaded_asset_id OR (e.mode='noop' AND e.uploaded_asset_id IS NULL))"
+        " JOIN storage_objects o ON o.storage_key=a.storage_key AND o.state='live'"
+        " JOIN storage_object_refs r ON r.storage_key=a.storage_key AND r.owner_type='workflow'"
+        " AND r.owner_id=e.workflow_id AND r.role=a.kind::text"
+        " WHERE e.id=$1::uuid AND e.task_id=$2::uuid AND e.workflow_id=$3::uuid AND e.job_id=$4::uuid"
+        " AND e.state='completed' AND e.runtime_engine='rust-v2' AND a.storage_key=$5"
+        " AND a.sha256=$6 AND a.size_bytes=$7::bigint AND o.checksum_sha256=$6 AND o.size_bytes=$7::bigint"
+        " AND a.kind::text=CASE WHEN e.mode='dub_burn_in' THEN 'video_dubbed' ELSE 'video_final' END"
+        " AND e.mode=$8::jsonb->>'mode' AND e.uploaded_asset_id IS NOT DISTINCT FROM ($8::jsonb->>'asset_id')::uuid"
+        " FOR UPDATE OF e FOR SHARE OF a,o,r";
     static const char p2_pending_sql[] =
         "SELECT EXISTS(SELECT 1 FROM render_executions WHERE job_id=$1::uuid"
         " AND runtime_engine='rust-v2' AND mode='dub_burn_in')";
@@ -570,10 +596,18 @@ static bool completion_settle_external(vr_db_pool *database,
     }
     vr_db_result_free(result);
     result = NULL;
-    if (strcmp(old_ticket, ticket) != 0) {
+    char size_text[32];
+    (void)snprintf(size_text, sizeof(size_text), "%llu", (unsigned long long)verified->size);
+    if (!vr_db_transaction_query(transaction, evidence_sql, 8, (const char *const[]){
+            ticket, task_id, workflow_id, job_id, verified->key, verified->sha256,
+            size_text, result_json}, &result, &error)) goto done;
+    if (strcmp(old_ticket, ticket) != 0 || vr_db_result_rows(result) != 1U ||
+        !vr_receipt_asset_unchanged(root, verified)) {
         code = 409;
         goto done;
     }
+    vr_db_result_free(result);
+    result = NULL;
     if (strcmp(job_state, "succeeded") == 0) {
         if (strcmp(result_matches, "true") != 0) {
             code = 409;
@@ -762,59 +796,25 @@ done:
     return okay;
 }
 
-static bool completion_noop_asset_exists(vr_db_pool *database,
-                                         const char *task_id,
-                                         const char *key, bool *exists) {
-    static const char query[] =
-        "SELECT EXISTS(SELECT 1 FROM assets WHERE task_id=$1::uuid"
-        " AND storage_key=$2 AND kind::text='video_final')";
-    vr_db_result *result = NULL;
-    vr_error error;
-    const char *raw;
-    bool okay = false;
-    if (!vr_db_query_params(database, query, 2,
-            (const char *const[]){task_id, key}, &result, &error) ||
-        vr_db_result_rows(result) != 1U) goto done;
-    raw = vr_db_result_value(result, 0U, 0U, NULL);
-    if (raw == NULL) goto done;
-    *exists = strcmp(raw, "t") == 0 || strcmp(raw, "true") == 0;
-    okay = true;
-done:
-    vr_db_result_free(result);
-    return okay;
-}
-
 int vr_render_replay_completed(vr_db_pool *database, const char *storage_root,
                                const vr_render_receipt *receipt) {
     const bool noop = strcmp(receipt->mode, "noop") == 0;
-    const bool p2 = strcmp(receipt->mode, "dub_burn_in") == 0;
     const char *asset_id = noop ? NULL : receipt->asset_id;
     const char *key;
     char *input_key = NULL;
     size_t input_key_length = 0U;
-    vr_render_asset asset;
-    uint64_t file_size;
-    char file_sha[65];
-    bool owned;
+    vr_receipt_asset asset;
     vr_json_document *saved = NULL;
     char *expected = NULL;
     size_t expected_length = 0U;
     vr_error error;
     int status = 409;
 
-    if (noop) {
-        if (!completion_spec_input_key(receipt->render_spec, &input_key,
-                                       &input_key_length) ||
-            !completion_noop_asset_exists(database, receipt->task_id, input_key,
-                                          &owned) || !owned) goto done;
-        key = input_key;
-    } else {
-        if (!vr_render_read_output_asset(database, receipt, p2, &asset)) goto done;
-        key = asset.key;
-    }
-    if (!completion_file_info(storage_root, key, &file_size, file_sha, p2) ||
-        (p2 && (file_size != asset.size || strcmp(file_sha, asset.sha256) != 0)))
-        goto done;
+    if (noop && !completion_spec_input_key(receipt->render_spec, &input_key,
+                                           &input_key_length)) goto done;
+    if (!vr_artifact_verify_for_settlement(database, storage_root, receipt, input_key,
+                                           false, &asset)) goto done;
+    key = asset.key;
 
     status = 500;
     if (receipt->output_json == NULL ||
@@ -828,7 +828,7 @@ int vr_render_replay_completed(vr_db_pool *database, const char *storage_root,
         status = 409;
         goto done;
     }
-    (void)completion_settle_external(database, receipt->job_id, receipt->id,
+    (void)completion_settle_external(database, storage_root, &asset, receipt->job_id, receipt->id,
                                      expected, expected_length, &status);
 done:
     vr_json_document_free(saved);
@@ -945,11 +945,8 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
     size_t receipt_length = 0U;
     char *input_key = NULL;
     size_t input_key_length = 0U;
-    char output_key[2048];
-    vr_render_asset asset;
-    char file_sha[65];
+    vr_receipt_asset asset;
     char size_text[32];
-    uint64_t file_size = 0U;
     bool noop = false;
     bool retired = false;
     bool settled = false;
@@ -1069,39 +1066,14 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
         status = 409;
         goto done;
     }
-    if (noop) {
-        if (!completion_spec_input_key(render_spec, &input_key, &input_key_length) ||
-            input_key_length >= sizeof(output_key)) {
-            status = 409;
-            goto done;
-        }
-        memcpy(output_key, input_key, input_key_length + 1U);
-    } else {
-        if (!vr_render_read_output_asset(database, &receipt,
-                                         strcmp(mode, "dub_burn_in") == 0, &asset)) {
-            status = 409;
-            goto done;
-        }
-        memcpy(output_key, asset.key, strlen(asset.key) + 1U);
-    }
-    if (strcmp(mode, "dub_burn_in") == 0) {
-        if (!completion_file_info(storage_root, output_key, &file_size,
-                                  file_sha, true) ||
-            strcmp(file_sha, asset.sha256) != 0 || file_size != asset.size) {
-            status = 409;
-            goto done;
-        }
-    } else if (noop) {
-        if (!completion_file_info(storage_root, output_key, &file_size,
-                                  file_sha, true)) {
-            status = 409;
-            goto done;
-        }
-    } else if (!completion_file_info(storage_root, output_key, &file_size,
-                                     NULL, false)) {
+    if ((noop && !completion_spec_input_key(render_spec, &input_key, &input_key_length)) ||
+        !vr_artifact_verify_for_settlement(database, storage_root, &receipt, input_key,
+                                           true, &asset)) {
         status = 409;
         goto done;
     }
+    const char *output_key = asset.key;
+    const char *file_sha = asset.sha256;
     if (!completion_receipt_json(database, execution_id,
             noop ? NULL : uploaded_asset_id, output_key, mode,
             &receipt_json, &receipt_length)) {
@@ -1109,12 +1081,7 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
         goto done;
     }
     if (noop) {
-        if (file_size == 0U || file_size > (uint64_t)INT64_MAX) {
-            status = 409;
-            goto done;
-        }
-        (void)snprintf(size_text, sizeof(size_text), "%llu",
-                       (unsigned long long)file_size);
+        (void)snprintf(size_text, sizeof(size_text), "%llu", (unsigned long long)asset.size);
     }
     if (!vr_db_transaction_begin(database, &transaction, &error) ||
         !vr_db_transaction_query(transaction, task_lock_sql, 1,
@@ -1197,6 +1164,10 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
     bool current_lease_live = current_lease != NULL && strcmp(current_lease, "t") == 0;
     bool current_result_matches = stored_matches != NULL &&
         (strcmp(stored_matches, "t") == 0 || strcmp(stored_matches, "true") == 0);
+    if (!vr_receipt_asset_unchanged(storage_root, &asset)) {
+        status = 409;
+        goto done;
+    }
     if (strcmp(current_state, "completed") == 0) {
         if (!completion_fence_matches(current_fence, fence_token, fence_length) ||
             !current_result_matches) {
@@ -1266,7 +1237,7 @@ int vr_worker_execution_complete(vr_db_pool *database, const char *storage_root,
     }
     if (settled) {
         int settle_status = 500;
-        if (!completion_settle_external(database, job_id, execution_id,
+        if (!completion_settle_external(database, storage_root, &asset, job_id, execution_id,
                 receipt_json, receipt_length, &settle_status)) {
             status = settle_status;
             goto done;

@@ -154,6 +154,13 @@ def exercise(f, binary, env):
     assert status(f, delayed) == "completed|awaiting|true"
     assert f.sql(f"SELECT count(*) FROM workflow_events WHERE workflow_id='{delayed[2]}'") == "0"
     f.sql("DROP TRIGGER receipt_reject ON operation_inbox")
+    for damage in (b"x", b"x" * len(DATA)):
+        (f.root / delayed[3]).write_bytes(damage)
+        assert "render receipt recovery deferred" in tick().stderr
+        assert status(f, delayed) == "completed|awaiting|true"
+        assert f.sql(f"SELECT current_stage FROM pipeline_runs WHERE id='{delayed[2]}'") == "render"
+    (f.root / delayed[3]).write_bytes(DATA)
+    print("PASS truncated and same-size corrupt P1 refused before parent settlement", flush=True)
     start = time.monotonic()
     with resident() as p:
         wait_for(lambda: status(f, delayed) == "completed|succeeded|true", 3)

@@ -2,6 +2,7 @@
 #define VIDEO_ROLL_RENDER_RECEIPT_H
 
 #include "videoroll/db.h"
+#include <sys/stat.h>
 
 typedef struct {
     const char *id;
@@ -18,11 +19,14 @@ typedef struct {
     char key[2048];
     char sha256[65];
     uint64_t size;
-} vr_render_asset;
+    struct stat identity;
+} vr_receipt_asset;
 
-bool vr_render_read_output_asset(vr_db_pool *database,
-                                 const vr_render_receipt *receipt,
-                                 bool require_digest, vr_render_asset *asset);
+bool vr_artifact_verify_for_settlement(vr_db_pool *database, const char *root,
+                                       const vr_render_receipt *receipt,
+                                       const char *noop_key, bool registering,
+                                       vr_receipt_asset *asset);
+bool vr_receipt_asset_unchanged(const char *root, const vr_receipt_asset *asset);
 int vr_render_replay_completed(vr_db_pool *database, const char *storage_root,
                                const vr_render_receipt *receipt);
 bool vr_render_settle_failed(vr_db_pool *database, const char *job_id,
