@@ -60,7 +60,7 @@ static void print_usage(const char *program) {
     (void)printf("Usage:\n");
     (void)printf("  %s --help\n", program);
     (void)printf("  %s --version\n", program);
-    (void)printf("  %s contract-audit\n", program);
+    (void)printf("  %s contract-audit [--json] [--require-verified]\n", program);
     (void)printf("  %s contract-route METHOD PATH\n", program);
     (void)printf("  %s config-check\n", program);
     (void)printf("  %s api\n", program);
@@ -134,7 +134,7 @@ static void print_usage(const char *program) {
     (void)printf("  %s service bilibili-publisher|subtitle-service|youtube-ingest|egress-gateway|social-publisher|desktop-authorizer\n", program);
 }
 
-static int print_contract_audit(void) {
+static int print_contract_audit(bool json, bool require_verified) {
     static const char *const methods[] = {"GET", "POST", "PUT", "DELETE", "PATCH", "WEBSOCKET"};
     const size_t method_count = sizeof(methods) / sizeof(methods[0]);
     size_t method_index;
@@ -144,27 +144,37 @@ static int print_contract_audit(void) {
     size_t verified = 0U;
     size_t service_adapters = 0U;
 
-    (void)printf("legacy routes: %zu\n", vr_legacy_route_count);
     for (route_index = 0U; route_index < vr_legacy_route_count; ++route_index) {
         implemented += strcmp(vr_legacy_routes[route_index].c_migration_status, "implemented") == 0;
         partial += strcmp(vr_legacy_routes[route_index].c_migration_status, "partial") == 0;
         verified += strcmp(vr_legacy_routes[route_index].contract_status, "verified") == 0;
         service_adapters += vr_legacy_routes[route_index].service_native_adapter;
     }
-    (void)printf("  C implemented: %zu\n", implemented);
-    (void)printf("  C partial: %zu\n", partial);
-    (void)printf("  contract verified: %zu\n", verified);
-    (void)printf("  internal service allow-list: %zu\n", service_adapters);
-    for (method_index = 0U; method_index < method_count; ++method_index) {
-        size_t count = 0U;
-        for (route_index = 0U; route_index < vr_legacy_route_count; ++route_index) {
-            if (strcmp(vr_legacy_routes[route_index].method, methods[method_index]) == 0) {
-                ++count;
+    if (json) {
+        (void)printf("{\"legacy_routes\":%zu,\"implemented\":%zu,\"partial\":%zu,"
+                     "\"verified\":%zu,\"service_adapters\":%zu}\n",
+                     vr_legacy_route_count, implemented, partial, verified, service_adapters);
+    } else {
+        (void)printf("legacy routes: %zu\n", vr_legacy_route_count);
+        (void)printf("  C implemented: %zu\n", implemented);
+        (void)printf("  C partial: %zu\n", partial);
+        (void)printf("  contract verified: %zu\n", verified);
+        (void)printf("  internal service allow-list: %zu\n", service_adapters);
+        for (method_index = 0U; method_index < method_count; ++method_index) {
+            size_t count = 0U;
+            for (route_index = 0U; route_index < vr_legacy_route_count; ++route_index) {
+                if (strcmp(vr_legacy_routes[route_index].method, methods[method_index]) == 0) {
+                    ++count;
+                }
             }
+            (void)printf("  %-9s %zu\n", methods[method_index], count);
         }
-        (void)printf("  %-9s %zu\n", methods[method_index], count);
     }
-
+    if (fflush(stdout) != 0 || ferror(stdout)) return 1;
+    if (require_verified && verified == 0U) {
+        fputs("contract-audit: no verified legacy contracts; release evidence required\n", stderr);
+        return 1;
+    }
     return 0;
 }
 
@@ -1147,7 +1157,16 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(argv[1], "contract-audit") == 0) {
-        return print_contract_audit();
+        bool json = false, require_verified = false;
+        for (int i = 2; i < argc; ++i) {
+            if (!json && !strcmp(argv[i], "--json")) json = true;
+            else if (!require_verified && !strcmp(argv[i], "--require-verified")) require_verified = true;
+            else {
+                fprintf(stderr, "Usage: %s contract-audit [--json] [--require-verified]\n", argv[0]);
+                return 2;
+            }
+        }
+        return print_contract_audit(json, require_verified);
     }
     if (strcmp(argv[1], "standalone-preflight") == 0) {
         if (argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"))) {
