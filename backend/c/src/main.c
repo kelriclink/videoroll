@@ -210,7 +210,8 @@ static int run_role(const char *service_role) {
         return 0;
     }
     vr_db_pool *database = NULL;
-    if (!vr_db_pool_open(config.database_url, desktop ? 2U : 12U, 10U, &database, &error)) {
+    if (!vr_db_pool_open_recovering(config.database_url, desktop ? 2U : 12U, 10U,
+                                    &database, &error)) {
         (void)fprintf(stderr, "database error: %s\n", error.message);
         return 1;
     }

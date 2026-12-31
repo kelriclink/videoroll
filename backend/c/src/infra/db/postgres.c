@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "videoroll/db.h"
 #include "videoroll/db_recommend_read.h"
@@ -20,6 +20,9 @@
  * without DEALLOCATE round trips or eviction inside a caller's transaction. */
 #define READ_CACHE_SIZE 32U
 #define READ_SQL_LIMIT 16384U
+#define MAX_POOL_CONNECTIONS 128U
+#define RECONNECT_INTERVAL_SECONDS 1
+#define SOCKET_CHECK_INTERVAL_NS 250000000L
 
 typedef struct {
     char *sql;
@@ -39,6 +42,10 @@ struct vr_db_pool {
     vr_db_connection *connections;
     size_t connection_count;
     unsigned int acquire_timeout_seconds;
+    unsigned int waiters;
+    char *database_url;
+    pthread_t maintenance;
+    bool maintenance_started;
     bool closing;
 };
 
@@ -69,9 +76,96 @@ static bool connection_idle(PGconn *connection) {
            PQtransactionStatus(connection) == PQTRANS_IDLE;
 }
 
+/* Observe closed idle transports without SQL or reading libpq input. In
+ * particular, POLLRDHUP sees a TCP FIN even with unread PostgreSQL messages. */
+static bool idle_transport_usable(PGconn *connection) {
+    if (!connection_idle(connection)) return false;
+    struct pollfd p = {.fd = PQsocket(connection), .events = POLLRDHUP};
+    return p.fd >= 0 && !(poll(&p, 1, 0) > 0 &&
+                          (p.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)));
+}
+
+static PGconn *connect_session(const char *database_url, vr_error *error) {
+    const char *const keywords[] = {"dbname", "connect_timeout", "application_name", NULL};
+    const char *const values[] = {database_url, "10", "videoroll-c-backend", NULL};
+    PGconn *connection = PQconnectdbParams(keywords, values, 1);
+    if (connection == NULL || PQstatus(connection) != CONNECTION_OK) {
+        if (connection != NULL) PQfinish(connection);
+        if (error != NULL) vr_error_set(error, VR_ERROR_INTERNAL,
+                                       "unable to connect to PostgreSQL using DATABASE_URL");
+        return NULL;
+    }
+    if (PQsetClientEncoding(connection, "UTF8") != 0) {
+        PQfinish(connection);
+        if (error != NULL) vr_error_set(error, VR_ERROR_INTERNAL,
+                                       "unable to set PostgreSQL client encoding");
+        return NULL;
+    }
+    return connection;
+}
+
+/* A single refill worker per resident pool owns empty slots. Slow/libpq
+ * operations run outside the pool mutex; requests never initiate a dial. */
+static void *maintain_pool(void *argument) {
+    vr_db_pool *pool = argument;
+    struct timespec next_reconnect = {0};
+    (void)pthread_mutex_lock(&pool->mutex);
+    while (!pool->closing) {
+        PGconn *retired[MAX_POOL_CONNECTIONS];
+        size_t retired_count = 0U;
+        size_t vacant = pool->connection_count;
+        for (size_t i = 0; i < pool->connection_count; ++i) {
+            vr_db_connection *slot = &pool->connections[i];
+            if (slot->leased) continue;
+            if (slot->connection && !idle_transport_usable(slot->connection))
+                retired[retired_count++] = detach_connection(slot);
+            if (!slot->connection && vacant == pool->connection_count) vacant = i;
+        }
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            (void)pthread_mutex_unlock(&pool->mutex);
+            for (size_t i = 0; i < retired_count; ++i) PQfinish(retired[i]);
+            return NULL;
+        }
+        bool reconnect = vacant < pool->connection_count &&
+            (now.tv_sec > next_reconnect.tv_sec ||
+             (now.tv_sec == next_reconnect.tv_sec && now.tv_nsec >= next_reconnect.tv_nsec));
+        if (retired_count || reconnect) {
+            (void)pthread_mutex_unlock(&pool->mutex);
+            for (size_t i = 0; i < retired_count; ++i) PQfinish(retired[i]);
+            PGconn *replacement = reconnect ? connect_session(pool->database_url, NULL) : NULL;
+            if (reconnect) {
+                if (clock_gettime(CLOCK_MONOTONIC, &next_reconnect) != 0) next_reconnect = now;
+                next_reconnect.tv_sec += RECONNECT_INTERVAL_SECONDS;
+            }
+            (void)pthread_mutex_lock(&pool->mutex);
+            if (replacement && !pool->closing) {
+                pool->connections[vacant].connection = replacement;
+                (void)pthread_cond_broadcast(&pool->available);
+            } else if (replacement) {
+                (void)pthread_mutex_unlock(&pool->mutex);
+                PQfinish(replacement);
+                return NULL;
+            }
+            continue;
+        }
+        now.tv_nsec += SOCKET_CHECK_INTERVAL_NS;
+        if (now.tv_nsec >= 1000000000L) {
+            ++now.tv_sec;
+            now.tv_nsec -= 1000000000L;
+        }
+        /* Routine lease releases wake acquirers, but should not trigger an
+         * extra scan of every idle transport. Shutdown still interrupts sleep. */
+        while (!pool->closing && pthread_cond_timedwait(&pool->available, &pool->mutex, &now) == 0) {
+        }
+    }
+    (void)pthread_mutex_unlock(&pool->mutex);
+    return NULL;
+}
+
 /* Never return a failed or still-transactional connection to another request.
- * A discarded slot stays unavailable until the pool is reopened. The old
- * connection is closed outside the mutex, after it has been detached. */
+ * A discarded slot stays unavailable until replaced by a fresh session. The
+ * old connection is closed outside the mutex, after it has been detached. */
 static void release_connection_checked(vr_db_pool *pool, size_t index, bool discard) {
     PGconn *retired = NULL;
     (void)pthread_mutex_lock(&pool->mutex);
@@ -94,7 +188,7 @@ static bool acquire_connection(vr_db_pool *pool, unsigned int timeout_seconds,
     int wait_result = 0;
     size_t position;
 
-    if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to read clock for database pool");
         return false;
     }
@@ -109,7 +203,9 @@ static bool acquire_connection(vr_db_pool *pool, unsigned int timeout_seconds,
         bool any_leased = false;
         for (position = 0U; position < pool->connection_count; ++position) {
             if (!pool->connections[position].leased &&
-                connection_idle(pool->connections[position].connection)) {
+                (pool->maintenance_started
+                     ? idle_transport_usable(pool->connections[position].connection)
+                     : connection_idle(pool->connections[position].connection))) {
                 pool->connections[position].leased = true;
                 *index = position;
                 (void)pthread_mutex_unlock(&pool->mutex);
@@ -122,7 +218,10 @@ static bool acquire_connection(vr_db_pool *pool, unsigned int timeout_seconds,
             vr_error_set(error, VR_ERROR_INTERNAL, "no usable PostgreSQL connections remain");
             return false;
         }
+        ++pool->waiters;
         wait_result = pthread_cond_timedwait(&pool->available, &pool->mutex, &deadline);
+        --pool->waiters;
+        if (pool->closing) (void)pthread_cond_broadcast(&pool->available);
         if (wait_result == ETIMEDOUT) {
             break;
         }
@@ -141,21 +240,16 @@ static bool acquire_connection(vr_db_pool *pool, unsigned int timeout_seconds,
     return false;
 }
 
-bool vr_db_pool_open(const char *database_url, size_t connection_count,
-                     unsigned int acquire_timeout_seconds,
-                     vr_db_pool **pool, vr_error *error) {
-    static const char *const keywords[] = {
-        "dbname", "connect_timeout", "application_name", NULL
-    };
-    static const char *const values[] = {
-        NULL, "10", "videoroll-c-backend", NULL
-    };
+static bool pool_open(const char *database_url, size_t connection_count,
+                      unsigned int acquire_timeout_seconds, bool recover,
+                      vr_db_pool **pool, vr_error *error) {
     vr_db_pool *created;
     size_t index;
     int init_result;
+    pthread_condattr_t cond_attr;
 
     if (pool == NULL || database_url == NULL || database_url[0] == '\0' ||
-        connection_count == 0U || connection_count > 128U || acquire_timeout_seconds == 0U) {
+        connection_count == 0U || connection_count > MAX_POOL_CONNECTIONS || acquire_timeout_seconds == 0U) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid PostgreSQL pool settings");
         return false;
     }
@@ -181,7 +275,12 @@ bool vr_db_pool_open(const char *database_url, size_t connection_count,
         vr_error_set(error, VR_ERROR_INTERNAL, "unable to initialize PostgreSQL pool mutex");
         return false;
     }
-    init_result = pthread_cond_init(&created->available, NULL);
+    init_result = pthread_condattr_init(&cond_attr);
+    if (init_result == 0) {
+        init_result = pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC);
+        if (init_result == 0) init_result = pthread_cond_init(&created->available, &cond_attr);
+        (void)pthread_condattr_destroy(&cond_attr);
+    }
     if (init_result != 0) {
         (void)pthread_mutex_destroy(&created->mutex);
         free(created->connections);
@@ -191,32 +290,61 @@ bool vr_db_pool_open(const char *database_url, size_t connection_count,
     }
 
     for (index = 0U; index < connection_count; ++index) {
-        const char *connection_values[] = {
-            database_url, values[1], values[2], NULL
-        };
-        PGconn *connection = PQconnectdbParams(keywords, connection_values, 1);
-        if (connection == NULL || PQstatus(connection) != CONNECTION_OK) {
-            if (connection != NULL) {
-                PQfinish(connection);
-            }
-            created->connection_count = index;
+        PGconn *connection = connect_session(database_url, error);
+        if (connection == NULL) {
             vr_db_pool_close(created);
-            vr_error_set(error, VR_ERROR_INTERNAL,
-                         "unable to connect to PostgreSQL using DATABASE_URL");
-            return false;
-        }
-        if (PQsetClientEncoding(connection, "UTF8") != 0) {
-            PQfinish(connection);
-            created->connection_count = index;
-            vr_db_pool_close(created);
-            vr_error_set(error, VR_ERROR_INTERNAL, "unable to set PostgreSQL client encoding");
             return false;
         }
         created->connections[index].connection = connection;
     }
 
+    if (recover) {
+        created->database_url = strdup(database_url);
+        if (!created->database_url) {
+            vr_db_pool_close(created);
+            vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to retain PostgreSQL pool settings");
+            return false;
+        }
+        if (pthread_create(&created->maintenance, NULL, maintain_pool, created) != 0) {
+            vr_db_pool_close(created);
+            vr_error_set(error, VR_ERROR_INTERNAL, "unable to start PostgreSQL pool maintenance");
+            return false;
+        }
+        created->maintenance_started = true;
+    }
     *pool = created;
     return true;
+}
+
+bool vr_db_pool_open(const char *database_url, size_t connection_count,
+                     unsigned int acquire_timeout_seconds, vr_db_pool **pool, vr_error *error) {
+    return pool_open(database_url, connection_count, acquire_timeout_seconds, false, pool, error);
+}
+
+bool vr_db_pool_open_recovering(const char *database_url, size_t connection_count,
+                                unsigned int acquire_timeout_seconds, vr_db_pool **pool,
+                                vr_error *error) {
+    return pool_open(database_url, connection_count, acquire_timeout_seconds, true, pool, error);
+}
+
+vr_db_pool_status vr_db_pool_snapshot(vr_db_pool *pool) {
+    vr_db_pool_status status = {0};
+    if (!pool) return status;
+    (void)pthread_mutex_lock(&pool->mutex);
+    status.capacity = pool->connection_count;
+    if (!pool->closing) {
+        for (size_t i = 0; i < pool->connection_count; ++i) {
+            vr_db_connection *slot = &pool->connections[i];
+            if (slot->leased) {
+                ++status.connected;
+            } else if (idle_transport_usable(slot->connection)) {
+                ++status.connected;
+                ++status.available;
+            }
+        }
+    }
+    (void)pthread_mutex_unlock(&pool->mutex);
+    return status;
 }
 
 bool vr_db_pool_single_short_acquire(const vr_db_pool *pool,unsigned int max_seconds) {
@@ -237,12 +365,13 @@ void vr_db_pool_close(vr_db_pool *pool) {
         for (index = 0U; index < pool->connection_count; ++index) {
             any_leased = any_leased || pool->connections[index].leased;
         }
-        if (!any_leased) {
+        if (!any_leased && pool->waiters == 0U) {
             break;
         }
         (void)pthread_cond_wait(&pool->available, &pool->mutex);
     }
     (void)pthread_mutex_unlock(&pool->mutex);
+    if (pool->maintenance_started) (void)pthread_join(pool->maintenance, NULL);
     for (index = 0U; index < pool->connection_count; ++index) {
         if (pool->connections[index].connection != NULL) {
             PQfinish(detach_connection(&pool->connections[index]));
@@ -250,6 +379,7 @@ void vr_db_pool_close(vr_db_pool *pool) {
     }
     (void)pthread_cond_destroy(&pool->available);
     (void)pthread_mutex_destroy(&pool->mutex);
+    free(pool->database_url);
     free(pool->connections);
     free(pool);
 }

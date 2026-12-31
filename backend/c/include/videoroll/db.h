@@ -20,6 +20,17 @@ typedef enum {
 bool vr_db_pool_open(const char *database_url, size_t connection_count,
                      unsigned int acquire_timeout_seconds,
                      vr_db_pool **pool, vr_error *error);
+/* Like open, but replaces retired connections in the background for resident HTTP. */
+bool vr_db_pool_open_recovering(const char *database_url, size_t connection_count,
+                                unsigned int acquire_timeout_seconds,
+                                vr_db_pool **pool, vr_error *error);
+typedef struct {
+    size_t capacity;
+    size_t connected; /* Includes leased sessions; their state is not inspected. */
+    size_t available; /* Idle, leasable sessions. */
+} vr_db_pool_status;
+/* Local snapshot only; neither performs SQL nor waits to acquire a lease. */
+vr_db_pool_status vr_db_pool_snapshot(vr_db_pool *pool);
 /* Private startup-owned bounded-admission pool shape; immutable fields. */
 bool vr_db_pool_single_short_acquire(const vr_db_pool *,unsigned int max_seconds);
 void vr_db_pool_close(vr_db_pool *pool);
