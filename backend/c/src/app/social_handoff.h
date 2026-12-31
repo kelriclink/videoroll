@@ -9,8 +9,7 @@
  * post_once receives borrowed path/body and a caller-owned reply buffer; it
  * must not retain pointers, redirect, proxy, retry or invoke other resources.
  * Return an HTTP status and exact raw byte count, or zero on any uncertainty.
- * Only a validated 2xx receipt may establish failure, success or acceptance.
- * No real publish adapter is bound in this build. */
+ * Only a validated 2xx receipt may establish failure, success or acceptance. */
 typedef unsigned (*vr_social_post_once)(void *context, const char *path,
     const char *body, size_t length, char *reply, size_t capacity, size_t *written);
 
@@ -25,5 +24,6 @@ typedef enum {
 
 vr_social_handoff_result vr_social_handoff_tick(vr_db_pool *pool, const vr_config *config,
     vr_social_post_once post_once, void *context);
+bool vr_social_handoff_configured(const vr_config *config);
 
 #endif

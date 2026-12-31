@@ -18,6 +18,9 @@
 #include "videoroll/publish_timeout.h"
 #include "videoroll/render_recovery.h"
 #include "videoroll/social_publish_reconcile.h"
+#include "videoroll/sau_check_worker.h"
+#include "videoroll/social_accounts.h"
+#include "app/social_handoff.h"
 #include "videoroll/storage_integrity.h"
 #include "videoroll/storage_retention.h"
 #include "videoroll/terminal_cleanup_scan.h"
@@ -944,7 +947,7 @@ static int publish_timeout(bool resident) {
 }
 
 #ifdef VR_HAVE_BACKEND_LIBRARIES
-static int social_reconcile_tick(vr_db_pool *pool, bool resident) {
+static int social_reconcile_tick(vr_db_pool *pool, vr_config *config, bool resident) {
     /* Each CLI pass owns a fresh single-connection pool. */
     vr_db_result *limits = NULL;
     vr_error error = {0};
@@ -956,7 +959,22 @@ static int social_reconcile_tick(vr_db_pool *pool, bool resident) {
         (void)fprintf(stderr, "social reconciliation timeouts: %s\n", error.message);
         return 1;
     }
-    return vr_social_reconcile_tick(pool, resident ? &maintenance_stopping : NULL);
+    int status = vr_social_reconcile_tick(pool, resident ? &maintenance_stopping : NULL);
+    const char *handoff = getenv("VIDEOROLL_C_SAU_HANDOFF");
+    if (!status && (!resident || !maintenance_stopping) && handoff && !strcmp(handoff,"true")) {
+        vr_social_handoff_result result = vr_social_handoff_tick(pool, config,
+            vr_social_publish_post_once, config);
+        if (result == VR_HANDOFF_UNRESOLVED || result == VR_HANDOFF_STALE) {
+            (void)fprintf(stderr,"SAU handoff outcome unresolved; verify before retry\n");
+            return 1;
+        }
+    }
+    return status;
+}
+
+static void social_reconcile_resident(vr_db_pool *pool, const vr_config *config, void *context) {
+    (void)config;
+    (void)social_reconcile_tick(pool, context, true);
 }
 #endif
 
@@ -973,12 +991,18 @@ static int social_reconcile(bool resident) {
         (void)fprintf(stderr, "social reconciliation requires VIDEOROLL_V2_ENABLE_SAU_PUBLISH=true\n");
         return 2;
     }
-    if (resident) return run_maintenance_worker(&config, "social reconciliation", 15, social_reconcile_tick);
+    const char *handoff = getenv("VIDEOROLL_C_SAU_HANDOFF");
+    if (handoff && !strcmp(handoff,"true") && !vr_social_handoff_configured(&config)) {
+        (void)fprintf(stderr,"SAU handoff requires an authenticated loopback sidecar and identical shared media roots\n");
+        return 2;
+    }
+    if (resident) return run_resident_worker(&config,"social reconciliation",15,1U,
+        NULL,social_reconcile_resident,&config,NULL);
     if (!vr_db_pool_open(config.database_url, 1U, 10U, &pool, &error)) {
         (void)fprintf(stderr, "social reconciliation setup: %s\n", error.message);
         return 1;
     }
-    int status = social_reconcile_tick(pool, false);
+    int status = social_reconcile_tick(pool, &config, false);
     vr_db_pool_close(pool);
     return status;
 #else
@@ -1331,6 +1355,11 @@ int main(int argc, char **argv) {
     if (argc == 2 && (!strcmp(argv[1], "social-reconcile-worker") || !strcmp(argv[1], "social-reconcile-tick"))) {
         return social_reconcile(!strcmp(argv[1], "social-reconcile-worker"));
     }
+#ifdef VR_HAVE_BACKEND_LIBRARIES
+    if (argc == 2 && (!strcmp(argv[1], "sau-check-worker") || !strcmp(argv[1], "sau-check-tick"))) {
+        return vr_sau_check_worker_main(!strcmp(argv[1], "sau-check-worker"));
+    }
+#endif
     if (argc == 2 && (!strcmp(argv[1], "source-tick") || !strcmp(argv[1], "youtube-subscription-worker"))) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
         return vr_youtube_subscription_worker_main(!strcmp(argv[1], "source-tick"));

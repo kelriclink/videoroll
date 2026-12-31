@@ -29,4 +29,8 @@ unsigned int vr_social_account_delete(const vr_config *config,const char *accoun
                                       const atomic_bool *cancelled,char **body);
 /* Fixed SAU health GET; caller owns body, not orchestrator readiness. */
 unsigned int vr_social_health_get(const vr_config *config, const atomic_bool *cancelled, char **body);
+/* Single local POST. No redirect, proxy or application retry. Returns the raw
+ * success status and exact bytes, or zero on uncertain delivery. */
+unsigned vr_social_publish_post_once(void *config, const char *path,
+    const char *body, size_t length, char *reply, size_t capacity, size_t *written);
 #endif

@@ -92,7 +92,7 @@ static const char finish_sql[] =
 
 static bool same(const char *a, const char *b) { return a && b && !strcmp(a,b); }
 
-static bool configured(const vr_config *cfg) {
+bool vr_social_handoff_configured(const vr_config *cfg) {
     vr_error error = {0};
     if (!cfg || !cfg->social_publish_allowed || !same(getenv("VIDEOROLL_C_SAU_HANDOFF"),"true") ||
         !same(cfg->social_publisher_url,"http://127.0.0.1:18087") ||
@@ -288,7 +288,7 @@ static vr_social_handoff_result finish(vr_db_pool *pool, const char *intent, con
 
 vr_social_handoff_result vr_social_handoff_tick(vr_db_pool *pool, const vr_config *cfg,
     vr_social_post_once post_once, void *context) {
-    if (!pool || !post_once || !configured(cfg)) return VR_HANDOFF_HELD;
+    if (!pool || !post_once || !vr_social_handoff_configured(cfg)) return VR_HANDOFF_HELD;
     vr_social_handoff_result result=VR_HANDOFF_HELD;
     vr_db_transaction *tx=NULL;
     vr_db_result *row=NULL,*claim=NULL,*lock=NULL;
@@ -327,7 +327,7 @@ vr_social_handoff_result vr_social_handoff_tick(vr_db_pool *pool, const vr_confi
     if (!same(vr_db_result_value(lock,0,0,NULL),"t")) { result=VR_HANDOFF_IDLE; goto done; }
     if (!vr_db_transaction_query(tx,claim_sql,1,&intent,&claim,&error) || vr_db_result_rows(claim)!=1) goto done;
     const char *version=vr_db_result_value(claim,0,0,NULL);
-    if (!version || !configured(cfg) || !current_file(cfg->storage_root,&video,&error) ||
+    if (!version || !vr_social_handoff_configured(cfg) || !current_file(cfg->storage_root,&video,&error) ||
         !current_file(cfg->storage_root,&cover,&error)) goto done;
 
     /* A failed or lost COMMIT acknowledgement never authorizes a send.

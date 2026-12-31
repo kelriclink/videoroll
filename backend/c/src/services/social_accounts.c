@@ -27,7 +27,8 @@ typedef struct {
 
 typedef enum {
     SAU_ACCOUNTS_GET, SAU_HEALTH_GET, SAU_SESSION_GET,
-    SAU_SESSION_DELETE, SAU_ACCOUNT_DELETE, SAU_ACCOUNT_IMPORT, SAU_ACCOUNT_CHECK, SAU_LOGIN_START
+    SAU_SESSION_DELETE, SAU_ACCOUNT_DELETE, SAU_ACCOUNT_IMPORT, SAU_ACCOUNT_CHECK, SAU_LOGIN_START,
+    SAU_PUBLISH
 } sau_resource;
 
 /* Fixed method/resource pairs only. No caller-supplied URL path or verb. */
@@ -113,6 +114,7 @@ static unsigned int sau_url(const char *base, const char *platform,
     }
     if(kind==SAU_ACCOUNT_IMPORT)(void)snprintf(resource,sizeof(resource),"/accounts/%s",platform);
     if(kind==SAU_LOGIN_START)(void)snprintf(resource,sizeof(resource),"/login-sessions/%s",platform);
+    if(kind==SAU_PUBLISH)(void)snprintf(resource,sizeof(resource),"/sau/%s/publish",platform);
     if (curl_url_set(url, CURLUPART_PATH, resource, 0U) != CURLUE_OK) {
         status = 500U;
         goto done;
@@ -255,7 +257,13 @@ static curl_socket_t account_loopback_socket(void *opaque,curlsocktype purpose,
     return socket(address->family,address->socktype|SOCK_CLOEXEC,address->protocol);
 }
 
-typedef struct {const char *name;const unsigned char *state;size_t length,offset;} import_payload;
+typedef struct {
+    const char *name;
+    const unsigned char *state;
+    size_t length,offset;
+    char *raw_reply;
+    size_t reply_capacity,reply_length;
+} import_payload;
 static size_t import_read(char *data,size_t size,size_t count,void *opaque){
     import_payload *p=opaque;
     if(size&&count>SIZE_MAX/size)return CURL_READFUNC_ABORT;
@@ -286,10 +294,11 @@ static unsigned int social_request(const vr_config *config, const char *platform
     if(kind==SAU_LOGIN_START)
         return error_response(409U,"conflict: ","SAU login start transport not qualified",body);
 #endif
-    if ((platform && kind!=SAU_ACCOUNTS_GET && kind!=SAU_ACCOUNT_IMPORT && kind!=SAU_LOGIN_START) || (resource_id && !sau_uuid_resource(kind)) ||
+    const bool json_post=kind==SAU_LOGIN_START||kind==SAU_PUBLISH;
+    if ((platform && kind!=SAU_ACCOUNTS_GET && kind!=SAU_ACCOUNT_IMPORT && !json_post) || (resource_id && !sau_uuid_resource(kind)) ||
         (sau_uuid_resource(kind) && !resource_id) ||
-        ((kind==SAU_ACCOUNT_IMPORT||kind==SAU_LOGIN_START) && (!platform||!upload)) ||
-        (kind!=SAU_ACCOUNT_IMPORT&&kind!=SAU_LOGIN_START&&upload))
+        ((kind==SAU_ACCOUNT_IMPORT||json_post) && (!platform||!upload)) ||
+        (kind!=SAU_ACCOUNT_IMPORT&&!json_post&&upload))
         return error_response(400U, "invalid input: ", "invalid SAU resource path", body);
     if (platform != NULL && strcmp(platform, "douyin") && strcmp(platform, "xiaohongshu") &&
         strcmp(platform, "kuaishou"))
@@ -321,7 +330,7 @@ static unsigned int social_request(const vr_config *config, const char *platform
         curl_easy_setopt(client, CURLOPT_PROXY, "") != CURLE_OK) goto done;
     /* For the account-write resources only, pin localhost to loopback
      * and verify the actual dial address/port before creating a socket. */
-    if (kind==SAU_ACCOUNT_DELETE||kind==SAU_ACCOUNT_IMPORT||kind==SAU_ACCOUNT_CHECK||kind==SAU_LOGIN_START) {
+    if (kind==SAU_ACCOUNT_DELETE||kind==SAU_ACCOUNT_IMPORT||kind==SAU_ACCOUNT_CHECK||json_post) {
         char *scheme=NULL,*host=NULL,*port=NULL;
         bool safe=curl_url_get(url,CURLUPART_SCHEME,&scheme,0U)==CURLUE_OK;
         if(safe && !strcasecmp(scheme,"http")) {
@@ -354,7 +363,7 @@ static unsigned int social_request(const vr_config *config, const char *platform
        (curl_easy_setopt(client,CURLOPT_POST,1L)!=CURLE_OK||
         curl_easy_setopt(client,CURLOPT_POSTFIELDS,"")!=CURLE_OK||
         curl_easy_setopt(client,CURLOPT_POSTFIELDSIZE,0L)!=CURLE_OK))goto done;
-    if(kind==SAU_LOGIN_START){
+    if(json_post){
         struct curl_slist *next=curl_slist_append(headers,"Content-Type: application/json");
         if(!next)goto done;headers=next;
         if(curl_easy_setopt(client,CURLOPT_HTTPHEADER,headers)!=CURLE_OK||
@@ -362,6 +371,9 @@ static unsigned int social_request(const vr_config *config, const char *platform
            curl_easy_setopt(client,CURLOPT_POSTFIELDS,(const char*)upload->state)!=CURLE_OK||
            curl_easy_setopt(client,CURLOPT_POSTFIELDSIZE_LARGE,(curl_off_t)upload->length)!=CURLE_OK)goto done;
     }
+    if(kind==SAU_PUBLISH &&
+        (curl_easy_setopt(client,CURLOPT_HTTP_VERSION,(long)CURL_HTTP_VERSION_1_1)!=CURLE_OK ||
+         curl_easy_setopt(client,CURLOPT_FRESH_CONNECT,1L)!=CURLE_OK))goto done;
     if(kind==SAU_ACCOUNT_IMPORT){
         /* Borrow the bounded storage_state bytes for this single transfer;
          * no filesystem materialization, no retry or rewind callback. */
@@ -379,6 +391,14 @@ static unsigned int social_request(const vr_config *config, const char *platform
     long status = 0;
     if (curl_easy_perform(client) != CURLE_OK ||
         curl_easy_getinfo(client, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK) goto done;
+    if(kind==SAU_PUBLISH){
+        if(status>=200L&&status<300L&&reply.length<=upload->reply_capacity){
+            memcpy(upload->raw_reply,reply.bytes,reply.length);
+            upload->reply_length=reply.length;
+            result=(unsigned)status;
+        }
+        goto done;
+    }
     /* Native Rust login starts with Json<Value> status 200 only. Another
      * success-class response might have admitted work but cannot prove the
      * expected receipt. Never forward it as a known admission or replay. */
@@ -399,6 +419,26 @@ done:
     if (result == 502U && *body == NULL)
         result = error_response(502U, "", "upstream temporarily unavailable", body);
     return result;
+}
+
+unsigned vr_social_publish_post_once(void *context,const char *path,const char *body,
+    size_t length,char *reply,size_t capacity,size_t *written) {
+    const vr_config *cfg=context;
+    if(!written)return 0;
+    *written=0;
+    if(!cfg||!cfg->social_publisher_url||strcmp(cfg->social_publisher_url,"http://127.0.0.1:18087")||
+       !path||!body||!length||length>128U*1024U||!reply||!capacity)return 0;
+    const char *platform=!strcmp(path,"/sau/douyin/publish")?"douyin":
+        !strcmp(path,"/sau/kuaishou/publish")?"kuaishou":
+        !strcmp(path,"/sau/xiaohongshu/publish")?"xiaohongshu":NULL;
+    if(!platform)return 0;
+    import_payload payload={.state=(const unsigned char *)body,.length=length,
+        .raw_reply=reply,.reply_capacity=capacity};
+    char *ignored=NULL;
+    unsigned status=social_request(cfg,platform,NULL,SAU_PUBLISH,&payload,NULL,&ignored);
+    free(ignored);
+    *written=payload.reply_length;
+    return status>=200U&&status<300U?status:0;
 }
 
 unsigned int vr_social_accounts_get(const vr_config *config, const char *platform,
@@ -444,7 +484,7 @@ unsigned int vr_social_login_session_start(const vr_config *config,const char *p
     vr_json_document_free(d);
     unsigned result=500U;
     if(ok){
-        import_payload payload={NULL,(const unsigned char*)encoded,bytes,0};
+        import_payload payload={.state=(const unsigned char*)encoded,.length=bytes};
         result=social_request(config,platform,NULL,SAU_LOGIN_START,&payload,cancelled,body);
     }else result=error_response(500U,"","internal server error",body);
     if(encoded){vr_crypto_clear(encoded,bytes);free(encoded);}
@@ -530,7 +570,7 @@ unsigned int vr_social_account_import(const vr_config *c,const char *platform,
     }
     if(detail)status=error_response(status,status==400U?"invalid input: ":"",detail,body);
     else{
-        import_payload payload={trimmed,raw,length,0};
+        import_payload payload={.name=trimmed,.state=raw,.length=length};
         status=social_request(c,platform,NULL,SAU_ACCOUNT_IMPORT,&payload,cancel,body);
     }
     vr_crypto_clear(trimmed,sizeof(trimmed));
@@ -595,7 +635,7 @@ unsigned int vr_sau_proxy_login_draft(const vr_config *c,bool owned,const char *
     vr_json_document_free(d);
     unsigned result=500U;
     if(ok){
-        import_payload payload={NULL,(const unsigned char*)encoded,bytes,0};
+        import_payload payload={.state=(const unsigned char*)encoded,.length=bytes};
         result=social_request(c,platform,NULL,SAU_LOGIN_START,&payload,cancel,body);
     }else result=error_response(500U,"","internal server error",body);
     if(encoded){vr_crypto_clear(encoded,bytes);free(encoded);}
