@@ -191,6 +191,45 @@ static void timeline(void){
     vr_asr_overlap_typed_free(out,n);free(lang);vr_asr_timeline_clear(&t);
 }
 
+/* A segment without word timings takes the production cue fallback, not the
+ * synthetic overlap oracle. Check the final receipt as well as the timeline. */
+static void single_segment(vr_subtitle_execution *s,bool openvino,const char *text,unsigned ms){
+    vr_external_subtitle_profile profile={.raw={.digest=SHA},.target="zh",
+        .provider={.backend=openvino?VR_ASR_OV:VR_ASR_EXTERNAL,.total=10,.language="auto",.model="model"}};
+    vr_external_whisper *p=&profile.provider;
+    char reply[512];
+    int bytes=snprintf(reply,sizeof(reply),"{\"segments\":[{\"start\":0,\"end\":%u.%03u,\"text\":\"%s\"}]}",ms/1000,ms%1000,text);
+    assert(bytes>0&&(size_t)bytes<sizeof(reply));
+    yyjson_doc *doc=checkpoint(p,reply,p->total);
+    vr_asr_timeline t={0};vr_asr_overlap_cue *rows=NULL;size_t n=0;char *lang=NULL;
+    CHECK(vr_asr_timeline_append(&t,yyjson_doc_get_root(doc),p,p->total,SHA,&err));
+    yyjson_doc_free(doc);
+    CHECK(vr_asr_timeline_finish(&t,p,&rows,&n,&lang,&err));
+    assert(n==1&&rows[0].end_ms==ms&&!strcmp(rows[0].text,text));
+    vr_subtitle_output output={0};vr_video_probe probe={.has_audio=true};
+    CHECK(vr_subtitle_output_prepare(&profile,&s->lease,&probe,rows,NULL,n,lang,NULL,&output,&err));
+    assert(strstr(output.receipt,"\"no_speech\":false")&&output.srt.data&&strstr(output.srt.data,text));
+    vr_subtitle_output_free(&output);vr_asr_overlap_typed_free(rows,n);free(lang);vr_asr_timeline_clear(&t);
+}
+static void unicode_segments(vr_subtitle_execution *s){
+    single_segment(s,false,"café",1600);
+    single_segment(s,false,"Hello — world",1600);
+    single_segment(s,false,"한국어",1600);
+    vr_asr_overlap_cue pair[]={{.text="café",.end_ms=1000},{.text="cafè",.start_ms=100,.end_ms=1100}};
+    vr_asr_overlap_cue *rows=NULL;size_t n=0;
+    assert(vr_asr_overlap_reconcile_typed(pair,2,&rows,&n));
+    assert(n==1&&!strcmp(rows[0].text,"café cafè"));
+    vr_asr_overlap_typed_free(rows,n);rows=NULL;
+    pair[0].text="bad\xc3";
+    assert(!vr_asr_overlap_reconcile_typed(pair,1,&rows,&n)&&!rows&&!n);
+    const char *zh="这是一个完整的句子，今天我们一起去公园散步吧。";
+    single_segment(s,true,zh,3999);
+    single_segment(s,true,zh,4000);
+    single_segment(s,true,zh,8000);
+    single_segment(s,true,"おはようございます",8000);
+    single_segment(s,true,"오늘은공원에갑니다",8000);
+}
+
 static void windows(vr_subtitle_execution *s,int fd){
     vr_asr_overlap_cue *rows=NULL;size_t n=0;char *lang=NULL;
     s->profile.provider=(vr_external_whisper){.backend=VR_ASR_GROQ,.language="auto",.model="model",.window=2,.overlap=0.5};
@@ -259,6 +298,21 @@ static void windows(vr_subtitle_execution *s,int fd){
     assert(n==1&&requests==10&&timings==2);vr_asr_overlap_typed_free(rows,n);free(lang);
     CHECK(vr_storage_read_file(root,WORK "asr-00000.json",65536,&saved,&size,&err));
     assert(strstr(saved,current));free(saved);
+    /* The migrated checkpoint was timed. Switching off and then back on must
+     * both miss, but a second identical untimed run must reuse its window. */
+    setenv("VIDEOROLL_C_ASR_VAD","0",1);
+    char off[65],legacy_off[65];
+    CHECK(vr_external_transcript_fingerprint(&s->profile.provider,SHA,3,off,&err));
+    CHECK(vr_asr_legacy_fingerprint(&s->profile.provider,SHA,3,legacy_off,&err));
+    assert(strcmp(current,off)&&strcmp(legacy,legacy_off));
+    for(unsigned i=0;i<3;i++){
+        if(i==2)setenv("VIDEOROLL_C_ASR_VAD","1",1);
+        free(s->profile.model_path);s->profile.model_path=NULL;yyjson_doc_free(s->profile.local);s->profile.local=NULL;
+        s->profile.provider.local=NULL;
+        CHECK(vr_asr_windows(s,fd,96044,3,&rows,&n,&lang,&err));
+        assert(n==1&&requests==(i==2?12U:11U)&&timings==(i==2?3U:2U));
+        vr_asr_overlap_typed_free(rows,n);free(lang);
+    }
     /* Same path, file inode, size, and directory mtime. In-place edits must
      * invalidate both the loaded process and the saved window. */
     for(int i=0;i<3;i++){
@@ -271,7 +325,7 @@ static void windows(vr_subtitle_execution *s,int fd){
         free(s->profile.model_path);s->profile.model_path=NULL;yyjson_doc_free(s->profile.local);s->profile.local=NULL;
         s->profile.provider.local=NULL;
         CHECK(vr_asr_windows(s,fd,96044,3,&rows,&n,&lang,&err));
-        assert(n==1&&requests==11U+(unsigned)i&&strcmp(old,s->profile.local_identity));free(old);
+        assert(n==1&&requests==13U+(unsigned)i&&strcmp(old,s->profile.local_identity));free(old);
         vr_asr_overlap_typed_free(rows,n);free(lang);
     }
     close(runtime);unsetenv("VIDEOROLL_C_INFERENCE");
@@ -288,7 +342,7 @@ static void windows(vr_subtitle_execution *s,int fd){
     free(s->profile.model_path);s->profile.model_path=NULL;yyjson_doc_free(s->profile.local);s->profile.local=NULL;
     s->profile.provider.model="model";s->profile.provider.local=NULL;
     CHECK(vr_asr_windows(s,fd,96044,3,&rows,&n,&lang,&err));assert(access(journal,F_OK)!=0);
-    assert(n==1&&requests==14&&timings==5&&s->profile.provider.model[0]=='/');
+    assert(n==1&&requests==16&&timings==6&&s->profile.provider.model[0]=='/');
     vr_asr_overlap_typed_free(rows,n);free(lang);
     char *body=NULL;
     assert(vr_subtitle_model_remove(NULL,NULL,false,"model",NULL,&body)==200);free(body);
@@ -493,7 +547,7 @@ int main(void){
     vr_subtitle_execution s={.config=&cfg,.lease={.task_id=TASK,.job_id=JOB,.lease_token=TASK},
         .profile={.config=&cfg,.raw={.fd=-1,.digest=SHA},.target="zh"}};
     int fd=audio_file(root);
-    routing();timeline();windows(&s,fd);admission(&s);frames(&s);caption_process(&s);captions(&s);bilingual_output(&s);
+    routing();timeline();unicode_segments(&s);windows(&s,fd);admission(&s);frames(&s);caption_process(&s);captions(&s);bilingual_output(&s);
     close(fd);vr_external_subtitle_profile_free(&s.profile);assert(!nftw(root,cleanup,16,FTW_DEPTH|FTW_PHYS));
     puts("ASR worker offline tests passed");return 0;
 }
