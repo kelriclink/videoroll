@@ -329,20 +329,26 @@ bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
     /* Login cancellation is a local inbox transition, independent of browser execution.
      * Do not claim a healthy browser/check/login/publish runtime when
      * the operator requested an unported mode. */
-    if(env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK")||
-       env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN")||
+    if(env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN")||
        env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH")||
        env_exact_true("VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX")){
         vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
-            "C SAU native check/login/publish and browser outbox are not migrated");
+             "C SAU native login/publish and browser outbox are not migrated");
         return false;
     }
-    config->sau_external_checker=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_CHECKER");
+    const bool native_check=env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK");
+    const bool external_check=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_CHECKER");
+    if(native_check&&external_check){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU native and external checker are mutually exclusive");
+        return false;
+    }
+    /* The HTTP ingress uses the shared inbox for either executor. */
+    config->sau_external_checker=native_check||external_check;
     config->sau_external_publisher=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_PUBLISHER");
     config->sau_external_login=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_LOGIN");
     config->sau_native_import=env_exact_true("VIDEOROLL_C_SAU_NATIVE_IMPORT");
     if(config->sau_native_import&&!config->sau_external_checker){
-        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU account import requires the external checker");
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU account import requires a checker");
         return false;
     }
     config->sau_login_browser_url=getenv("SOCIAL_LOGIN_BROWSER_URL");

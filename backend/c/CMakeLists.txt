@@ -246,6 +246,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/bili_p2_admission.c
         src/services/sau_native_read.c
         src/services/sau_check_admission.c
+        src/services/sau_check_worker.c
         src/services/sau_canonical_policy.c
         src/services/sau_login_service.c
         src/services/sau_login_http.c
