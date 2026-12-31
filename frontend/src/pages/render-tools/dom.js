@@ -12,6 +12,7 @@ export function text(node, value) {
 export function warning(node, error, title) {
   node.hidden = !error;
   if (error) node.replaceChildren(InlineNotice({ tone: "warning", title, children: error.message ?? error }));
+  else if (node.firstChild) node.replaceChildren();
 }
 
 // Reconcile only structural changes. A row retains its inputs, details and handlers
@@ -28,6 +29,7 @@ export function keyedList(parent, create) {
     let anchor = parent.firstChild;
     for (const item of items) {
       const id = key(item);
+      if (!ids.delete(id)) continue;
       if (!rows.has(id)) rows.set(id, create(item));
       const row = rows.get(id);
       row.update(item);

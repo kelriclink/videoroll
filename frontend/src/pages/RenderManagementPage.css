@@ -1,0 +1,29 @@
+.rm :is(.rm-metrics, .rm-grid, .rm-pair, .rm-counters) { display: grid; gap: var(--vr-space-3); grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.rm .rm-grid { align-items: start; }
+.rm .rm-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.rm .rm-counters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.rm .rm-counters strong { font-size: var(--vr-sm); }
+.rm :is(.rm-card, .rm-job, .rm-local) { min-width: 0; border: 1px solid var(--vr-border); background: var(--vr-panel); border-radius: var(--vr-panel-radius); padding: var(--vr-space-3); }
+.rm .rm-local { background: var(--vr-bg); padding: var(--vr-space-4); }
+.rm .rm-job { background: var(--vr-info-bg); border-color: var(--vr-info-border); }
+.rm a.rm-card:hover { border-color: var(--vr-info); }
+.rm .vr-caption:empty, .rm .rm-grid:empty { display: none; }
+.rm progress { width: 100%; height: 8px; display: block; accent-color: var(--vr-info); margin-block: 5px; }
+.rm .rm-executions { min-width: max(100%, 54rem); }
+.rm .rm-executions tbody tr { cursor: pointer; }
+.rm .rm-executions td:nth-child(4) { min-width: 9rem; }
+.rm pre { max-height: 14rem; overflow: auto; white-space: pre-wrap; }
+.rm .vr-details .vr-actions:has(.vr-field) { align-items: flex-end; }
+.rm .vr-details .vr-actions .vr-field { flex: 1 1 14rem; }
+.rm :is([data-state=online], [data-state=running], [data-state=busy], [data-state=succeeded]) { color: var(--vr-success); background: var(--vr-success-bg); }
+.rm :is([data-state=failed], [data-state=lost], [data-state=canceled], [data-state=offline]) { color: var(--vr-danger); background: var(--vr-danger-bg); }
+.rm :is([data-state=draining], [data-state=paused], [data-state=uploading]) { color: var(--vr-warning); background: var(--vr-warning-bg); }
+@media (max-width: 1199px) {
+  .rm .rm-grid { grid-template-columns: minmax(0, 1fr); }
+  .rm .rm-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 639px) {
+  .rm .rm-pair { grid-template-columns: minmax(0, 1fr); }
+  .rm .rm-local { padding: var(--vr-space-2); }
+  .rm .rm-metrics .vr-metric strong { font-size: var(--vr-sm); }
+}
