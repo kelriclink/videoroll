@@ -51,6 +51,9 @@ bool __wrap_vr_subtitle_guard(void *s,vr_error *e){
     return __wrap_vr_subtitle_check(s,false,e);
 }
 bool __wrap_vr_subtitle_record_assignment(vr_subtitle_execution *s,vr_error *e){return __wrap_vr_subtitle_guard(s,e);}
+bool __wrap_vr_subtitle_report_progress(vr_subtitle_execution *s,unsigned percent,const vr_translation_progress *stats,vr_error *e){
+    (void)stats;assert(percent<=100);return __wrap_vr_subtitle_guard(s,e);
+}
 void __wrap_vr_subtitle_log_window(vr_subtitle_execution *s,vr_subtitle_log_stage stage,unsigned i,unsigned n){
     (void)s;assert(i&&i<=n);if(stage==VR_SUBTITLE_LOG_ASR_REUSED)hits++;
 }
@@ -59,7 +62,7 @@ bool __wrap_vr_subtitle_save_checkpoint(vr_subtitle_execution *s,const char *key
     if(!data)return true;
     if(!vr_storage_write_atomic(s->config->storage_root,key,data,n,e))return false;
     saves++;
-    if(cancel_after_first){assert(s->window_progress==47);s->stale=true;}
+    if(cancel_after_first){assert(s->window_progress==43);s->stale=true;}
     return true;
 }
 bool __wrap_vr_external_whisper_request(const vr_config *cfg,vr_db_pool *db,const char *task,
@@ -197,7 +200,7 @@ static void windows(vr_subtitle_execution *s,int fd){
     for(unsigned i=0;i<3;i++){
         if(i==2)CHECK(vr_storage_write_atomic(s->config->storage_root,WORK "asr-00001.json","{}",2,&err));
         CHECK(vr_asr_windows(s,fd,96044,3,&rows,&n,&lang,&err));
-        assert(n==2&&rows[1].start_ms==2100&&!lang&&s->window_progress==59);
+        assert(n==2&&rows[1].start_ms==2100&&!lang&&s->window_progress==55);
         assert(requests==(i==2?3U:2U));vr_asr_overlap_typed_free(rows,n);free(lang);
     }
     assert(hits==4);
