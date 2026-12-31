@@ -2,6 +2,7 @@
 #include "local_render.h"
 #include "render_admission.h"
 #include "render_event_cache_plan.h"
+#include "videoroll/crypto.h"
 #include "videoroll/download_reuse.h"
 #include "videoroll/json.h"
 
@@ -726,7 +727,7 @@ done:
 bool vr_local_render_run(const vr_config *config,const vr_native_stage_lease *lease,vr_render_input *input,
     vr_storage_digest_guard guard,vr_local_render_report report,void *context,
     vr_local_render_output *out,vr_error *error) {
-    memset(out,0,sizeof(*out));out->existing.fd=-1;
+    memset(out,0,sizeof(*out));out->existing.fd=-1;out->existing_subtitle.fd=-1;
     vr_video_probe media;
     vr_render_asset *final=&input->assets[VR_RENDER_FINAL];
     const vr_render_asset *raw=&input->assets[VR_RENDER_RAW],*ass=&input->assets[VR_RENDER_ASS],
@@ -758,20 +759,47 @@ bool vr_local_render_run(const vr_config *config,const vr_native_stage_lease *le
              versioned&&burn?"-layout-v2":"",soft?"mkv":"mp4");
     int subtitle=soft?srt->fd:prepared->fd>=0?prepared->fd:ass->fd>=0?ass->fd:srt->fd;
     if (input->script) {
-        char key[128];
-        snprintf(key,sizeof(key),"v2/render/%s/%s/subtitle-layout-v2.ass",lease->task_id,lease->job_id);
-        if (!vr_storage_new_stream_begin(config->storage_root,key,&out->subtitle,error)||
-            !vr_storage_new_stream_write(out->subtitle,input->script,input->script_size,error)||
-            !vr_storage_new_stream_sync(out->subtitle,error)) return false;
-        subtitle=vr_storage_new_stream_fd(out->subtitle);
+        snprintf(out->subtitle_key,sizeof(out->subtitle_key),"v2/render/%s/%s/subtitle-layout-v2.ass",lease->task_id,lease->job_id);
+        out->existing_subtitle.key=out->subtitle_key;
+        unsigned char hash[32];char digest[65],size[32];
+        if (!vr_crypto_sha256((const unsigned char *)input->script,input->script_size,hash)) {
+            vr_error_set(error,VR_ERROR_INTERNAL,"render subtitle SHA-256 failed");return false;
+        }
+        for (size_t i=0;i<sizeof(hash);++i) snprintf(digest+i*2U,3U,"%02x",(unsigned)hash[i]);
+        snprintf(size,sizeof(size),"%zu",input->script_size);
+        /* A hard stop may leave an unregistered copy of the generated ASS.
+         * Only the exact layout for our pinned inputs may be reused. */
+        out->existing_subtitle.digest=digest;
+        bool matches=vr_render_asset_verify(config,&out->existing_subtitle,size,true,guard,context,error);
+        out->existing_subtitle.digest=NULL;
+        if (matches) subtitle=out->existing_subtitle.fd;
+        else {
+            if (error->code!=VR_ERROR_NOT_FOUND) return false;
+            vr_error_clear(error);
+            if (!vr_storage_new_stream_begin(config->storage_root,out->subtitle_key,&out->subtitle,error)||
+                !vr_storage_new_stream_write(out->subtitle,input->script,input->script_size,error)||
+                !vr_storage_new_stream_sync(out->subtitle,error)) return false;
+            subtitle=vr_storage_new_stream_fd(out->subtitle);
+        }
     }
     out->existing.key=out->key;
-    if (vr_render_asset_verify(config,&out->existing,NULL,false,guard,context,error)) {
-        if (!vr_probe_video_controlled(config->ffprobe_binary,out->existing.fd,&media,guard,context,error)) return false;
-        if (soft&&!media.soft_sub) {vr_error_set(error,VR_ERROR_CONFLICT,"existing render output lacks MKV/SRT track");return false;}
+    vr_video_probe cached;
+    bool verified=vr_render_asset_verify(config,&out->existing,NULL,false,guard,context,error);
+    if (verified&&vr_probe_video_controlled(config->ffprobe_binary,out->existing.fd,&cached,guard,context,error)&&
+        (!soft||cached.soft_sub)) {
         selected=&out->existing;goto existing;
     }
-    if (error->code!=VR_ERROR_NOT_FOUND) return false;
+    if (guard&&!guard(context,error)) return false;
+    if (out->existing.fd>=0) {
+        if ((!verified&&error->code!=VR_ERROR_CONFLICT)||
+            (verified&&error->code!=VR_ERROR_NONE&&error->code!=VR_ERROR_UNAVAILABLE&&
+             error->code!=VR_ERROR_INVALID_ARGUMENT)) return false;
+        close(out->existing.fd);out->existing.fd=-1;
+        /* Preserve the bad leaf (it might already be referenced). Publish to
+         * a fresh leaf using the normal no-replace, fenced settlement path. */
+        snprintf(out->key,sizeof(out->key),"v2/render/%s/%s%s-recovery-%s.%s",lease->task_id,lease->job_id,
+                 versioned&&burn?"-layout-v2":"",lease->lease_token,soft?"mkv":"mp4");
+    } else if (error->code!=VR_ERROR_NOT_FOUND) return false;
     vr_error_clear(error);
     if (!vr_storage_new_stream_begin(config->storage_root,out->key,&out->stream,error)) return false;
     int fd=vr_storage_new_stream_fd(out->stream);
@@ -847,4 +875,5 @@ void vr_local_render_free(vr_local_render_output *out) {
     (void)vr_storage_new_stream_abort(&out->stream,NULL);
     (void)vr_storage_new_stream_abort(&out->subtitle,NULL);
     if (out->existing.fd>=0) close(out->existing.fd);
+    if (out->existing_subtitle.fd>=0) close(out->existing_subtitle.fd);
 }
