@@ -1,0 +1,7 @@
+:is(.settings-auto, .settings-translate) .vr-save-bar:not(.is-pending) { position: static; box-shadow: none; }
+:is(.settings-auto, .settings-translate) .vr-save-bar.is-clean { padding-block: var(--vr-space-1); font-size: var(--vr-xs); }
+:is(.settings-auto, .settings-translate) .vr-save-bar.is-clean button:disabled { display: none; }
+:is(.settings-auto, .settings-translate) fieldset :focus { scroll-margin-block: 6rem 10rem; }
+@media (max-height: 480px), (max-width: 480px) {
+  :is(.settings-auto, .settings-translate) .vr-save-bar.is-pending { position: static; }
+}

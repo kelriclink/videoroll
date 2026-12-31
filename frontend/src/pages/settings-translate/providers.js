@@ -246,5 +246,5 @@ export function providerWorkspace({ signal, feedback, onDirty, onRows, saveIndex
     else controls.api_type.disabled = !custom;
     showModels();
   }
-  return { node, load };
+  return { node, load, saveButton: save };
 }

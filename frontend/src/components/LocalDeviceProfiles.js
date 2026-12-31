@@ -20,6 +20,7 @@ export function LocalDeviceProfiles({ signal, feedback, onDirty = () => {} }) {
   let view, draft, jobs;
   let dirty = false, busy = false, conflict = false;
   const counts = { intel: el("span"), nvidia: el("span") };
+  node.saveButton = save;
   node.setJobs = next => {
     jobs = next;
     if (!draft) return;
@@ -50,7 +51,7 @@ export function LocalDeviceProfiles({ signal, feedback, onDirty = () => {} }) {
   function device(key) {
     const p = draft[key];
     const intel = key === "intel";
-    const depth = Select({ value: p.bit_depth ?? "", children: [option("", "跟随源视频"), option(8, "8 bit"), option(10, "10 bit（HEVC Main10）")],
+    const depth = Select({ value: p.bit_depth ?? "", children: [option("", "跟随源视频"), option(8, "8 bit"), option(10, "10 bit")],
       onChange: () => { p.bit_depth = depth.value ? Number(depth.value) : null; update(); } });
     const quality = el("span");
     function sync() {
@@ -70,7 +71,7 @@ export function LocalDeviceProfiles({ signal, feedback, onDirty = () => {} }) {
       el("div", { className: "vr-caption" }, counts[key]),
       grid(number(p, "slots", "并发槽", 1, 3, true),
         select("codec", "编码格式", [option("task", "跟随任务"), intel && option("av1", "AV1"), option("h264", "H264"), option("hevc", "HEVC")]),
-        !intel && Field({ label: "输出色深", children: depth }), number(p, "quality", quality, 0, intel ? 63 : 51),
+        !intel && Field({ label: "输出色深", hint: "10 bit 使用 HEVC Main10", children: depth }), number(p, "quality", quality, 0, intel ? 63 : 51),
         select("preset", "预设", [option("", "自动"), (intel ? ["ultrafast", "fast", "medium", "slow", "0", "4", "8", "13"] : ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]).map(v => option(v))]),
         select("rate_control", "码率控制", [option("auto", "自动（自适应）"), ...["cqp", "vbr", "cbr"].map(v => option(v, v.toUpperCase()))]),
         number(p, "bitrate_kbps", "目标码率 kbps", 100, 120000)));

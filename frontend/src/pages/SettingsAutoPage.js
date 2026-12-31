@@ -2,7 +2,8 @@ import { publishApi, request, subtitleApi, translateApi } from "../api.js";
 import { LocalDeviceProfiles } from "../components/LocalDeviceProfiles.js";
 import { ModelChoiceSelect } from "../components/ModelChoiceSelect.js";
 import { TranslationStyleOptions } from "../components/TranslationStyleOptions.js";
-import { Button, InlineNotice, Link, PageHeader, Section, SectionHeader, SettingsSaveBar, el, pageStyles } from "../components/ui.js";
+import { Button, InlineNotice, Link, PageHeader, Section, SectionHeader, el, pageStyles } from "../components/ui.js";
+import { scopedSave } from "./settings-asr/scopedSave.js";
 import { createRequestState, loadSlices } from "../lib/requestState.js";
 import { createUnsavedChangesGuard } from "../lib/unsavedChanges.js";
 import { normalizeYouTubeSubtitleMode } from "../lib/youtubeSubtitles.js";
@@ -70,15 +71,20 @@ export default function SettingsAutoPage({ root, signal, feedback }) {
   const refresh = Button({ children: "刷新", onClick: () => load() });
   let bar = el("div", { hidden: true });
   root.classList.add("settings-auto");
+  const saveBar = scopedSave(root, signal);
+  const gpu = LocalDeviceProfiles({ signal, feedback, onDirty: value => {
+    if (gpuDirty !== value) { gpuDirty = value; update(); }
+  } });
   root.append(PageHeader({ title: "自动处理", description: "新建自动任务的处理策略：获取素材 → 字幕与翻译 → 视频生成 → 发布。", actions: refresh }),
-    LocalDeviceProfiles({ signal, feedback, onDirty: value => { gpuDirty = value; guard.setEnabled(dirty || gpuDirty); } }), notices, form, bar);
+    gpu, notices, form, bar);
 
   function update() {
     refresh.disabled = form.disabled = busy || state.state.loading;
-    if (!saved) return;
+    if (!saved) { guard.setEnabled(gpuDirty); return; }
     dirty = Object.keys(autoProfilePatch(saved, draft, enabled)).length > 0;
     guard.setEnabled(dirty || gpuDirty);
-    const next = SettingsSaveBar({ dirty, busy: form.disabled, onSave: save, cleanLabel: "自动处理配置已同步（GPU 单独保存）",
+    const next = saveBar({ dirty, busy: form.disabled, onSave: save, cleanLabel: "自动处理主表已同步", dirtyLabel: "自动处理主表待保存",
+      saveLabel: "保存自动处理主表", local: gpuDirty && "GPU 配置", locate: () => gpu.saveButton,
       onDiscard: () => { draft = structuredClone(saved); render(); },
       extraActions: Button({ tone: "warning", children: "恢复默认", disabled: form.disabled, onClick: restore }) });
     bar.replaceWith(next); bar = next;

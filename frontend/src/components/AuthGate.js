@@ -32,7 +32,7 @@ export default function AuthGate(root, onTrusted) {
     }
     if (status.password_set && status.trusted) return onTrusted();
     const setup = !status.password_set;
-    const password = Input({ type: "password", required: true, autocomplete: setup ? "new-password" : "current-password", placeholder: "••••••••" });
+    const password = Input({ type: "password", required: true, autocomplete: setup ? "new-password" : "current-password", placeholder: "请输入管理密码" });
     const repeat = Input({ type: "password", required: true, autocomplete: "new-password" });
     const secret = Input({ type: "password", required: true, autocomplete: "off" });
     const error = el("div", { role: "alert", className: "vr-error" });
@@ -44,8 +44,15 @@ export default function AuthGate(root, onTrusted) {
       Field({ label: "管理密码", children: password }),
       setup && Field({ label: "确认密码", children: repeat }),
       setup && Field({ label: "Bootstrap secret", children: secret }), error, submit);
+    let busy = false;
+    const sync = () => { submit.disabled = busy || !form.matches(":valid"); };
+    // Password managers may fill without input events. Recheck before implicit
+    // Enter submission and requestSubmit(), without unlocking an in-flight login.
+    for (const event of ["input", "change", "focusin", "keydown", "pointerdown"]) form.addEventListener(event, sync);
+    sync();
     form.addEventListener("submit", async event => {
       event.preventDefault();
+      sync();
       if (submit.disabled) return;
       error.textContent = "";
       if (setup && password.value.length < 8) {
@@ -56,14 +63,14 @@ export default function AuthGate(root, onTrusted) {
         error.textContent = "两次密码输入不一致";
         return;
       }
-      submit.disabled = true;
+      busy = true; sync();
       submit.textContent = "请稍候…";
       let next;
       try {
         next = setup ? await authApi.setup(password.value, secret.value) : await authApi.login(password.value);
       } catch (cause) {
         error.textContent = errorText(cause);
-        submit.disabled = false;
+        busy = false; sync();
         submit.textContent = label;
         return;
       }

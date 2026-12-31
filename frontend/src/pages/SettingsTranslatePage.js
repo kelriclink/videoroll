@@ -1,5 +1,6 @@
 import { translateApi } from "../api.js";
-import { Button, ButtonLink, InlineNotice, PageHeader, SettingsSaveBar, el, pageStyles } from "../components/ui.js";
+import { Button, ButtonLink, InlineNotice, PageHeader, el, pageStyles } from "../components/ui.js";
+import { scopedSave } from "./settings-asr/scopedSave.js";
 import { createRequestState } from "../lib/requestState.js";
 import { createUnsavedChangesGuard } from "../lib/unsavedChanges.js";
 import { beforeLeave } from "../router.js";
@@ -39,6 +40,7 @@ export default function SettingsTranslatePage({ root, signal, feedback }) {
     tabList.append(buttons[id]);
   }
   root.classList.add("settings-translate");
+  const saveBar = scopedSave(root, signal);
   root.append(PageHeader({ title: "翻译与 AI", description: "管理翻译模型服务、知识增强和向量索引。自动流水线的模型在“自动处理”中单独选择。",
     actions: [ButtonLink({ to: "/knowledge", children: "知识库" }), refresh] }), status, tabList, ...Object.values(panels), bar);
 
@@ -58,11 +60,12 @@ export default function SettingsTranslatePage({ root, signal, feedback }) {
     for (const form of Object.values(forms)) form.disabled = locked;
     const dirty = differs(saved, draft) || !!key.value.trim();
     guard.setEnabled(dirty || providerDirty);
-    const next = SettingsSaveBar({ dirty, busy: locked, onSave: () => save(false), onDiscard: () => {
+    const next = saveBar({ dirty, busy: locked, saveLabel: "保存翻译主表", local: providerDirty && "模型服务",
+      locate: () => { open("translation"); return workspace.saveButton; }, onSave: () => save(false), onDiscard: () => {
       draft = { ...saved }; key.value = ""; render();
-    }, dirtyLabel: "翻译、研究或向量设置有未保存修改", cleanLabel: "翻译主表已同步（模型服务单独保存）",
+    }, dirtyLabel: "翻译主表待保存（含研究与向量）", cleanLabel: "翻译主表已同步",
     extraActions: active === "embedding" && Button({ tone: "danger", size: "xs", children: "清除 Embedding Key", disabled: locked || !keySet, onClick: clearKey }) });
-    next.hidden = active === "test";
+    next.hidden = active === "test" && !dirty && !providerDirty;
     bar.replaceWith(next); bar = next;
   }
   function render() {

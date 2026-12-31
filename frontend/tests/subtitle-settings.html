@@ -125,15 +125,18 @@
       const dispose = startRouter({ outlet, feedback });
       if (manual) { result.textContent = "隔离测试 · 所有接口使用模拟数据"; return; }
       await wait(() => named("asr_model") && find(".gpu-device"), "自动处理");
-      check(button("保存配置").disabled && named("auto_publish_platforms").disabled, "平台未知不误判为清空，初始无差异");
+      check(button("保存自动处理主表").disabled && named("auto_publish_platforms").disabled, "平台未知不误判为清空，初始无差异");
       const gpuSlots = () => find('.gpu-device input[type="number"]');
-      edit(gpuSlots(), 2); edit("asr_model", ""); edit("youtube_subtitle_mode", "off");
+      edit(gpuSlots(), 2); click("GPU 配置待保存");
+      check(document.activeElement === button("保存 GPU 配置") && button("保存自动处理主表").disabled, "只改显卡可定位独立保存，主表仍无差异");
+      edit("asr_model", ""); edit("youtube_subtitle_mode", "off");
+      check(button("GPU 配置待保存") && !button("保存自动处理主表").disabled, "主表和显卡修改同时提示");
       edit(find('.settings-auto > fieldset select:not([name])'), "two");
-      edit("primary_font_scale_percent", 301); click("保存配置"); await tick();
+      edit("primary_font_scale_percent", 301); click("保存自动处理主表"); await tick();
       check(!last(autoPath) && toasts.at(-1)?.kind === "error", "拒绝超过上限的字号");
-      edit("primary_font_scale_percent", 100); named("formats").click(); all('[name="formats"]')[1].click(); click("保存配置"); await tick();
+      edit("primary_font_scale_percent", 100); named("formats").click(); all('[name="formats"]')[1].click(); click("保存自动处理主表"); await tick();
       check(!last(autoPath), "拒绝空字幕格式");
-      all('[name="formats"]').forEach(node => node.click()); click("保存配置");
+      all('[name="formats"]').forEach(node => node.click()); click("保存自动处理主表");
       await wait(() => last(autoPath) && !button("刷新").disabled, "自动处理提交");
       check(keys(last(autoPath)) === "asr_model,prefer_youtube_subtitles,translate_model_id,translate_model_provider_id,youtube_subtitle_mode" &&
         last(autoPath).asr_model === "" && !last(autoPath).prefer_youtube_subtitles && last(autoPath).translate_model_id === "common", "自动处理 PUT 仅差异，联动同名模型、旧字幕布尔及空 ASR 模型");
@@ -147,10 +150,10 @@
       edit(all(".gpu-device")[1].querySelector("select"), "h264"); click("保存 GPU 配置"); await wait(() => !button("重新读取").disabled, "独立保存 GPU");
       check(last(gpuPath).expected_version === 5 && last(gpuPath).profiles.nvidia.bit_depth === 8, "GPU 重新读取后独立提交新版本、NVIDIA H264 强制 8 bit");
       badPlatforms = false; click("刷新"); await wait(() => !button("刷新").disabled, "平台重读");
-      check(!named("auto_publish_platforms").disabled && button("保存配置").disabled, "成功读取平台后过滤不可用通道，不产生伪差异");
-      failAutoRead = true; edit("target_lang", "en"); click("保存配置"); await wait(() => !button("刷新").disabled, "模拟写后刷新失败");
+      check(!named("auto_publish_platforms").disabled && button("保存自动处理主表").disabled, "成功读取平台后过滤不可用通道，不产生伪差异");
+      failAutoRead = true; edit("target_lang", "en"); click("保存自动处理主表"); await wait(() => !button("刷新").disabled, "模拟写后刷新失败");
       edit("target_lang", "ja");
-      check(!button("保存配置").disabled && last(autoPath).target_lang === "en", "自动处理写入成功后重读失败，仍可继续编辑");
+      check(!button("保存自动处理主表").disabled && last(autoPath).target_lang === "en", "自动处理写入成功后重读失败，仍可继续编辑");
       click("放弃修改");
       check(named("target_lang").value === "en", "重读失败后弃改恢复最近已提交的快照");
       find('nav a[href="#/settings/asr"]').click();
@@ -198,11 +201,13 @@
       check(named("rag_embedding_dimensions").value === "512" && named("name").value === "edited" && requests(trPath).length === 1, "切换页签与向量下载不覆盖模型服务、主表、维度联动");
       click("清除 Embedding Key"); await wait(() => last(trPath) && !button("刷新").disabled, "清除向量密钥");
       check(keys(last(trPath)) === "rag_embedding_api_key" && last(trPath).rag_embedding_api_key === "" && named("rag_search_engines").value === "google", "清除向量密钥仅 PUT 空密钥，不覆盖其他草稿");
-      click("翻译与模型"); accept = false; click("two · 自定义"); await tick();
+      click("模型服务待保存");
+      check(document.activeElement === button("保存模型服务") && !button("保存翻译主表").disabled, "跨页签定位模型保存且保留主表修改");
+      accept = false; click("two · 自定义"); await tick();
       check(named("name").value === "edited" && dialogs.at(-1).title === "切换模型服务", "切换服务前可取消丢弃");
-      edit("default_parallelism", 6); edit("summary_model_id", '["two","common"]'); click("保存配置"); await wait(() => !button("刷新").disabled, "主表写入失败");
-      check(!button("保存配置").disabled && named("default_parallelism").value === "6", "主表写入失败保留草稿且可重试");
-      click("保存配置"); await wait(() => !button("刷新").disabled, "主表写入重试");
+      edit("default_parallelism", 6); edit("summary_model_id", '["two","common"]'); click("保存翻译主表"); await wait(() => !button("刷新").disabled, "主表写入失败");
+      check(!button("保存翻译主表").disabled && named("default_parallelism").value === "6", "主表写入失败保留草稿且可重试");
+      click("保存翻译主表"); await wait(() => !button("刷新").disabled, "主表写入重试");
       check(last(trPath).summary_model_provider_id === "two" && last(trPath).index_domain === "保留值" && !keys(last(trPath)).includes("api_key") &&
         named("name").value === "edited" && !await canLeave(), "主表全量 PUT 保留 index_*，不写密钥标志，仍保护未保存服务");
       edit("max_output_tokens", 100); click("保存模型服务"); await tick();
@@ -219,11 +224,11 @@
       click("Index · 内建"); edit("default_target_lang", "en"); edit("domain", "新领域"); failRead = true; click("保存模型服务");
       await wait(() => last(`${servicePath}/index`) && !named("domain").matches(":disabled"), "保存 Index");
       const beforeRetry = requests(trPath, "PUT").length;
-      click("保存配置"); await tick();
+      click("保存翻译主表"); await tick();
       check(!button("删除服务") && named("id").disabled && requests(trPath, "PUT").length === beforeRetry, "Index 固定模型且不可删除，写后重读失败时禁止旧主表覆盖");
       click("刷新"); await wait(() => !button("刷新").disabled, "刷新翻译主表");
       check(named("default_target_lang").value === "en", "刷新合并未改字段，主表编辑保留");
-      click("保存配置"); await wait(() => !button("刷新").disabled, "主表同步 Index 配置");
+      click("保存翻译主表"); await wait(() => !button("刷新").disabled, "主表同步 Index 配置");
       check(last(trPath).index_domain === "新领域" && last(trPath).default_target_lang === "en", "Index 独立保存后，主表 PUT 不会恢复旧的 index_* 值");
       find('#tr-translation input[type="checkbox"]').click(); await tick();
       check(keys(last(activityPath)) === "ai_activity_enabled", "B站活动开关独立写入");
