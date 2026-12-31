@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "videoroll/render_recovery.h"
 
 #include "render_receipt.h"
@@ -5,6 +6,7 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -25,6 +27,13 @@
 
 #define EXECUTION_EXPIRED \
     " AND (e.state='queued' OR (e.state IN ('running','uploading') AND e.lease_until<=now()))"
+
+#define UPLOAD_READY NATIVE_AWAITING PARENT_READY EXECUTION_EXPIRED \
+    " AND e.uploaded_asset_id IS NOT NULL"
+#define TERMINAL_READY NATIVE_AWAITING \
+    " AND t.status::text<>'canceled' AND e.state IN ('completed','failed')"
+
+enum { RECOVERY_BATCH_MAX = 100, UUID_TEXT_SIZE = 37, RECEIPT_COLUMNS = 10 };
 
 static bool execute(vr_db_pool *database, const char *sql, const char *execution_id,
                     vr_error *error) {
@@ -138,16 +147,66 @@ done:
     return okay;
 }
 
-static vr_render_receipt read_receipt(const vr_db_result *rows, size_t row) {
+/* A pool result owns its connection. Only retain IDs across the scan so
+ * recovery (including defer writes) also works with a single connection. */
+static bool scan_ids(vr_db_pool *database, const char *sql,
+                     char ids[RECOVERY_BATCH_MAX][UUID_TEXT_SIZE], size_t *count,
+                     vr_error *error) {
+    vr_db_result *rows = NULL;
+    if (!vr_db_query_params(database, sql, 0, NULL, &rows, error)) return false;
+    *count = vr_db_result_rows(rows);
+    bool okay = *count <= RECOVERY_BATCH_MAX;
+    for (size_t i = 0U; okay && i < *count; ++i) {
+        size_t length;
+        const char *id = vr_db_result_value(rows, i, 0U, &length);
+        okay = id != NULL && length == UUID_TEXT_SIZE - 1U;
+        if (okay) memcpy(ids[i], id, UUID_TEXT_SIZE);
+    }
+    vr_db_result_free(rows);
+    if (!okay) vr_error_set(error, VR_ERROR_INTERNAL, "invalid render recovery ID batch");
+    return okay;
+}
+
+static void clear_fields(char *fields[RECEIPT_COLUMNS]) {
+    for (size_t i = 0U; i < RECEIPT_COLUMNS; ++i) {
+        free(fields[i]);
+        fields[i] = NULL;
+    }
+}
+
+/* Refresh eligibility after the scan and own only one receipt's details at
+ * a time. A concurrently settled or no longer eligible row is a benign skip. */
+static bool load_fields(vr_db_pool *database, const char *sql, const char *id,
+                        char *fields[RECEIPT_COLUMNS], vr_error *error) {
+    vr_db_result *row = NULL;
+    clear_fields(fields);
+    if (!vr_db_query_params(database, sql, 1, (const char *const[]){id}, &row, error))
+        return false;
+    bool okay = true;
+    if (vr_db_result_rows(row) != 0U) {
+        for (size_t i = 0U; i < RECEIPT_COLUMNS; ++i) {
+            const char *value = vr_db_result_value(row, 0U, i, NULL);
+            if (value != NULL && (fields[i] = strdup(value)) == NULL) {
+                vr_error_set(error, VR_ERROR_OUT_OF_MEMORY, "unable to copy render recovery receipt");
+                okay = false;
+                break;
+            }
+        }
+    }
+    vr_db_result_free(row);
+    return okay;
+}
+
+static vr_render_receipt read_receipt(char *const fields[RECEIPT_COLUMNS]) {
     return (vr_render_receipt){
-        .id = vr_db_result_value(rows, row, 0U, NULL),
-        .job_id = vr_db_result_value(rows, row, 1U, NULL),
-        .task_id = vr_db_result_value(rows, row, 2U, NULL),
-        .workflow_id = vr_db_result_value(rows, row, 3U, NULL),
-        .mode = vr_db_result_value(rows, row, 4U, NULL),
-        .asset_id = vr_db_result_value(rows, row, 5U, NULL),
-        .render_spec = vr_db_result_value(rows, row, 6U, NULL),
-        .output_json = vr_db_result_value(rows, row, 7U, NULL),
+        .id = fields[0],
+        .job_id = fields[1],
+        .task_id = fields[2],
+        .workflow_id = fields[3],
+        .mode = fields[4],
+        .asset_id = fields[5],
+        .render_spec = fields[6],
+        .output_json = fields[7],
     };
 }
 
@@ -170,9 +229,10 @@ bool vr_render_recovery_tick_interruptible(vr_db_pool *database, const char *roo
         " fence_token=CASE WHEN e.uploaded_asset_id IS NULL THEN NULL ELSE e.fence_token END"
         " FROM ready WHERE e.id=ready.id";
     static const char find_uploads[] =
+        "SELECT e.id::text" UPLOAD_READY " ORDER BY e.updated_at,e.id LIMIT 4";
+    static const char read_upload[] =
         "SELECT e.id::text,e.job_id::text,e.task_id::text,e.workflow_id::text,e.mode,"
-        " e.uploaded_asset_id::text,NULL,NULL" NATIVE_AWAITING PARENT_READY EXECUTION_EXPIRED
-        " AND e.uploaded_asset_id IS NOT NULL ORDER BY e.updated_at,e.id LIMIT 4";
+        " e.uploaded_asset_id::text" UPLOAD_READY " AND e.id=$1::uuid";
     static const char defer_upload[] =
         "UPDATE render_executions e SET updated_at=now() WHERE e.id=$1::uuid"
         " AND e.runtime_engine='rust-v2' AND e.uploaded_asset_id IS NOT NULL" EXECUTION_EXPIRED;
@@ -185,14 +245,17 @@ bool vr_render_recovery_tick_interruptible(vr_db_pool *database, const char *roo
         " error_message='remote render attempt budget exhausted after worker lease expiry',"
         " finished_at=now(),updated_at=now() FROM exhausted WHERE e.id=exhausted.id";
     static const char find_terminal[] =
+        "SELECT e.id::text" TERMINAL_READY " ORDER BY e.updated_at,e.id LIMIT 100";
+    static const char read_terminal[] =
         "SELECT e.id::text,e.job_id::text,e.task_id::text,e.workflow_id::text,e.mode,"
         " e.uploaded_asset_id::text,e.render_spec::text,e.output_json::text,e.state,e.error_message"
-        NATIVE_AWAITING " AND t.status::text<>'canceled' AND e.state IN ('completed','failed')"
-        " ORDER BY e.updated_at,e.id LIMIT 100";
+        TERMINAL_READY " AND e.id=$1::uuid";
     static const char defer_terminal[] =
         "UPDATE render_executions SET updated_at=now() WHERE id=$1::uuid"
         " AND runtime_engine='rust-v2' AND state IN ('completed','failed')";
-    vr_db_result *rows = NULL;
+    char ids[RECOVERY_BATCH_MAX][UUID_TEXT_SIZE];
+    char *fields[RECEIPT_COLUMNS] = {NULL};
+    size_t count;
     bool okay = false;
 
     *settled = 0U;
@@ -202,31 +265,35 @@ bool vr_render_recovery_tick_interruptible(vr_db_pool *database, const char *roo
     if (stopped(stopping)) goto done;
     if (!execute(database, resume_paused, NULL, error)) goto done;
     if (stopped(stopping)) goto done;
-    if (!vr_db_query_params(database, find_uploads, 0, NULL, &rows, error)) goto done;
-    for (size_t i = 0U; i < vr_db_result_rows(rows); ++i) {
+    if (!scan_ids(database, find_uploads, ids, &count, error)) goto done;
+    for (size_t i = 0U; i < count; ++i) {
         if (stopped(stopping)) goto done;
-        vr_render_receipt receipt = read_receipt(rows, i);
+        if (!load_fields(database, read_upload, ids[i], fields, error)) goto done;
+        if (!fields[0]) continue;
+        if (stopped(stopping)) goto done;
+        vr_render_receipt receipt = read_receipt(fields);
         if (!recover_upload(database, root, &receipt, stopping)) {
             if (stopped(stopping)) goto done;
             (void)fprintf(stderr, "uploaded render recovery deferred: %s\n", receipt.id);
             if (!execute(database, defer_upload, receipt.id, error)) goto done;
         }
     }
-    vr_db_result_free(rows);
-    rows = NULL;
     if (stopped(stopping)) goto done;
     if (!execute(database, fail_exhausted, NULL, error)) goto done;
     if (stopped(stopping)) goto done;
-    if (!vr_db_query_params(database, find_terminal, 0, NULL, &rows, error)) goto done;
-    for (size_t i = 0U; i < vr_db_result_rows(rows); ++i) {
+    if (!scan_ids(database, find_terminal, ids, &count, error)) goto done;
+    for (size_t i = 0U; i < count; ++i) {
         if (stopped(stopping)) goto done;
-        vr_render_receipt receipt = read_receipt(rows, i);
-        const char *state = vr_db_result_value(rows, i, 8U, NULL);
+        if (!load_fields(database, read_terminal, ids[i], fields, error)) goto done;
+        if (!fields[0]) continue;
+        if (stopped(stopping)) goto done;
+        vr_render_receipt receipt = read_receipt(fields);
+        const char *state = fields[8];
         int status = 500;
         if (strcmp(state, "completed") == 0) {
             status = vr_render_replay_completed(database, root, &receipt);
         } else {
-            const char *message = vr_db_result_value(rows, i, 9U, NULL);
+            const char *message = fields[9];
             if (message == NULL) message = "remote render failed";
             (void)vr_render_settle_failed(database, receipt.job_id, receipt.id,
                                           message, strlen(message), &status);
@@ -241,7 +308,7 @@ bool vr_render_recovery_tick_interruptible(vr_db_pool *database, const char *roo
     }
     okay = true;
 done:
-    vr_db_result_free(rows);
+    clear_fields(fields);
     return okay || stopped(stopping);
 }
 
