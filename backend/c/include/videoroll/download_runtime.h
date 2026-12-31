@@ -116,6 +116,9 @@ bool vr_worker_reconcile_exhausted(vr_db_pool *database,unsigned long *changed,v
 /* Only resident downloads. Synchronous downloads remain HTTP-owned. */
 bool vr_worker_reconcile_exhausted_downloads(vr_db_pool *database, unsigned long *changed,
                                              vr_error *error);
+/* Only current subtitle jobs with an absent or safely expired mirror. */
+bool vr_worker_reconcile_exhausted_subtitles(vr_db_pool *database, unsigned long *changed,
+                                             vr_error *error);
 /* Only local/remote render stages, excluding remote Worker receipts. */
 bool vr_worker_reconcile_exhausted_renders(vr_db_pool *database, unsigned long *changed,
                                           vr_error *error);

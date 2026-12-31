@@ -627,6 +627,21 @@ bool vr_download_worker_scope_defer(vr_db_pool *database, const vr_download_job_
     " AND NOT EXISTS(SELECT 1 FROM vr2_dubbing_runs WHERE job_id=j.id)" \
     " AND NOT EXISTS(SELECT 1 FROM vr2_workflows n WHERE n.task_id=t.id AND n.generation>w.generation))"
 
+/* A crash may precede mirror creation. If a mirror exists, require
+ * positive ownership evidence before retiring it with the operation. */
+#define SUBTITLE_EXHAUSTED_SCOPE(lock) \
+    " FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id AND w.task_id=j.task_id" \
+    " JOIN tasks t ON t.id=j.task_id WHERE j.stage='subtitle' AND w.current_stage=j.stage" \
+    " AND w.state='running' AND w.generation=j.generation AND t.runtime_owner='rust'" \
+    " AND t.stopped_status IS NULL AND t.status NOT IN ('failed','canceled','published','publishing')" \
+    " AND j.external_ticket IS NULL AND j.attempts>=j.max_attempts" \
+    " AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))" \
+    " AND NOT EXISTS(SELECT FROM vr2_workflows n WHERE n.task_id=t.id AND n.generation>w.generation)" \
+    " AND (NOT EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=j.id) OR EXISTS(" \
+    " SELECT FROM subtitle_jobs s WHERE s.id=j.id AND s.task_id=j.task_id AND s.operation_key=j.operation_key" \
+    " AND ((s.status='queued' AND s.lease_owner IS NULL AND s.lease_until IS NULL)" \
+    " OR (s.status='running' AND s.lease_owner=j.lease_token::text AND s.lease_until<=clock_timestamp()))" lock "))"
+
 static bool worker_exhausted_limits(vr_db_transaction *tx, vr_error *error) {
     vr_db_result *settings=NULL;
     const bool okay=vr_db_transaction_query(tx,
@@ -656,6 +671,23 @@ static bool worker_reconcile_exhausted_one(vr_db_pool *database,const char *id,
         " AND state='running' FOR UPDATE",2,(const char *const[]){flow,task},&row,error)) goto done;
     if (vr_db_result_rows(row)==0U) {okay=true;goto done;}
     vr_db_result_free(row);row=NULL;
+    const bool subtitle_scope=!strcmp(scope,"subtitle");
+    bool has_mirror=false;
+    if (subtitle_scope) {
+        const char *identity[]={id,task,flow};
+        if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_jobs WHERE id=$1::uuid AND task_id=$2::uuid"
+            " AND workflow_id=$3::uuid AND stage='subtitle' FOR UPDATE SKIP LOCKED",3,identity,&row,error)) goto done;
+        if (!vr_db_result_rows(row)) {okay=true;goto done;}
+        vr_db_result_free(row);row=NULL;
+        /* Re-read in a new snapshot after locking the job, then lock its
+         * mirror before clearing the operation's original lease token. */
+        if (!vr_db_transaction_query(tx,"SELECT EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=j.id)"
+            SUBTITLE_EXHAUSTED_SCOPE(" FOR UPDATE OF s SKIP LOCKED")
+            " AND j.id=$1::uuid AND j.task_id=$2::uuid AND j.workflow_id=$3::uuid",3,identity,&row,error)) goto done;
+        if (!vr_db_result_rows(row)) {okay=true;goto done;}
+        has_mirror=!strcmp(vr_db_result_value(row,0,0,NULL),"t");
+        vr_db_result_free(row);row=NULL;
+    }
     if (!vr_db_transaction_query(tx,
         "UPDATE vr2_jobs j SET state='failed',last_error=$4,lease_token=NULL,lease_until=NULL,"
         " finished_at=now(),updated_at=now()"
@@ -663,7 +695,8 @@ static bool worker_reconcile_exhausted_one(vr_db_pool *database,const char *id,
         " AND j.stage<>'publish' AND j.attempts>=j.max_attempts"
         " AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))"
         " AND EXISTS(SELECT 1 FROM vr2_workflows w WHERE w.id=j.workflow_id AND w.state='running'"
-        " AND ($5='all' OR ($5='download' AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=j.task_id AND " VR_DOWNLOAD_RESIDENT_SCOPE "))"
+        " AND ($5='all' OR ($5='subtitle' AND j.stage='subtitle')"
+        " OR ($5='download' AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=j.task_id AND " VR_DOWNLOAD_RESIDENT_SCOPE "))"
         " OR ($5='youdub' AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=j.task_id AND " YOUDUB_EXHAUSTED_SCOPE "))"
         " OR ($5='render' AND j.stage='render' AND w.task_id=j.task_id"
         " AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=j.task_id AND t.stopped_status IS NULL)"
@@ -678,11 +711,11 @@ static bool worker_reconcile_exhausted_one(vr_db_pool *database,const char *id,
     if (vr_db_result_rows(updated)!=1U || !stage || !attempts) {
         vr_error_set(error,VR_ERROR_INTERNAL,"invalid exhausted job update");goto done;
     }
-    if (strcmp(stage,"subtitle")==0 &&
+    if (strcmp(stage,"subtitle")==0 && (!subtitle_scope || has_mirror) &&
         !download_settlement_command(tx,
         "UPDATE subtitle_jobs s SET status='failed',error_message=$2,lease_owner=NULL,lease_until=NULL,"
-        " updated_at=now() FROM vr2_jobs j WHERE j.id=$1::uuid AND s.id=j.id AND s.operation_key=j.operation_key",
-        2,(const char *const[]){id,message},false,error)) goto done;
+        " updated_at=now() FROM vr2_jobs j WHERE j.id=$1::uuid AND s.id=j.id AND s.task_id=j.task_id AND s.operation_key=j.operation_key",
+        2,(const char *const[]){id,message},has_mirror,error)) goto done;
     if (!vr_db_transaction_query(tx,
         "SELECT $2::text='dubbing' AND COALESCE((configuration->'parallel_echo'='true'::jsonb"
         " OR configuration->'parallel_youdub'='true'::jsonb),false) AND current_stage<>'dubbing'"
@@ -1321,8 +1354,10 @@ static bool reconcile_exhausted(vr_db_pool *database, const char *scope,
         return false;
     }
     *changed=0UL;
-    if (!vr_db_transaction_begin_read_only(database,&scan,error) || !worker_exhausted_limits(scan,error) ||
-        !vr_db_transaction_query(scan,
+    const bool subtitle_scope=!strcmp(scope,"subtitle");
+    static const char subtitles[]="SELECT j.id::text,j.task_id::text,j.workflow_id::text"
+        SUBTITLE_EXHAUSTED_SCOPE("") " ORDER BY j.updated_at,j.id LIMIT 100";
+    static const char other[]=
         "SELECT j.id::text,j.task_id::text,j.workflow_id::text FROM vr2_jobs j"
         " JOIN vr2_workflows w ON w.id=j.workflow_id JOIN tasks t ON t.id=j.task_id"
         " WHERE t.runtime_owner='rust' AND t.status<>'canceled'::task_status"
@@ -1335,7 +1370,10 @@ static bool reconcile_exhausted(vr_db_pool *database, const char *scope,
         " AND NOT EXISTS(SELECT 1 FROM vr2_workflows newer"
         " WHERE newer.task_id=j.task_id AND newer.generation>w.generation)))"
         " AND (j.state='pending' OR (j.state='running' AND (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())))"
-        " ORDER BY j.updated_at,j.id LIMIT 100",1,(const char *const[]){scope},&candidates,error)) goto done;
+        " ORDER BY j.updated_at,j.id LIMIT 100";
+    if (!vr_db_transaction_begin_read_only(database,&scan,error) || !worker_exhausted_limits(scan,error) ||
+        !vr_db_transaction_query(scan,subtitle_scope?subtitles:other,subtitle_scope?0:1,
+                                 subtitle_scope?NULL:(const char *const[]){scope},&candidates,error)) goto done;
     if (vr_db_result_columns(candidates)!=3U || vr_db_result_rows(candidates)>100U) {
         vr_error_set(error,VR_ERROR_INTERNAL,"invalid exhausted job candidates");goto done;
     }
@@ -1379,6 +1417,11 @@ bool vr_worker_reconcile_exhausted(vr_db_pool *database, unsigned long *changed,
 bool vr_worker_reconcile_exhausted_downloads(vr_db_pool *database, unsigned long *changed,
                                              vr_error *error) {
     return reconcile_exhausted(database, "download", changed, error);
+}
+
+bool vr_worker_reconcile_exhausted_subtitles(vr_db_pool *database, unsigned long *changed,
+                                             vr_error *error) {
+    return reconcile_exhausted(database, "subtitle", changed, error);
 }
 
 bool vr_worker_reconcile_exhausted_renders(vr_db_pool *database, unsigned long *changed,
