@@ -5,6 +5,7 @@
 #include "videoroll/native_subtitle_lease.h"
 
 bool vr_dubbing_runtime_ready(const vr_config *config);
+void vr_dubbing_observe(vr_db_pool *db,const char *state,const char *job,int error_code);
 bool vr_worker_reconcile_exhausted_youdub(vr_db_pool *database,unsigned long *changed,vr_error *error);
 
 /* One scoped YouDub inference or a pinned, render-only continuation.

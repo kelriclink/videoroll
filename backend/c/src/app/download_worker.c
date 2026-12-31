@@ -73,6 +73,7 @@ int vr_media_worker_main(vr_media_role worker) {
     }
 
     vr_db_pool *database = NULL;
+    const bool observe = dubbing && !dubbing_skip;
     vr_subtitle_cursor subtitle = {0};
     int status = 0;
     if (worker == VR_MEDIA_SUBTITLE) vr_asr_runtime_start(config.storage_root);
@@ -85,7 +86,9 @@ int vr_media_worker_main(vr_media_role worker) {
         if (vr_asr_runtime_poll() && delay>1) delay=1;
         /* One slot per process. The claim transaction enforces shared capacity.
          * After an ambiguous commit, only a fresh DB claim may resume work. */
+        bool connecting = !database;
         bool okay = database || vr_db_pool_open(config.database_url, 1U, 10U, &database, &error);
+        if (observe && connecting && okay) vr_dubbing_observe(database,"running",NULL,0);
         if (okay && !stopping && worker != VR_MEDIA_SUBTITLE && !dubbing_skip) {
             okay = (dubbing ? vr_worker_reconcile_exhausted_youdub :
                     render ? vr_worker_reconcile_exhausted_renders : vr_worker_reconcile_exhausted_downloads)
@@ -117,6 +120,8 @@ int vr_media_worker_main(vr_media_role worker) {
                 okay = vr_render_local_tick(database, &config, NULL, NULL, &settled, &error);
             }
         }
+        if (observe && database && !stopping)
+            vr_dubbing_observe(database,okay?"idle":"fault",NULL,okay?0:(int)error.code);
         if (!okay) {
             (void)fprintf(stderr, "%s iteration failed (code %d), reconnecting in 5s\n",
                           role, (int)error.code);
@@ -135,6 +140,7 @@ int vr_media_worker_main(vr_media_role worker) {
         }
     }
     vr_asr_runtime_close();
+    if (observe && database) vr_dubbing_observe(database,"not_started",NULL,0);
     if (database) vr_db_pool_close(database);
     return status;
 }

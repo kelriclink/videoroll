@@ -16,6 +16,45 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Only the long-lived inference role registers. Never advertise skip-only
+ * processes or one-off ticks. Observation must not change job outcomes. */
+static _Thread_local char worker_id[37];
+void vr_dubbing_observe(vr_db_pool *db,const char *state,const char *job,int error_code) {
+    static const char sql[] =
+        "WITH identity AS (SELECT COALESCE(NULLIF($1,''),gen_random_uuid()::text) id),"
+        " prune AS (DELETE FROM app_settings WHERE $1='' AND key LIKE 'runtime:dubbing:%'"
+        " AND updated_at<now()-interval '1 day')"
+        " INSERT INTO app_settings AS s(key,value_json,updated_at)"
+        " SELECT 'runtime:dubbing:'||id,jsonb_build_object('worker_id',id,'role','dubbing-worker',"
+        " 'hostname',$2::text,'pid',$3::int,'started_at',now(),'last_heartbeat_at',now(),'ttl_seconds',15,"
+        " 'last_successful_poll_at',CASE WHEN $4 IN ('idle','busy') THEN now() END,"
+        " 'state',$4::text,'current_job_id',$5::text,'last_error',NULLIF($6,'0')),now() FROM identity"
+        " ON CONFLICT(key) DO UPDATE SET updated_at=now(),value_json=excluded.value_json||"
+        " jsonb_build_object('started_at',s.value_json->'started_at','last_successful_poll_at',"
+        " CASE WHEN $4='idle' OR ($4='busy' AND s.value_json->>'current_job_id' IS DISTINCT FROM $5)"
+        " THEN to_jsonb(now()) ELSE s.value_json->'last_successful_poll_at' END) RETURNING value_json->>'worker_id'";
+    char host[256]={0},pid[24],code[24];
+    if (gethostname(host,sizeof(host)-1)) strcpy(host,"unknown");
+    snprintf(pid,sizeof(pid),"%ld",(long)getpid());
+    snprintf(code,sizeof(code),"%d",error_code);
+    const char *p[]={worker_id,host,pid,state,job,code};
+    vr_error e={0};vr_db_result *r=NULL;vr_db_transaction *tx=NULL;
+    if (!vr_db_transaction_begin(db,&tx,&e) ||
+        !vr_db_transaction_query(tx,"SET LOCAL statement_timeout='250ms'",0,NULL,&r,&e)) goto failed;
+    vr_db_result_free(r);r=NULL;
+    if (!vr_db_transaction_query(tx,sql,6,p,&r,&e) || vr_db_result_rows(r)!=1) goto failed;
+    const char *id=vr_db_result_value(r,0,0,NULL);
+    if (!id || strlen(id)!=36U) goto failed;
+    memcpy(worker_id,id,sizeof(worker_id));
+    vr_db_result_free(r);
+    if (!vr_db_transaction_commit(tx,&e)) fprintf(stderr,"dubbing-worker heartbeat commit failed\n");
+    return;
+failed:
+    vr_db_result_free(r);
+    if (tx) vr_db_transaction_rollback(tx);
+    fprintf(stderr,"dubbing-worker heartbeat failed (code %d)\n",(int)e.code);
+}
+
 /* UUIDv5 in the OID namespace used by the Rust bridge and renderer. */
 static bool named_id(const char *label,const char *id,char out[37],vr_error *error) {
     unsigned char name[128]={0x6b,0xa7,0xb8,0x12,0x9d,0xad,0x11,0xd1,0x80,0xb4,0,0xc0,0x4f,0xd4,0x30,0xc8};
@@ -134,6 +173,7 @@ bool vr_dub_renew(vr_dubbing *d,vr_error *error) {
     }
     vr_db_result_free(row);
     if (!ok) d->lost=true;
+    else if (*worker_id) vr_dubbing_observe(d->db,"busy",d->lease.job_id,0);
     return ok;
 }
 
@@ -280,6 +320,7 @@ static bool run_tick(vr_db_pool *db,const vr_config *config,const char *task,
     bool claimed=false;
     if (!claim(&d,task,workflow,&claimed,error)) return false;
     if (!claimed) return true;
+    if (*worker_id) vr_dubbing_observe(db,"busy",d.lease.job_id,0);
     vr_db_result *row=NULL;
     yyjson_doc *result=NULL;
     bool ok=named_id("YouDub",d.lease.workflow_id,d.native,error)&&named_id("remote-render",d.lease.job_id,d.ticket,error)&&

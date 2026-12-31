@@ -199,6 +199,33 @@ done:
     vr_db_result_free(result); if (tx) vr_db_transaction_rollback(tx);
     return okay;
 }
+/* A successful poll, not a configured slot or queued job, proves readiness.
+ * Prefer a live poller over stale/crashed peers, then the newest evidence. */
+static bool worker_summary(vr_db_pool *db,bool configured,bool paused,
+                           vr_json_document **wrapper,vr_error *error) {
+    static const char sql[]=
+        "WITH evidence AS (SELECT value_json v,updated_at,CASE"
+        " WHEN value_json->>'state'='not_started' THEN 'not_started'"
+        " WHEN updated_at NOT BETWEEN now()-interval '15 seconds' AND now() THEN 'heartbeat_timeout'"
+        " WHEN value_json->>'state' IN ('running','fault') THEN value_json->>'state'"
+        " WHEN value_json->>'state' IN ('idle','busy') AND value_json->>'last_successful_poll_at' IS NOT NULL"
+        " AND value_json->>'last_heartbeat_at' IS NOT NULL THEN CASE WHEN $1::boolean THEN 'paused'"
+        " ELSE value_json->>'state' END ELSE 'unknown' END AS state FROM app_settings"
+        " WHERE key LIKE 'runtime:dubbing:%' AND key='runtime:dubbing:'||(value_json->>'worker_id')"
+        " AND value_json->>'role'='dubbing-worker')"
+        " SELECT jsonb_build_object('worker',v||jsonb_build_object('state',state,'available',state IN ('idle','busy')))::text"
+        " FROM evidence ORDER BY (state IN ('idle','busy','paused')) DESC,updated_at DESC LIMIT 1";
+    vr_db_result *r=NULL;
+    const char *shape="{\"worker\":{\"state\":\"unknown\",\"available\":false}}";
+    vr_error probe={0};
+    if (!configured) shape="{\"worker\":{\"state\":\"unconfigured\",\"available\":false}}";
+    else if (vr_db_query_params(db,sql,1,(const char *[]){paused?"true":"false"},&r,&probe))
+        shape=vr_db_result_rows(r)?vr_db_result_value(r,0,0,NULL):
+            "{\"worker\":{\"state\":\"not_started\",\"available\":false}}";
+    bool ok=shape && vr_json_parse(shape,strlen(shape),strlen(shape),wrapper,error);
+    vr_db_result_free(r);
+    return ok;
+}
 static bool truth(const vr_json_document *doc,const char *key,bool fallback) {
     bool value; return doc && vr_json_object_bool(doc,key,&value)?value:fallback;
 }
@@ -216,11 +243,9 @@ unsigned int vr_dubbing_status(const vr_config *config,vr_db_pool *db,bool summa
         bool okay=vr_index_echo_status(db,flag,&out,&error);
         if (okay && summary) {
             char *json=NULL;
-            const char *shape=config->worker_count>0?"{\"worker\":{\"state\":\"active\",\"available\":true}}":
-                "{\"worker\":{\"state\":\"inactive\",\"available\":false}}";
             okay=vr_json_write(out,&json,&length,&error)&&
                 vr_json_parse(json,length,length,&native,&error)&&
-                vr_json_parse(shape,strlen(shape),strlen(shape),&wrapper,&error)&&
+                worker_summary(db,false,false,&wrapper,&error)&&
                 vr_json_object_copy_value(wrapper,"native",native,vr_json_root_value(native),&error);
             free(json);
         }
@@ -293,13 +318,12 @@ unsigned int vr_dubbing_status(const vr_config *config,vr_db_pool *db,bool summa
 #undef S
 #undef N
     if (summary) {
-        const char *shape=config->worker_count>0?"{\"worker\":{\"state\":\"active\",\"available\":true}}":
-            "{\"worker\":{\"state\":\"inactive\",\"available\":false}}";
         char *native_body=NULL;
         bool parsed=vr_json_write(out,&native_body,&length,&error) &&
             vr_json_parse(native_body,length,length,&native,&error);
         free(native_body);
-        if (!parsed || !vr_json_parse(shape,strlen(shape),strlen(shape),&wrapper,&error) ||
+        if (!parsed || !worker_summary(db,config->youdub_runtime && *config->youdub_runtime,
+                                       control && !enabled,&wrapper,&error) ||
             !vr_json_object_copy_value(wrapper,"native",native,vr_json_root_value(native),&error)) goto done;
     }
     (void)vr_json_write(summary?wrapper:out,body,&length,&error);

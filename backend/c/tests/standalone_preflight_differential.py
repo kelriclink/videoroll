@@ -46,6 +46,8 @@ def main():
             config = env | (override or {})
             reference = report(fixture.RUST, config, startup)
             native = report(fixture.C, config, startup)
+            for group in native['outbox']['groups']:
+                assert group.pop('eligibility') in {'COMPLETED','CONSUMABLE','DEFERRED','UNSUPPORTED','RECONCILE_REQUIRED'}
             assert reference == native, (name, reference, native)
             assert native["ready"] is ready, (name, native)
             assert snapshot() == before, (name, "preflight changed data")
@@ -104,7 +106,8 @@ def main():
                     "INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,task_name,operation_key,status,args_json) VALUES "
                     f"(gen_random_uuid(),'publish.dispatch','publish_job','{job}','social_publisher.process_job','{operation}',"
                     f"'native_pending',jsonb_build_object('args',jsonb_build_array('{job}'))),"
-                    f"(gen_random_uuid(),'fixture','batch','{batch}','rust.publish.cleanup','native-batch','native_pending','{{}}');"
+                    f"(gen_random_uuid(),'publish.cleanup','publish_batch','{batch}','rust.publish.cleanup','publish-cleanup:{batch}',"
+                    f"'native_pending',jsonb_build_object('args',jsonb_build_array('{legacy}','{batch}')));"
                     "INSERT INTO operation_inbox(id,operation_key,runtime_engine,status,request_json) VALUES "
                     f"(gen_random_uuid(),'{operation}','rust-sau-publish','pending',jsonb_build_object('job_id','{job}'))")
         groups = check("queued native SAU requires features")["outbox"]["groups"]

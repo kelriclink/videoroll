@@ -12,7 +12,7 @@ type NativeControl = {
   engine?: string; installed: boolean; enabled: boolean; accepting_jobs: boolean;
   active_jobs: number; busy: boolean; message: string; model?: string; service_state?: string;
 };
-type EngineStatus = { native: NativeControl; worker: { state: string } };
+type EngineStatus = { native: NativeControl; worker: { state: string; available: boolean } };
 const ACTIVE = new Set(["queued", "preparing", "synthesizing", "aligning",
                         "mixing", "pause_requested", "cancel_requested"]);
 const LABELS: Record<string, string> = {
@@ -61,7 +61,7 @@ export function TaskDetailDubbing({
     subtitles[0]?.id ?? "";
   const latest = jobs[0];
   const active = jobs.some((job) => ACTIVE.has(job.status));
-  const ready = statusError === null && status !== null && ["youdub:voxcpm2", "youdub:moss-tts"].includes(status.native.engine ?? "") && status.native.accepting_jobs && status.worker.state === "active";
+  const ready = statusError === null && status !== null && ["youdub:voxcpm2", "youdub:moss-tts"].includes(status.native.engine ?? "") && status.native.accepting_jobs && status.worker.available === true;
   const canSubmit = Boolean(ready && selectedSubtitle && rawVideos.length === 1 &&
     !active && !busy && task?.status !== "CANCELED");
 
@@ -187,7 +187,7 @@ export function TaskDetailDubbing({
     </div>
     <p className="text-sm">模型：{!status ? "未知" : status.native.installed ? (status.native.model ?? "VoxCPM2") : "尚未安装"} ·
       控制：{!status ? "未知" : status.native.enabled ? "已启用" : "未启用"} ·
-      Worker：{!status ? "未知" : status.worker.state === "active" ? "运行中" : "未运行"}</p>
+      配音 Worker：{!status ? "未知" : status.worker.available ? "运行中" : "不可用"}</p>
     <div className="grid gap-3 md:grid-cols-2">
       <label className="text-sm">中文稿
         <select value={selectedSubtitle} onChange={(event) => setSubtitleId(event.target.value)}

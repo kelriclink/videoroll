@@ -275,6 +275,8 @@ def drill(f, rust, c):
     tables = ("tasks", "pipeline_runs", "publish_jobs", "publish_batches", "operation_inbox", "outbox_events", "workflow_events")
     before = snapshot(f, *tables)
     native = report(cs("c-preflight", "standalone-preflight"))
+    for group in native['outbox']['groups']:
+        assert group.pop('eligibility') in {'COMPLETED','CONSUMABLE','DEFERRED','UNSUPPORTED','RECONCILE_REQUIRED'}
     assert snapshot(f, *tables) == before
     reference = report(rs("rust-preflight", "standalone-preflight"))
     assert snapshot(f, *tables) == before

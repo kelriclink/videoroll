@@ -65,7 +65,9 @@ def paired(ports,**expected):
     native=compare(ports,NATIVE,AUTH)
     assert native[0]==native[1] and native[0].status==200, native
     for key,value in expected.items():assert native[0].body[key]==value,(key,native)
-    exact(ports,SUMMARY,json_response(200,{"native":native[0].body,"worker":{"state":"active","available":True}}),AUTH)
+    # Rust reports configured capacity; C requires a successful resident poll.
+    for port,worker in zip(ports,({"state":"active","available":True},{"state":"not_started","available":False}),strict=True):
+        assert request(port,SUMMARY,AUTH)==json_response(200,{"native":native[0].body,"worker":worker})
     return native[0].body
 
 def main():
