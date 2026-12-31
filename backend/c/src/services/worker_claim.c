@@ -952,9 +952,9 @@ int vr_worker_claim(vr_db_pool *db, const char *storage_root,
     bool stale = strcmp(vr_db_result_value(row, 0U, 2U, NULL), "t") == 0;
     int max_concurrency = atoi(vr_db_result_value(row, 0U, 3U, NULL));
     bool dub_capability = strcmp(vr_db_result_value(row, 0U, 4U, NULL), "t") == 0;
-    code = check_request(request);
-    if (code == 204) goto no_work;
-    if (code != 200) goto done;
+    int validation = check_request(request);
+    if (validation == 204) goto no_work;
+    if (validation != 200) { code = validation; goto done; }
     if (draining || stale || strcmp(status, "paused") == 0 || strcmp(status, "draining") == 0)
         goto no_work;
     vr_db_result_free(row); row = NULL;
@@ -1161,12 +1161,7 @@ done:
     free(receipt_ass_key);
     free(receipt_srt_key);
     vr_json_document_free(request);
-    if (code == 200 && *response == NULL) {
-        char *fallback_copy = malloc(sizeof(empty_claim));
-        if (fallback_copy != NULL) memcpy(fallback_copy, empty_claim, sizeof(empty_claim));
-        *response = fallback_copy;
-        if (*response == NULL) code = 500;
-    }
+    if (code == 200 && *response == NULL) code = 500;
     vr_crypto_clear(auth_hash, sizeof(auth_hash));
     vr_crypto_clear(fence, sizeof(fence));
     return code;
