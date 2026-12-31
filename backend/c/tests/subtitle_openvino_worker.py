@@ -9,7 +9,7 @@ import tempfile
 import time
 
 os.environ.setdefault("VIDEOROLL_RUST_TEST_BINARY", "/nonexistent/no-rust-worker")
-from native_media_pipeline import subtitle_worker
+from native_media_pipeline import resident
 import source_recovery_differential as f
 from subtitle_external_tick import fixture, job, setting, sql, subtitle_dir
 
@@ -32,7 +32,7 @@ def run(root, db, model):
                     "adelay=400,apad=pad_dur=1", "-c:v", "libx264", "-threads", "1",
                     "-c:a", "aac", "-shortest", str(audio)], check=True, timeout=20)
     ids = fixture(root, audio)
-    with subtitle_worker(root, env) as proc:
+    with resident(root, env, "subtitle-worker") as proc:
         deadline = time.monotonic() + 240
         while time.monotonic() < deadline:
             state, attempts, result, error = job(ids)

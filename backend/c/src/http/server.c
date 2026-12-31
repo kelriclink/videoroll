@@ -99,6 +99,8 @@
 #include "videoroll/dubbing_engine_control_draft.h"
 #include "videoroll/dubbing_batch_settings.h"
 #include "videoroll/bilibili_discovery.h"
+#include "videoroll/consumer_ready.h"
+#include "../services/subtitle_asr_paths.h"
 
 #include <libwebsockets.h>
 #include "videoroll/vr_executor.h"
@@ -1455,6 +1457,33 @@ static void clear_task_read(struct task_read_job *job) {
     vr_json_payload_clear(&job->payload);
     free(job);
 }
+/* Resolve columns in the API search path without taking locks on hot tables.
+ * A missing relation resolves to NULL, which cannot match pg_attribute. */
+static const char ready_sql[] =
+    "SELECT 1 WHERE NOT EXISTS (SELECT FROM (VALUES "
+    "('tasks','id source_type source_url source_license source_proof_url status stopped_status priority created_by error_code error_message retry_count created_at updated_at'),"
+    "('task_media_summary','task_id storage_key title author duration_seconds thumbnail_url'),"
+    "('app_settings','key value_json'),"
+    "('publish_jobs','id task_id platform state upload_active upload_progress updated_at'),"
+    "('vr2_jobs','id workflow_id stage state'),('vr2_workflows','id task_id'),"
+    "('assets','task_id storage_key')) AS r(rel,cols) "
+    "CROSS JOIN LATERAL string_to_table(cols,' ') AS c(col) "
+    "WHERE NOT EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid=to_regclass(rel) "
+    "AND a.attname=col::name AND NOT a.attisdropped))";
+
+static bool ready_local_workers(void) {
+    const char *root = getenv("VIDEOROLL_C_WORKER_PID_ROOT");
+    if (!root) return true; /* API-only hosts have no local consumer contract. */
+    if (*root != '/' || !vr_asr_openvino_installed()) return false;
+    struct stat st;
+    if (stat(vr_asr_native_path(), &st) || !S_ISREG(st.st_mode)) return false;
+    static const char *roles[] = {"download-worker", "subtitle-worker", "render-worker",
+                                  "dubbing-worker", "publish-worker"};
+    for (size_t i = 0; i < sizeof roles / sizeof roles[0]; ++i)
+        if (!vr_consumer_ready(root, roles[i])) return false;
+    return true;
+}
+
 static void *run_task_read(void *arg) {
     struct task_read_job *job = arg;
     const vr_http_context *ctx = job->context;
@@ -1475,7 +1504,8 @@ static void *run_task_read(void *arg) {
         break;
     case READY_PROBE: {
         vr_db_result *result = NULL;
-        if (vr_db_query_params(ctx->database, "SELECT 1", 0, NULL, &result, &error)) {
+        if (vr_db_query_params(ctx->database, ready_sql, 0, NULL, &result, &error) &&
+            vr_db_result_rows(result) == 1 && ready_local_workers()) {
             job->payload.data = strdup("{\"database\":\"ok\"}");
             job->result = VR_TASK_READ_OK;
         }
@@ -8864,7 +8894,9 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if (session->completed_read) {
             struct task_read_job *job = session->completed_read;
             session->completed_read = NULL;
-            int rc = respond_task_read(wsi, session, job->result, &job->payload);
+            int rc = job->kind == READY_PROBE && !job->payload.data
+                ? queue_response(wsi, session, 503U, "{\"status\":\"unavailable\"}")
+                : respond_task_read(wsi, session, job->result, &job->payload);
             clear_task_read(job);
             return rc;
         }
