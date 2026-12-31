@@ -140,8 +140,9 @@
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
 typedef enum {VR_FS_WORKDIR,VR_FS_WORKDIR_CLEANUP,VR_FS_TERMINAL_CLEANUP,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_P2_RESOLVE,VR_FS_SAU_RESOLVE,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_BILI_ACCOUNT_SAVE,VR_FS_BILI_ACCOUNT_DISABLE,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_WHISPER,VR_FS_MODEL_DOWNLOAD_EMBEDDING,VR_FS_MODEL_REMOVE_WHISPER,VR_FS_MODEL_REMOVE_EMBEDDING,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_BILI_DIRECT,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK,VR_FS_DUB_ENGINE_CONTROL,VR_FS_DUB_BATCH,VR_FS_DUB_MOSS_BATCH,VR_FS_DUB_PROVIDER,VR_FS_YOUTUBE_SOURCE_CREATE,VR_FS_YOUTUBE_SCAN_IDENTITY,VR_FS_YOUTUBE_SCAN_ROW,VR_FS_YOUTUBE_DOWNLOAD,VR_FS_SAU_LOGIN_START,VR_FS_SAU_PUBLISH,VR_FS_SAU_ACCOUNT_IMPORT,VR_FS_EGRESS_FETCH,
-               VR_FS_SUBTITLE_RECOVER,VR_FS_DUBBING_RECOVER,
-               VR_FS_STORAGE_SETTINGS_GET,VR_FS_STORAGE_SETTINGS_PUT} vr_http_fs_kind;
+                VR_FS_SUBTITLE_RECOVER,VR_FS_DUBBING_RECOVER,
+                VR_FS_WORKER_OUTPUT_UPLOAD_FINISH,VR_FS_TASK_UPLOAD_FINISH,
+                VR_FS_STORAGE_SETTINGS_GET,VR_FS_STORAGE_SETTINGS_PUT} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -276,6 +277,9 @@ struct vr_http_workdir_job {
     size_t request_length;
     char *body;
     vr_error source_io_error;
+    vr_worker_output_upload *worker_upload;
+    vr_task_upload *task_upload;
+    const char *upload_detail;
     bool storage_include_capabilities, storage_ttl_changed;
     int64_t storage_ttl_days;
 };
@@ -411,6 +415,10 @@ static bool storage_settings_kind(vr_http_fs_kind kind) {
     return kind == VR_FS_STORAGE_SETTINGS_GET || kind == VR_FS_STORAGE_SETTINGS_PUT;
 }
 
+static bool upload_finish_kind(vr_http_fs_kind kind) {
+    return kind == VR_FS_WORKER_OUTPUT_UPLOAD_FINISH || kind == VR_FS_TASK_UPLOAD_FINISH;
+}
+
 static bool cleanup_flag_enabled(const char *name);
 
 static void *workdir_job_run(void *argument) {
@@ -426,7 +434,25 @@ static void *workdir_job_run(void *argument) {
         : job->dubbing_status ? &context->dubbing_status_inflight
         : job->discovery ? &context->discovery_inflight : job->kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight :
           job->kind==VR_FS_SYSTEM_OVERVIEW ? &context->overview_inflight : &context->workdir_inflight;
-    if (storage_settings_kind(job->kind)) {
+    if (upload_finish_kind(job->kind)) {
+        size_t length = 0U;
+        /* An admitted upload settles even if the client disconnects. As in
+         * the synchronous path, finish and abort always run on one owner. */
+        if (job->kind == VR_FS_WORKER_OUTPUT_UPLOAD_FINISH) {
+            job->status = (unsigned int)vr_worker_output_upload_finish(
+                job->worker_upload, &job->body, &length, &job->upload_detail);
+            vr_worker_output_upload_abort(job->worker_upload);
+            job->worker_upload = NULL;
+        } else {
+            job->status = (unsigned int)vr_task_upload_finish(
+                job->task_upload, &job->body, &length, &job->upload_detail);
+            vr_task_upload_abort(job->task_upload);
+            job->task_upload = NULL;
+        }
+        if (job->status == 200U || job->status == 201U) {
+            if (job->body == NULL || length == 0U) job->status = 500U;
+        }
+    } else if (storage_settings_kind(job->kind)) {
         size_t length = 0U;
         vr_error error = {0};
         const bool ok = !atomic_load(&job->cancelled) && (job->kind == VR_FS_STORAGE_SETTINGS_PUT
@@ -5383,25 +5409,12 @@ static int probe_worker_output(struct lws *wsi, vr_http_session *session,
 }
 
 static int finish_worker_output_upload(struct lws *wsi, vr_http_session *session) {
-    char *response = NULL;
-    size_t response_length = 0U;
+    vr_http_context *context = lws_context_user(lws_get_context(wsi));
+    if (session->worker_upload_error == 0U && session->worker_upload != NULL) {
+        return start_workdir_job(wsi, session, context, VR_FS_WORKER_OUTPUT_UPLOAD_FINISH);
+    }
     const char *detail = session->worker_upload_detail;
-    unsigned int status = session->worker_upload_error;
-    if (status == 0U && session->worker_upload != NULL) {
-        status = (unsigned int)vr_worker_output_upload_finish(
-            session->worker_upload, &response, &response_length, &detail);
-    }
-    if (session->worker_upload != NULL) {
-        vr_worker_output_upload_abort(session->worker_upload);
-        session->worker_upload = NULL;
-    }
-    if (status == 200U) {
-        (void)response_length;
-        int queued = queue_response(wsi, session, HTTP_STATUS_OK, response);
-        free(response);
-        return queued;
-    }
-    free(response);
+    const unsigned int status = session->worker_upload_error;
     return queue_render_management_detail(
         wsi, session, status == 0U ? HTTP_STATUS_BAD_REQUEST : status,
         detail == NULL ? "invalid render worker request" : detail);
@@ -5460,32 +5473,27 @@ static int start_worker_output_upload(struct lws *wsi, vr_http_session *session,
 }
 
 static int finish_task_upload(struct lws *wsi, vr_http_session *session) {
-    char *response = NULL;
-    size_t response_length = 0U;
+    vr_http_context *context = lws_context_user(lws_get_context(wsi));
+    if (session->task_upload_error == 0U && session->task_upload != NULL) {
+        return start_workdir_job(wsi, session, context, VR_FS_TASK_UPLOAD_FINISH);
+    }
     const char *detail = session->task_upload_detail;
-    unsigned int status = session->task_upload_error;
-    if (status == 0U && session->task_upload != NULL) {
-        status = (unsigned int)vr_task_upload_finish(session->task_upload,
-            &response, &response_length, &detail);
-    }
-    if (session->task_upload != NULL) {
-        vr_task_upload_abort(session->task_upload);
-        session->task_upload = NULL;
-    }
-    if (status == HTTP_STATUS_OK || status == 201U) {
-        if (response == NULL || response_length == 0U) {
-            free(response);
-            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                                  "{\"detail\":\"internal server error\"}");
-        }
-        const int queued = queue_response(wsi, session, status, response);
-        free(response);
-        return queued;
-    }
-    free(response);
+    const unsigned int status = session->task_upload_error;
     return queue_render_management_detail(wsi, session,
         status == 0U ? HTTP_STATUS_INTERNAL_SERVER_ERROR : status,
         detail == NULL ? "internal server error" : detail);
+}
+
+/* An invalid/missing credential has no auth error. A lookup failure means
+ * the credential could not be checked; do not expose PostgreSQL diagnostics. */
+static unsigned int request_auth_status(const vr_http_context *context, bool headers_ok,
+                                        const char *authorization, const char *internal_token,
+                                        const char *cookie) {
+    vr_error error = {0};
+    if (headers_ok && vr_auth_request_authorized(context->database, context->config,
+                                                 authorization, internal_token, cookie, &error))
+        return HTTP_STATUS_OK;
+    return error.code == VR_ERROR_NONE ? HTTP_STATUS_UNAUTHORIZED : 503U;
 }
 
 static int start_task_upload(struct lws *wsi, vr_http_session *session,
@@ -5500,7 +5508,6 @@ static int start_task_upload(struct lws *wsi, vr_http_session *session,
     const char *tail = cover ? "/upload/cover" : "/upload/video";
     const char *kind = cover ? "cover" : "video";
     const char *detail = NULL;
-    vr_error auth_error;
     unsigned int status = 0U;
     int content_length;
     int transfer_encoding;
@@ -5512,10 +5519,9 @@ static int start_task_upload(struct lws *wsi, vr_http_session *session,
     if (!task_uuid_from_path(path, tail, task_id)) {
         status = HTTP_STATUS_BAD_REQUEST;
         detail = "invalid UUID";
-    } else if (!headers_ok || !vr_auth_request_authorized(context->database,
-            context->config, authorization, internal_token, cookie, &auth_error)) {
-        status = HTTP_STATUS_UNAUTHORIZED;
-        detail = "not authorized";
+    } else if ((status = request_auth_status(context, headers_ok, authorization,
+                                             internal_token, cookie)) != HTTP_STATUS_OK) {
+        detail = status == 503U ? "authentication temporarily unavailable" : "not authorized";
     } else if (!content_type_ok) {
         status = HTTP_STATUS_BAD_REQUEST;
         detail = "invalid Content-Type header";
@@ -5525,7 +5531,7 @@ static int start_task_upload(struct lws *wsi, vr_http_session *session,
             context->config->ffprobe_binary, task_id, kind,
             content_type[0] == '\0' ? NULL : content_type,
             &session->task_upload, &detail);
-        if (begin != HTTP_STATUS_OK) status = (unsigned int)begin;
+        status = begin == HTTP_STATUS_OK ? 0U : (unsigned int)begin;
     }
     vr_crypto_clear(authorization, sizeof(authorization));
     vr_crypto_clear(internal_token, sizeof(internal_token));
@@ -5725,6 +5731,11 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     job->context = context;
     job->social_accounts = social_accounts;
     job->kind = kind;
+    if (kind == VR_FS_WORKER_OUTPUT_UPLOAD_FINISH) {
+        job->worker_upload = session->worker_upload;
+    } else if (kind == VR_FS_TASK_UPLOAD_FINISH) {
+        job->task_upload = session->task_upload;
+    }
     if (kind == VR_FS_STORAGE_SETTINGS_GET) {
         job->storage_include_capabilities = session->storage_include_capabilities;
     } else if (kind == VR_FS_STORAGE_SETTINGS_PUT) {
@@ -5809,11 +5820,14 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
         session->request_body=NULL;session->request_body_length=0U;
         if(kind==VR_FS_DICTIONARY_IMPORT||kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE)session->dictionary_busy_owner=NULL;
     }
+    if (kind == VR_FS_WORKER_OUTPUT_UPLOAD_FINISH) session->worker_upload = NULL;
+    if (kind == VR_FS_TASK_UPLOAD_FINISH) session->task_upload = NULL;
     session->workdir_job = job;
     /* Keep the HTTP transaction alive through the bounded scanner, pool
      * acquisition and SQL deadlines. Never remove the connection timeout. */
     int timeout=kind==VR_FS_EGRESS_FETCH?65:model_download_kind(kind)?3620:kind==VR_FS_YOUTUBE_DOWNLOAD?3600:discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:kind==VR_FS_SYSTEM_OVERVIEW?16:(kind==VR_FS_WORKDIR_CLEANUP||kind==VR_FS_TERMINAL_CLEANUP)?3600:40;
     if (storage_settings_kind(kind)) timeout = 20;
+    if (upload_finish_kind(kind)) timeout = 120;
 #ifdef VR_WITH_KNOWLEDGE_WRITES
     if(kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_KNOWLEDGE_VALIDATE||
        kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE)timeout=225;
@@ -6320,6 +6334,12 @@ static int poll_workdir_job(struct lws *wsi, vr_http_session *session) {
     }
     session->workdir_job = NULL;
     lws_set_timeout(wsi, PENDING_TIMEOUT_HTTP_CONTENT, 10);
+    if (upload_finish_kind(job->kind) && job->status != 200U && job->status != 201U) {
+        const int queued = queue_render_management_detail(wsi, session, job->status,
+            job->upload_detail == NULL ? "internal server error" : job->upload_detail);
+        workdir_job_unref(job);
+        return queued;
+    }
     if (youtube_source_io_kind(job->kind) && job->status != 200U) {
         const int queued = youtube_source_post_error(wsi, session, false, &job->source_io_error);
         workdir_job_unref(job);
@@ -7356,17 +7376,17 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
         return queued;
     }
     if (!public_auth_endpoint(route)) {
-        const vr_http_context *request_context = context;
         const bool headers_ok = copy_header(wsi, WSI_TOKEN_HTTP_AUTHORIZATION, authorization) &&
                                 copy_internal_token_header(wsi, internal_token) &&
                                 copy_header(wsi, WSI_TOKEN_HTTP_COOKIE, cookie);
-        vr_error ignored_error;
-        if (!headers_ok || !vr_auth_request_authorized(
-                request_context->database, request_context->config,
-                authorization, internal_token, cookie, &ignored_error)) {
-            return queue_response(wsi, session, HTTP_STATUS_UNAUTHORIZED,
-                                  "{\"detail\":\"not authorized\"}");
-        }
+        const unsigned int status = request_auth_status(context, headers_ok, authorization,
+                                                        internal_token, cookie);
+        vr_crypto_clear(authorization, sizeof(authorization));
+        vr_crypto_clear(internal_token, sizeof(internal_token));
+        vr_crypto_clear(cookie, sizeof(cookie));
+        if (status != HTTP_STATUS_OK) return queue_response(wsi, session, status,
+            status == 503U ? "{\"detail\":\"authentication temporarily unavailable\"}"
+                           : "{\"detail\":\"not authorized\"}");
     }
     if (route == &task_pipeline_route) {
         return read_method ? get_task_pipeline(wsi, session, context, path)
