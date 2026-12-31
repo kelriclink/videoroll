@@ -932,6 +932,21 @@ void vr_db_transaction_rollback(vr_db_transaction *transaction) {
     (void)vr_db_transaction_rollback_checked(transaction);
 }
 
+static vr_db_transaction *take_transaction(vr_db_transaction **transaction) {
+    if (transaction == NULL) return NULL;
+    vr_db_transaction *owned = *transaction;
+    *transaction = NULL;
+    return owned;
+}
+
+bool vr_db_transaction_commit_owned(vr_db_transaction **transaction, vr_error *error) {
+    return vr_db_transaction_commit(take_transaction(transaction), error);
+}
+
+void vr_db_transaction_rollback_owned(vr_db_transaction **transaction) {
+    vr_db_transaction_rollback(take_transaction(transaction));
+}
+
 void vr_db_result_free(vr_db_result *result) {
     if (result == NULL) {
         return;
