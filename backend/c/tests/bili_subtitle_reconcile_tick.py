@@ -227,6 +227,22 @@ def exercise(db, binary, minimal):
     assert not (db.root / "no-storage").exists()
     print("PASS 30-row rollover, immediate and actual 45s passes, idle SIGTERM, no storage access", flush=True)
 
+    # Same timestamp, first 30 receipts fail locked validation. A new process
+    # must resume after the last skipped UUID, then wrap back to repaired rows.
+    sql("""SELECT seed('cursor-'||i) FROM generate_series(1,31) i;
+        CREATE TABLE scan_order AS SELECT id,row_number() OVER (ORDER BY id) AS n
+            FROM operation_inbox WHERE operation_key LIKE 'cursor-%' AND stage='publish';
+        UPDATE operation_inbox i SET result_json=result_json||jsonb_build_object('confirmed',n=31)
+            FROM scan_order s WHERE i.id=s.id""")
+    assert "recovered=0 skipped=30" in tick().stdout
+    sql("""UPDATE operation_inbox SET result_json=result_json||'{"confirmed":true}'::jsonb
+            WHERE id=(SELECT id FROM scan_order WHERE n=1)""")
+    assert "recovered=1" in tick().stdout
+    assert sql("SELECT n FROM scan_order JOIN operation_inbox USING(id) WHERE bili_sync_state='pending'") == "31"
+    assert "recovered=1" in tick().stdout
+    assert sql("SELECT count(*) FROM scan_order JOIN operation_inbox USING(id) WHERE bili_sync_state='pending'") == "2"
+    print("PASS subtitle cursor advances over 30 skipped receipts, breaks ties and wraps", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser()

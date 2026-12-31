@@ -1,4 +1,5 @@
 #include "bili_p2_reconcile.h"
+#include "../maintenance_cursor.h"
 
 #include "videoroll/config.h"
 #include "videoroll/db.h"
@@ -122,20 +123,27 @@ static outcome subtitles(vr_db_pool *pool, size_t *reopened, const volatile sig_
     vr_db_result *records = NULL;
     vr_db_transaction *tx = NULL;
     if (!vr_db_transaction_begin_read_only(pool, &tx, error)) return DEFERRED;
-    bool ok = query(tx, &records,
-        "SELECT a.publish_job_id,a.task_id,a.dubbing_job_id FROM vr2_bilibili_p2_appends a"
+    vr_scan_cursor cursor = {.key="maintenance.scan.bili_p2"};
+    const char *args[2];
+    bool ok = vr_scan_page(tx, &cursor,
+        "SELECT a.publish_job_id,a.task_id,a.dubbing_job_id,COALESCE(a.finished_at,'infinity') AS stamp"
+        " FROM vr2_bilibili_p2_appends a"
         " JOIN vr2_bilibili_subtitle_syncs s ON s.publish_job_id=a.publish_job_id"
         " WHERE a.state='published' AND s.expected_parts=1 AND s.state IN ('submitted','pending','retry')"
-        " ORDER BY a.finished_at LIMIT 30", 0, NULL, error);
+        " AND ($1::timestamptz IS NULL OR (COALESCE(a.finished_at,'infinity'),a.publish_job_id)>($1,$2::uuid))"
+        " ORDER BY stamp,a.publish_job_id LIMIT 31", 0, args, &records, error);
     /* A transaction result owns its data, not a pool lease. */
     outcome status = finish(tx, ok, error);
-    for (size_t i = 0; status == CONFIRMED && i < vr_db_result_rows(records); ++i) {
+    for (size_t i = 0; status == CONFIRMED && i < 30 && i < vr_db_result_rows(records); ++i) {
         if (stop && *stop) break;
         const char *id = vr_db_result_value(records, i, 0, NULL);
         status = reopen(pool, id, vr_db_result_value(records, i, 1, NULL),
                         vr_db_result_value(records, i, 2, NULL), reopened, error);
         if (status != CONFIRMED) fprintf(stderr, "P2 subtitle reconciliation incomplete: %s\n", id);
     }
+    if (status == CONFIRMED && !(stop && *stop) && !vr_scan_advance(&cursor, pool, records, 30, 3, 0, error))
+        status = UNCONFIRMED;
+    vr_db_result_free(cursor.prior);
     vr_db_result_free(records);
     return status;
 }

@@ -1,4 +1,5 @@
 #include "bili_subtitle_reconcile.h"
+#include "../maintenance_cursor.h"
 
 #include "videoroll/config.h"
 #include "videoroll/db.h"
@@ -206,17 +207,25 @@ static outcome discover(vr_db_pool *pool, totals *counts, const volatile sig_ato
     vr_db_transaction *tx = NULL;
     /* Keep the result but release the sole connection before per-job writes. */
     if (!vr_db_transaction_begin_read_only(pool, &tx, error)) return FAILED;
-    bool ok = query(tx, &jobs,
-            "SELECT i.id,i.task_id,i.workflow_id,encode(sha256(convert_to(to_jsonb(i)::text,'UTF8')),'hex')"
+    vr_scan_cursor cursor = {.key="maintenance.scan.bili_subtitle"};
+    const char *args[2];
+    bool ok = vr_scan_page(tx, &cursor,
+            "SELECT i.id,i.task_id,i.workflow_id,encode(sha256(convert_to(to_jsonb(i)::text,'UTF8')),'hex'),"
+            " COALESCE(i.finished_at,'infinity') AS stamp"
             " FROM operation_inbox i WHERE runtime_engine='rust-v2' AND stage='publish' AND status='succeeded'"
             " AND result_json->>'native_bilibili'='true' AND bili_sync_state IS NULL"
             " AND EXISTS (SELECT 1 FROM assets a WHERE a.task_id=i.task_id AND a.kind::text='subtitle_srt')"
-            " ORDER BY i.finished_at DESC,i.id LIMIT 30", 0, NULL, error);
+            " AND ($1::timestamptz IS NULL OR COALESCE(i.finished_at,'infinity')<$1"
+            " OR (COALESCE(i.finished_at,'infinity')=$1 AND i.id>$2::uuid))"
+            " ORDER BY stamp DESC,i.id LIMIT 31", 0, args, &jobs, error);
     outcome status = finish(tx, ok, error);
-    for (size_t i = 0; status == CONFIRMED && i < vr_db_result_rows(jobs); ++i) {
+    for (size_t i = 0; status == CONFIRMED && i < 30 && i < vr_db_result_rows(jobs); ++i) {
         if (stop && *stop) break;
         status = recover(pool, jobs, i, counts, error);
     }
+    if (status == CONFIRMED && !(stop && *stop) && !vr_scan_advance(&cursor, pool, jobs, 30, 4, 0, error))
+        status = UNCONFIRMED;
+    vr_db_result_free(cursor.prior);
     vr_db_result_free(jobs);
     return status;
 }

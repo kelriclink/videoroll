@@ -149,9 +149,9 @@ static bool snapshot_fields(yyjson_mut_doc *d,yyjson_mut_val *snapshot,const cha
 static bool freeze_execution(yyjson_mut_doc *d,yyjson_mut_val *request,const vr_external_subtitle_profile *p){
     static const char *const fields[]={"translate_enabled","target_lang","bilingual","formats","asr_language",
         "translate_provider","translate_style","translate_batch_size","translate_parallelism","translate_enable_summary",
-        "translate_model_provider_id","translate_model_id","translate_glossary",NULL};
+        "translate_max_retries","translate_model_provider_id","translate_model_id","translate_glossary",NULL};
     static const char *const defaults[]={"default_enable_summary","default_resume_checkpoints","default_auto_shrink",
-        "default_auto_recover","default_batch_size","default_parallelism","default_share_memory","default_merge_short_scenes",
+        "default_auto_recover","default_batch_size","default_parallelism","default_max_retries","default_share_memory","default_merge_short_scenes",
         "summary_model_provider_id","summary_model_id","rag_enabled","rag_domain","rag_top_k","rag_min_score",
         "rag_auto_discover_terms","index_batch_size","index_context_chars","index_domain","index_glossary",
         "index_instruction","index_max_tokens","index_timeout_seconds","index_temperature",NULL};

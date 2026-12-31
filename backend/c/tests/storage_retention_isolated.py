@@ -166,6 +166,31 @@ def exercise(f, binary):
     assert tick() == (0, 0, 0) and not storage.exists()
     print("PASS 50 oldest first, immediate resident tick and SIGTERM; no filesystem access", flush=True)
 
+    # Both queues have tied timestamps and 50 workflow guards that only the
+    # locked release check sees. Their cursors must progress independently.
+    sql("""CREATE TABLE scan_order AS
+        SELECT *,row_number() OVER (PARTITION BY published ORDER BY w) AS n FROM
+        (SELECT gen_random_uuid() t,gen_random_uuid() w,i>51 published FROM generate_series(1,102) i) ids;
+        INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,updated_at)
+            SELECT t,'local','own','failed','rust',now()-interval '5 days' FROM scan_order WHERE NOT published;
+        INSERT INTO tasks(id,source_type,source_license,status,runtime_owner,updated_at)
+            SELECT t,'local','own','published','rust',now()-interval '4 days' FROM scan_order WHERE published;
+        INSERT INTO vr2_workflows(id,task_id,generation,state,updated_at,configuration)
+            SELECT w,t,1,CASE WHEN published THEN 'succeeded' ELSE 'failed' END,now()-interval '5 days',
+                CASE WHEN n<=50 THEN jsonb_build_object('post_publish_p2',gen_random_uuid()::text) ELSE '{}' END
+            FROM scan_order;
+        INSERT INTO storage_objects(storage_key,size_bytes,state,retain_until)
+            SELECT 'v2/raw/'||t||'/video.mp4',1,'live',now() FROM scan_order WHERE published;
+        INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role)
+            SELECT 'v2/raw/'||t||'/video.mp4','task',t,'video' FROM scan_order WHERE published""")
+    assert tick() == (0, 0, 100)
+    sql("UPDATE vr2_workflows SET configuration='{}' WHERE id IN (SELECT w FROM scan_order WHERE n=1)")
+    assert tick() == (1, 1, 0)
+    assert sql("SELECT count(*) FROM workflow_events JOIN scan_order ON workflow_id=w "
+               "WHERE kind='storage.cleanup_scheduled' AND n=51") == "2"
+    assert tick() == (1, 1, 98)
+    print("PASS independent retention cursors bypass 50 deferrals per queue and wrap", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser()

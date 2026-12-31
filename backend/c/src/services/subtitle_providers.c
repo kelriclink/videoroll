@@ -587,7 +587,7 @@ static bool patch_index(yyjson_mut_doc *d,yyjson_mut_val *obj,yyjson_val *body,y
         "index_batch_size out of supported range",&batch,detail)||
        !index_positive(yyjson_obj_get(options,"context_chars"),index_old_int(obj,"index_context_chars",6000),4000,100000,
         "index_context_chars out of supported range",&chars,detail))return false;
-    return set_value(d,obj,"index_temperature",temp)&&set_value(d,obj,"index_timeout_seconds",yyjson_mut_real(d,(double)timeout))&&
+    return set_value(d,obj,"index_temperature",temp)&&set_value(d,obj,"index_timeout_seconds",yyjson_mut_uint(d,(uint64_t)timeout))&&
         set_value(d,obj,"index_max_tokens",yyjson_mut_sint(d,tokens))&&set_value(d,obj,"index_batch_size",yyjson_mut_sint(d,batch))&&
         set_value(d,obj,"index_context_chars",yyjson_mut_sint(d,chars))&&
         index_text(d,obj,options,"domain","index_domain","视频字幕",90)&&index_text(d,obj,options,"glossary","index_glossary","",4000)&&

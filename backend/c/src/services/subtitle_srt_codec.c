@@ -137,15 +137,21 @@ static yyjson_mut_val *cue_json(yyjson_mut_doc *d,uint64_t start,uint64_t end,sp
        !yyjson_mut_obj_add_strncpy(d,v,"text",text.s,text.n)||!yyjson_mut_obj_add_null(d,v,"secondary_text"))return NULL;
     return v;
 }
-static int parse_codec(span data,yyjson_mut_doc *d,yyjson_mut_val **body,vr_error *error){
+static int parse_codec(span data,bool imported,yyjson_mut_doc *d,yyjson_mut_val **body,vr_error *error){
     /* Normalize CRLF and CR after stripping repeated initial UTF8 BOM. */
     size_t first=0U;
     while(first+3U<=data.n&&!memcmp(data.s+first,"\xef\xbb\xbf",3U))first+=3U;
     char *normalized=malloc(data.n-first+1U);if(!normalized)return fail(error,500,"unable to allocate normalized SRT");
-    size_t len=0U;
+    size_t len=0U,line=0U;
     for(size_t i=first;i<data.n;++i){
         char ch=data.s[i];
         if(ch=='\r'){if(i+1U<data.n&&data.s[i+1U]=='\n')++i;ch='\n';}
+        /* Real-world SRT often contains spaces/tabs on separator lines.
+         * Leave nonblank text and the literal-split Rust fixture untouched. */
+        if(imported&&ch=='\n'){
+            if(!trim((span){normalized+line,len-line},false).n)len=line;
+            line=len+1U;
+        }
         normalized[len++]=ch;
     }
     normalized[len]='\0';
@@ -210,7 +216,7 @@ bool vr_subtitle_parse_srt(const char *raw,size_t length,char **cues,size_t *cue
     yyjson_mut_doc *out=yyjson_mut_doc_new(NULL);
     if(!out){fail(error,500,"unable to allocate SRT cues");return false;}
     yyjson_mut_val *body=NULL;
-    if(parse_codec((span){raw,length},out,&body,error)==200){
+    if(parse_codec((span){raw,length},true,out,&body,error)==200){
         yyjson_mut_doc_set_root(out,body);
         *cues=yyjson_mut_write(out,0,cue_bytes);
         if(!*cues)fail(error,500,"unable to encode SRT cues");
@@ -314,7 +320,7 @@ int vr_subtitle_srt_codec(const char *raw,size_t length,char **response,vr_error
     if(eq(op,"parse")){
         span data=string(last(root,"text"));
         if(!data.s){status=fail(error,503,"synthetic SRT text required");goto done;}
-        status=parse_codec(data,out,&body,error);
+        status=parse_codec(data,false,out,&body,error);
     }else if(eq(op,"write"))status=write_codec(last(root,"cues"),false,out,&body,error);
     else if(eq(op,"tts_snapshot")){
         /* Synthetic canonical marker text only. Never access real snapshot

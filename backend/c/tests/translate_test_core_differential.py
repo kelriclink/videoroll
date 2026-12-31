@@ -117,7 +117,14 @@ def main():
                     assert a[0]==b["status"],(i,a,b["status"],b.get("error"),spec["body"][:80])
                     if a[0]==200:assert a[1]==b["response"],(i,a,b.get("response"))
                     if calls:
-                        assert len(calls)==1 and calls[0]["payload"]==b["payload"],(i,"payload mismatch")
+                        assert len(calls)==1
+                        expected=calls[0]["payload"]
+                        if is_index and spec["settings"].get("index_max_tokens")==16384:
+                            # Legacy Rust caps this valid setting at 8192. C now honors
+                            # the full settings range; all other fields must still match.
+                            assert expected["max_tokens"]==8192
+                            expected=dict(expected,max_tokens=16384)
+                        assert expected==b["payload"],(i,"payload mismatch")
                         assert calls[0]["has_token"]==b["has_token"]
                         if is_index:
                             assert calls[0]["path"]=="/index" and calls[0]["index_ua"] and b["user_agent"]=="Index-Translate-Client/1.0" and not mock.calls
