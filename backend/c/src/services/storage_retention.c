@@ -1,4 +1,5 @@
 #include "videoroll/storage_retention.h"
+#include "../maintenance_cursor.h"
 #include "storage_retention_sql.h"
 #include "storage_release.inc"
 
@@ -121,13 +122,16 @@ done:
     return tx && vr_db_transaction_rollback_checked(tx) && ok;
 }
 
-#define PAGE "SELECT t.id::text,w.id::text,t.status::text"
+#define PAGE(stamp, due) "SELECT t.id::text,w.id::text,t.status::text," stamp due \
+    " AND ($4::timestamptz IS NULL OR (" stamp ",w.id)>($4,$5::uuid)) ORDER BY " stamp ",w.id LIMIT 51"
 bool vr_storage_retention_tick(vr_db_pool *db, uint64_t failed_seconds,
                                const volatile sig_atomic_t *stop, vr_retention_stats *stats,
                                vr_error *error) {
     if (!db || !stats || !error || failed_seconds < 3600 || failed_seconds > 3650ULL*86400ULL) return false;
     *stats = (vr_retention_stats){0};
     vr_db_result *policy = NULL, *rows = NULL;
+    vr_scan_cursor cursors[] = {{.key="maintenance.scan.retention_terminal"},
+                                {.key="maintenance.scan.retention_published"}};
     bool ok = false;
     if (!snapshot(db, VR_STORAGE_RETENTION_CTE " SELECT now()::text,days::text FROM parsed",
                   0, NULL, &policy, error) || !row_shape(policy, 1, 2)) goto done;
@@ -137,24 +141,29 @@ bool vr_storage_retention_tick(vr_db_pool *db, uint64_t failed_seconds,
                            vr_db_result_value(policy, 0, 1, NULL)};
     if (!args[0] || !args[2]) goto done;
     const char *pages[] = {
-        PAGE TERMINAL_DUE " ORDER BY w.updated_at,w.id LIMIT 50",
-        PAGE PUBLISHED_DUE " ORDER BY t.updated_at,w.id LIMIT 50"
+        PAGE("w.updated_at", TERMINAL_DUE),
+        PAGE("t.updated_at", PUBLISHED_DUE)
     };
     for (size_t page = 0; page < 2 && !(stop && *stop); ++page) {
         if (page && !strcmp(args[2], "0")) break;
-        if (!snapshot(db, pages[page], 3, args, &rows, error)) goto done;
-        for (size_t i = 0; i < vr_db_result_rows(rows) && !(stop && *stop); ++i) {
+        vr_db_transaction *tx = NULL;
+        bool loaded = begin(db, &tx, error) && vr_scan_page(tx, &cursors[page], pages[page], 3, args, &rows, error);
+        if (!tx || !vr_db_transaction_rollback_checked(tx) || !loaded) goto done;
+        for (size_t i = 0; i < 50 && i < vr_db_result_rows(rows) && !(stop && *stop); ++i) {
             for (size_t j = 0; j < 3; ++j) {
                 args[3+j] = vr_db_result_value(rows, i, j, NULL);
                 if (!args[3+j]) goto done;
             }
             if (!reconcile(db, args, page != 0, stop, stats, error)) goto done;
         }
+        if (!(stop && *stop) && !vr_scan_advance(&cursors[page], db, rows, 50, 3, 1, error)) goto done;
         vr_db_result_free(rows);
         rows = NULL;
     }
     ok = true;
 done:
+    vr_db_result_free(cursors[0].prior);
+    vr_db_result_free(cursors[1].prior);
     vr_db_result_free(rows);
     vr_db_result_free(policy);
     if (!ok && error->code == VR_ERROR_NONE)

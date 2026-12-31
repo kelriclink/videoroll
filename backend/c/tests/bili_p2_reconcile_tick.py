@@ -115,8 +115,10 @@ def exercise(db, binary, minimal):
     assert "backend libraries" in tick(exe=minimal, rc=2).stderr
     tick("extra", rc=2)
     tick(rc=2, VIDEOROLL_V2_INTERNAL_TOKEN="short")
+    assert "DATABASE_URL is required" in tick(rc=2, DATABASE_URL="").stderr
     for value in (None, "false", "TRUE", "1"):
-        assert GATE in tick(gate=value, rc=2, DATABASE_URL="").stderr
+        # Configuration now requires a DSN. A disabled gate must still stop before connecting.
+        assert GATE in tick(gate=value, rc=2, DATABASE_URL="postgresql:///missing?host=/nonexistent").stderr
     assert sql("SELECT snapshot()") == before
     assert "stale=3 reopened=0" in tick().stdout
     assert sql("""
@@ -270,6 +272,21 @@ def exercise(db, binary, minimal):
     assert sql("SELECT p2_state FROM operation_inbox WHERE operation_key='no-sweep'") == "uploading"
     assert not (db.root / "no-storage").exists()
     print("PASS SIGINT drains current COMMIT only; next subtitle and stale sweep untouched", flush=True)
+
+    sql("""INSERT INTO app_settings(key,value_json) VALUES('maintenance.scan.bili_p2','{"stamp":"invalid","id":"bad"}');
+        SELECT seed('cursor-'||i,'published','submitted',finish=>-86400) FROM generate_series(1,31) i;
+        CREATE TABLE scan_order AS SELECT id,p2_dubbing_job_id,row_number() OVER (ORDER BY id) AS n
+            FROM operation_inbox WHERE operation_key LIKE 'cursor-%' AND stage='publish';
+        UPDATE operation_inbox d SET dubbing_source_srt_key='mismatched'
+            FROM scan_order s WHERE d.id=s.p2_dubbing_job_id AND n<=30""")
+    assert "reopened=0" in tick().stdout
+    sql("""UPDATE operation_inbox d SET dubbing_source_srt_key=p.bili_sync_source_key
+            FROM scan_order s JOIN operation_inbox p USING(id) WHERE d.id=s.p2_dubbing_job_id AND s.n=1""")
+    tick()
+    assert sql("SELECT n FROM scan_order JOIN operation_inbox USING(id) WHERE bili_sync_parts=2") == "31"
+    assert "reopened=1" in tick().stdout
+    assert sql("SELECT count(*) FROM scan_order JOIN operation_inbox USING(id) WHERE bili_sync_parts=2") == "2"
+    print("PASS P2 cursor advances over 30 mismatched assets, breaks ties and wraps", flush=True)
 
 
 def main():
