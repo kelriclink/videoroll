@@ -1,0 +1,30 @@
+.task-detail { overflow-wrap: anywhere; }
+.task-detail [hidden], .task-detail .vr-stack:empty, .task-detail .vr-caption:empty, .task-detail .vr-actions:empty { display: none; }
+.task-detail fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+.task-detail fieldset:disabled { opacity: .68; }
+.task-detail h3 { font-size: var(--vr-sm); margin: 0; }
+.task-detail .td-tabs { display: flex; gap: var(--vr-space-1); overflow-x: auto; border-bottom: 1px solid var(--vr-border); }
+.task-detail .td-tabs button { flex-shrink: 0; border-radius: var(--vr-radius) var(--vr-radius) 0 0; border-bottom: 2px solid transparent; padding: var(--vr-space-3); }
+.task-detail .td-tabs [aria-selected=true] { color: var(--vr-info); background: var(--vr-info-bg); border-bottom-color: currentColor; }
+.task-detail .td-grid, .task-detail .td-steps { display: grid; gap: var(--vr-space-3); grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); }
+.task-detail .td-steps { grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); }
+.task-detail .td-steps > div, .task-detail .td-card, .task-detail .rm-card {
+  min-width: 0; background: var(--vr-bg); border: 1px solid var(--vr-border); padding: var(--vr-space-3); border-radius: var(--vr-radius);
+}
+.task-detail .td-steps > div { border-top: 3px solid var(--vr-outline); }
+.task-detail .td-steps [data-state=完成] { border-top-color: var(--vr-success); }
+.task-detail .td-steps [data-state=进行中] { border-top-color: var(--vr-info); }
+.task-detail .td-steps [data-state=需处理] { border-top-color: var(--vr-danger); }
+.task-detail .td-steps .vr-caption { margin-top: var(--vr-space-2); }
+.task-detail .td-editor, .task-detail code, .task-detail pre { font: var(--vr-xs)/1.65 var(--vr-mono); }
+.task-detail pre { margin: 0; white-space: pre-wrap; max-height: 26rem; overflow: auto; }
+.task-detail .td-log { height: min(58vh, 44rem); max-height: none; white-space: pre; padding: var(--vr-space-3); background: var(--vr-inset); border-radius: var(--vr-radius); }
+.task-detail .vr-input, .task-detail .vr-field { min-width: 0; max-width: 100%; }
+.task-detail .vr-chip { white-space: normal; }
+.task-detail .vr-metric strong { font-size: 1rem; }
+.task-detail progress { flex: 1; min-width: 60px; height: 8px; accent-color: var(--vr-info); }
+@media (max-width: 639px) {
+  .task-detail .td-tabs button { padding: var(--vr-space-2); }
+  .task-detail .td-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--vr-space-2); }
+  .task-detail .td-card, .task-detail .td-steps > div { padding: var(--vr-space-2); }
+}
