@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import os
 from pathlib import Path
+import resource
 import select
 import signal
 import subprocess
@@ -47,6 +48,14 @@ def exercise(build, tmp):
     artifacts = storage / "v2/artifacts"
     task = artifacts / uid()
     stale = aged(task / partial())
+    # fds 0..2 + root/v2/artifacts/task. Fail the partial open, then the
+    # directory identity recheck, without changing the parent's limits.
+    for limit in (7, 8):
+        result = subprocess.run([cli, "abandoned-upload-gc-tick"], cwd=tmp, env=env,
+                                preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit)),
+                                capture_output=True, text=True, timeout=5)
+        assert result.returncode == 1 and 'Too many open files' in result.stderr, result
+        assert stale.exists() and result.stdout == 'abandoned_uploads_removed=0\n'
     held = aged(task / partial())
     protected = [aged(task / partial(), 3600), aged(task / partial(), -90),
                  aged(task / "file.vr2-upload.partial"), aged(task / (partial() + ".bak")),
