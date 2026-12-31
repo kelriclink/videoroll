@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "render_input.h"
+#include "videoroll/crypto.h"
 #include "videoroll/download_reuse.h"
 #include "videoroll/json.h"
 #include "videoroll/subtitle_ass_layout.h"
@@ -231,6 +232,54 @@ bool vr_render_asset_unchanged(const vr_config *config,const vr_render_asset *a,
     if (fd>=0) close(fd);
     if (!same) vr_error_set(error,VR_ERROR_CONFLICT,"render asset changed before settlement");
     return same;
+}
+
+bool vr_render_subtitle_verify_existing(const vr_config *config,const vr_render_input *input,
+    vr_render_subtitle *subtitle,vr_storage_digest_guard guard,void *context,vr_error *error) {
+    /* Reject non-regular leaves without opening them. Only absence permits
+     * creating a new file, via the no-replace storage stream. */
+    bool exists,regular,nonempty;
+    if (!vr_storage_probe_leaf(config->storage_root,subtitle->key,&exists,&regular,&nonempty,error)) {
+        if (error->code!=VR_ERROR_INVALID_ARGUMENT) return false;
+        subtitle->reconciliation_reason="unsafe_path";
+    } else if (exists) {
+        if (!regular||!nonempty) subtitle->reconciliation_reason="not_nonempty_regular_file";
+        else {
+            char size[32];snprintf(size,sizeof(size),"%zu",input->script_size);
+            if (vr_render_asset_verify(config,&subtitle->existing,size,true,guard,context,error)) return true;
+            if (error->code!=VR_ERROR_CONFLICT&&error->code!=VR_ERROR_INVALID_ARGUMENT&&
+                error->code!=VR_ERROR_NOT_FOUND) return false;
+            subtitle->reconciliation_reason="content_or_identity_mismatch";
+        }
+    }
+    vr_error_clear(error);
+    return true;
+}
+
+bool vr_render_subtitle_prepare(const vr_config *config,const vr_native_stage_lease *lease,
+    const vr_render_input *input,vr_storage_digest_guard guard,void *context,
+    vr_render_subtitle *subtitle,vr_error *error) {
+    *subtitle=(vr_render_subtitle){.existing.fd=-1};
+    if (!input->script) return true;
+    snprintf(subtitle->key,sizeof(subtitle->key),"v2/render/%s/%s/subtitle-layout-v2.ass",
+        lease->task_id,lease->job_id);
+    unsigned char hash[32];
+    if (!vr_crypto_sha256((const unsigned char *)input->script,input->script_size,hash)) {
+        vr_error_set(error,VR_ERROR_INTERNAL,"render subtitle SHA-256 failed");return false;
+    }
+    for (size_t i=0;i<sizeof(hash);++i) snprintf(subtitle->digest+i*2U,3U,"%02x",(unsigned)hash[i]);
+    subtitle->existing.key=subtitle->key;
+    subtitle->existing.digest=subtitle->digest;
+    if (!vr_render_subtitle_verify_existing(config,input,subtitle,guard,context,error)) return false;
+    if (subtitle->reconciliation_reason||subtitle->existing.fd>=0) return true;
+    return vr_storage_new_stream_begin(config->storage_root,subtitle->key,&subtitle->stream,error)&&
+        vr_storage_new_stream_write(subtitle->stream,input->script,input->script_size,error)&&
+        vr_storage_new_stream_sync(subtitle->stream,error);
+}
+
+void vr_render_subtitle_free(vr_render_subtitle *subtitle) {
+    (void)vr_storage_new_stream_abort(&subtitle->stream,NULL);
+    if (subtitle->existing.fd>=0) close(subtitle->existing.fd);
 }
 
 void vr_render_input_free(vr_render_input *input) {

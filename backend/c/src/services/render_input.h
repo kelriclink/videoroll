@@ -28,6 +28,20 @@ typedef struct {
     size_t script_size;
 } vr_render_input;
 
+typedef struct {
+    char key[128],digest[65];
+    vr_render_asset existing;
+    vr_storage_new_stream *stream;
+    const char *reconciliation_reason;
+} vr_render_subtitle;
+
+bool vr_render_subtitle_prepare(const vr_config *config,const vr_native_stage_lease *lease,
+    const vr_render_input *input,vr_storage_digest_guard guard,void *context,
+    vr_render_subtitle *subtitle,vr_error *error);
+bool vr_render_subtitle_verify_existing(const vr_config *config,const vr_render_input *input,
+    vr_render_subtitle *subtitle,vr_storage_digest_guard guard,void *context,vr_error *error);
+void vr_render_subtitle_free(vr_render_subtitle *subtitle);
+
 bool vr_render_input_load(vr_db_pool *db,const vr_config *config,const vr_native_stage_lease *lease,
     vr_storage_digest_guard guard,void *context,vr_render_input *input,vr_error *error);
 bool vr_render_input_recheck(vr_db_transaction *tx,const vr_config *config,const vr_native_stage_lease *lease,

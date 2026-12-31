@@ -1,6 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/render_dispatch.h"
-#include "videoroll/crypto.h"
 #include "local_render.h"
 #include "render_input.h"
 
@@ -21,7 +20,7 @@ typedef struct {
     vr_native_stage_lease lease;
     unsigned seconds;
     struct timespec checked;
-    bool paused,stale,db_failed;
+    bool paused,stale,db_failed,reconciliation_required;
 } dispatch_guard;
 
 static int bounded_setting(const char *key,int fallback,int low,int high) {
@@ -243,15 +242,6 @@ static bool register_ass(vr_db_transaction *tx,const vr_native_stage_lease *leas
         (const char *const[]){lease->task_id},error);
 }
 
-static bool subtitle_digest(const vr_render_input *input,char digest[65],vr_error *error) {
-    unsigned char hash[32];
-    if (!vr_crypto_sha256((const unsigned char *)input->script,input->script_size,hash)) {
-        vr_error_set(error,VR_ERROR_INTERNAL,"render subtitle SHA-256 failed");return false;
-    }
-    for (size_t i=0;i<sizeof(hash);++i) snprintf(digest+i*2U,3U,"%02x",(unsigned)hash[i]);
-    return true;
-}
-
 static bool settlement_gate(dispatch_guard *g,vr_db_transaction *tx,const vr_config *config,
     const char *const p[],const vr_render_input *input,vr_error *error) {
     vr_db_result *r=NULL;
@@ -265,31 +255,71 @@ static bool settlement_gate(dispatch_guard *g,vr_db_transaction *tx,const vr_con
     return okay;
 }
 
-static bool dispatch(dispatch_guard *g,const vr_config *config,const vr_render_input *input,vr_error *error) {
+/* Consume the settlement transaction when the canonical leaf cannot be
+ * trusted. Unknown is visible as needs_review and isn't claimed again. */
+static bool reconcile_subtitle(dispatch_guard *g,vr_db_transaction **tx,const char *const p[],
+    const vr_render_input *input,const vr_render_subtitle *subtitle,vr_error *error) {
+    static const char message[]="render ASS requires reconciliation; canonical file was left untouched";
+    char size[32];snprintf(size,sizeof(size),"%zu",input->script_size);
+    const char *params[]={p[0],p[1],p[2],p[3],p[4],message,subtitle->key,subtitle->digest,
+        size,subtitle->reconciliation_reason};
+    g->reconciliation_required=true;
+    if (!exactly_one(*tx,
+        "WITH held AS (UPDATE vr2_jobs SET state='unknown',lease_token=NULL,lease_until=NULL,"
+        " last_error=$6,updated_at=now() WHERE " LEASE_MATCH " AND NOT " PAUSED_SQL " RETURNING id,workflow_id,attempts),"
+        " flow AS (UPDATE vr2_workflows w SET state='unknown',last_error=$6,updated_at=now()"
+        " FROM held WHERE w.id=held.workflow_id)"
+        " INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " SELECT gen_random_uuid(),workflow_id,id,'render.subtitle_reconciliation_required',"
+        " jsonb_build_object('stage','render','reason',$10::text,'storage_key',$7::text,"
+        " 'expected_sha256',$8::text,'expected_size_bytes',$9::bigint,'attempts',attempts) FROM held RETURNING id",
+        10,params,error)) return false;
+    bool committed=vr_db_transaction_commit(*tx,error);*tx=NULL;
+    if (!committed) {g->db_failed=true;return false;}
+    vr_error_set(error,VR_ERROR_CONFLICT,message);
+    return false;
+}
+
+static bool settle_generated_subtitle(dispatch_guard *g,vr_db_transaction **tx,const vr_config *config,
+    const char *const p[],const vr_render_input *input,vr_render_subtitle *subtitle,
+    vr_storage_new_file **file,vr_error *error) {
+    if (!input->script) return true;
+    if (!subtitle->reconciliation_reason&&subtitle->existing.fd>=0&&
+        !vr_render_asset_unchanged(config,&subtitle->existing,error))
+        subtitle->reconciliation_reason="identity_changed_before_settlement";
+    if (!subtitle->reconciliation_reason&&subtitle->stream&&
+        !vr_storage_new_stream_publish(&subtitle->stream,file,NULL,error)) {
+        if (error->code!=VR_ERROR_CONFLICT) return false;
+        /* EEXIST after the precheck: inspect the winning leaf inside the
+         * settlement fence. If identical, even local encoding used exactly
+         * these bytes via its private stream. */
+        if (!vr_render_subtitle_verify_existing(config,input,subtitle,NULL,NULL,error)) return false;
+        if (!subtitle->reconciliation_reason&&(subtitle->existing.fd<0||
+            !vr_render_asset_unchanged(config,&subtitle->existing,error)))
+            subtitle->reconciliation_reason="identity_changed_before_settlement";
+    }
+    if (subtitle->reconciliation_reason) return reconcile_subtitle(g,tx,p,input,subtitle,error);
+    return register_ass(*tx,&g->lease,subtitle->key,subtitle->digest,input->script_size,error);
+}
+
+static bool dispatch(dispatch_guard *g,const vr_config *config,const vr_render_input *input,
+    vr_render_subtitle *subtitle,vr_error *error) {
     const vr_native_stage_lease *lease=&g->lease;
     const vr_render_asset *prepared=&input->assets[VR_RENDER_PREPARED];
-    char key[128],sha[65],generation[16],ticket[37],desired[37];
-    const char *digest=prepared->digest;
-    uint64_t size=prepared->fd>=0?(uint64_t)prepared->identity.st_size:0;
-    vr_storage_new_stream *writer=NULL;
+    char generation[16],ticket[37],desired[37];
     vr_storage_new_file *file=NULL;
     vr_db_result *r=NULL;
     vr_db_transaction *tx=NULL;
     bool okay=false,keep=false;
     snprintf(generation,sizeof(generation),"%d",lease->generation);
-    snprintf(key,sizeof(key),"v2/render/%s/%s/subtitle-layout-v2.ass",lease->task_id,lease->job_id);
     if (!deterministic_ticket(lease->job_id,desired,error)) goto done;
-    if (input->script) {
-        if (!subtitle_digest(input,sha,error)) goto done;
-        digest=sha;size=input->script_size;
-        if (!vr_storage_new_stream_begin(config->storage_root,key,&writer,error)||
-            !vr_storage_new_stream_write(writer,input->script,input->script_size,error)) goto done;
-    }
     const char *p[]={lease->job_id,lease->workflow_id,lease->task_id,lease->lease_token,generation,ticket};
     if (!check_lease(g,true,error)) goto done;
     if (!vr_db_transaction_begin(g->db,&tx,error)) {vr_render_database_error(error);goto done;}
-    if (!settlement_gate(g,tx,config,p,input,error)) goto done;
-    if (digest&&!register_ass(tx,lease,key,digest,size,error)) goto done;
+    if (!settlement_gate(g,tx,config,p,input,error)||
+        !settle_generated_subtitle(g,&tx,config,p,input,subtitle,&file,error)) goto done;
+    if (prepared->fd>=0&&!register_ass(tx,lease,prepared->key,prepared->digest,
+        (uint64_t)prepared->identity.st_size,error)) goto done;
     if (!vr_db_transaction_query(tx,
         "INSERT INTO render_executions(id,job_id,task_id,workflow_id,state,attempt,runtime_engine,render_spec)"
         " VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,'queued',0,'rust-v2',jsonb_build_object('native_render_profile',$5::jsonb))"
@@ -302,7 +332,6 @@ static bool dispatch(dispatch_guard *g,const vr_config *config,const vr_render_i
     const char *id=vr_db_result_value(r,0,0,NULL);
     if (!id||strlen(id)!=36U) {vr_error_set(error,VR_ERROR_CONFLICT,"remote render cannot revive a terminal execution");goto done;}
     memcpy(ticket,id,37U);vr_db_result_free(r);r=NULL;
-    if (writer&&!vr_storage_new_stream_publish(&writer,&file,NULL,error)) goto done;
     if (!exactly_one(tx,"WITH waiting AS (UPDATE vr2_jobs SET state='awaiting',external_ticket=$6,lease_token=NULL,"
         " lease_until=NULL,updated_at=now() WHERE " LEASE_MATCH " AND NOT " PAUSED_SQL " RETURNING id,workflow_id)"
         " INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) SELECT gen_random_uuid(),workflow_id,id,"
@@ -315,7 +344,6 @@ static bool dispatch(dispatch_guard *g,const vr_config *config,const vr_render_i
 done:
     vr_db_result_free(r);
     if (tx&&!vr_db_transaction_rollback_checked(tx)) {keep=true;g->db_failed=true;}
-    (void)vr_storage_new_stream_abort(&writer,NULL);
     if (file) (void)vr_storage_new_file_finish(file,keep,NULL);
     return okay;
 }
@@ -344,30 +372,26 @@ static void report_progress(void *context,const vr_local_render_progress *progre
 }
 
 static bool settle_local(dispatch_guard *g,const vr_config *config,const vr_render_input *input,
-    vr_local_render_output *out,vr_error *error) {
+    vr_render_subtitle *subtitle,vr_local_render_output *out,vr_error *error) {
     const vr_native_stage_lease *lease=&g->lease;
     vr_db_transaction *tx=NULL;
     vr_storage_new_file *ass_file=NULL,*video_file=NULL;
     bool okay=false,keep=false;
-    char generation[16],bytes[32],ass_sha[65];
-    const char *key=out->stream?out->key:out->existing.key;
-    const char *metrics=out->metrics[0]?out->metrics:NULL;
-    if (!key||!out->size||!out->digest[0]) {
+    char generation[16],bytes[32];
+    const char *key=out?(out->stream?out->key:out->existing.key):NULL;
+    const char *metrics=out&&out->metrics[0]?out->metrics:NULL;
+    if (out&&(!key||!out->size||!out->digest[0])) {
         vr_error_set(error,VR_ERROR_INTERNAL,"local render output receipt incomplete");return false;
     }
-    if (out->subtitle&&!subtitle_digest(input,ass_sha,error)) return false;
     snprintf(generation,sizeof(generation),"%d",lease->generation);
-    snprintf(bytes,sizeof(bytes),"%" PRIu64,out->size);
+    snprintf(bytes,sizeof(bytes),"%" PRIu64,out?out->size:0);
     const char *p[]={lease->job_id,lease->workflow_id,lease->task_id,lease->lease_token,generation,
-        key,out->digest,bytes,metrics,out->reused?"true":"false"};
+        key,out?out->digest:NULL,bytes,metrics,out&&out->reused?"true":"false"};
     if (!check_lease(g,true,error)) goto done;
     if (!vr_db_transaction_begin(g->db,&tx,error)) {vr_render_database_error(error);goto done;}
     if (!settlement_gate(g,tx,config,p,input,error)||
-        (out->existing.fd>=0&&!vr_render_asset_unchanged(config,&out->existing,error))) goto done;
-    if (out->existing_subtitle.fd>=0&&(!vr_render_asset_unchanged(config,&out->existing_subtitle,error)||
-        !register_ass(tx,lease,out->subtitle_key,out->existing_subtitle.actual_digest,input->script_size,error))) goto done;
-    if (out->subtitle&&(!register_ass(tx,lease,out->subtitle_key,ass_sha,input->script_size,error)||
-        !vr_storage_new_stream_publish(&out->subtitle,&ass_file,NULL,error))) goto done;
+        (out&&out->existing.fd>=0&&!vr_render_asset_unchanged(config,&out->existing,error))||
+        !settle_generated_subtitle(g,&tx,config,p,input,subtitle,&ass_file,error)) goto done;
     if (!vr_register_workflow_asset(tx,lease,"video_final",key,out->digest,out->size,error)||
         (out->stream&&!vr_storage_new_stream_publish(&out->stream,&video_file,NULL,error))) goto done;
     if (!command(tx,"UPDATE tasks SET status='rendered',updated_at=now() WHERE id=$1::uuid"
@@ -414,17 +438,24 @@ static bool render_tick(vr_db_pool *db,const vr_config *config,const char *task,
     bool claimed=false;
     if (!claim(&g,task,workflow,&claimed,error)||!claimed) return error->code==VR_ERROR_NONE;
     vr_render_input input;
+    vr_render_subtitle subtitle={.existing.fd=-1};
     bool okay=vr_render_input_load(db,config,&g.lease,check_io,&g,&input,error);
-    if (okay&&remote) okay=dispatch(&g,config,&input,error);
+    if (okay&&input.script) okay=check_lease(&g,true,error)&&
+        vr_render_subtitle_prepare(config,&g.lease,&input,check_io,&g,&subtitle,error);
+    if (okay&&remote) okay=dispatch(&g,config,&input,&subtitle,error);
     if (okay&&!remote) {
-        vr_local_render_output output;
-        okay=vr_local_render_run(config,&g.lease,&input,check_io,report_progress,&g,&output,error)&&
-            settle_local(&g,config,&input,&output,error);
-        vr_local_render_free(&output);
+        if (subtitle.reconciliation_reason) okay=settle_local(&g,config,&input,&subtitle,NULL,error);
+        else {
+            vr_local_render_output output;
+            okay=vr_local_render_run(config,&g.lease,&input,&subtitle,check_io,report_progress,&g,&output,error)&&
+                settle_local(&g,config,&input,&subtitle,&output,error);
+            vr_local_render_free(&output);
+        }
     }
+    vr_render_subtitle_free(&subtitle);
     vr_render_input_free(&input);
     if (okay) {*completed=true;return true;}
-    if (g.db_failed||g.stale) return false;
+    if (g.db_failed||g.stale||g.reconciliation_required) return false;
     vr_error original=*error;
     if (g.paused) return pause_job(&g,error);
     if (!check_lease(&g,true,error)) return g.paused?pause_job(&g,error):false;
