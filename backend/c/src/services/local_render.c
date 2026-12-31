@@ -270,10 +270,11 @@ static unsigned intel_quality(const char *preset) {
 }
 
 static bool software_encode(const vr_config *config,int raw,int subtitle,int output,
-    bool soft,double duration,const encode_profile *p,vr_storage_digest_guard guard,
+    const char *soft_language,double duration,const encode_profile *p,vr_storage_digest_guard guard,
     vr_local_render_report report,void *context,encode_metrics *metrics,vr_error *error) {
     const char *const presets[]={"ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow","placebo"};
-    char crf[12],av1_preset[8];
+    bool soft=soft_language!=NULL;
+    char crf[12],av1_preset[8],language[16];
     const char *preset="medium";
     const char *args[64];
     size_t count=0;
@@ -286,7 +287,8 @@ static bool software_encode(const vr_config *config,int raw,int subtitle,int out
         ARG("-protocol_whitelist");ARG("file");ARG("-f");ARG("srt");ARG("-i");ARG("/proc/self/fd/4");
         ARG("-map");ARG("0:v:0");ARG("-map");ARG("0:a?");ARG("-map");ARG("1:0");
         ARG("-c:v");ARG("copy");ARG("-c:a");ARG("copy");ARG("-c:s");ARG("srt");
-        ARG("-metadata:s:s:0");ARG("language=chi");ARG("-f");ARG("matroska");
+        snprintf(language,sizeof(language),"language=%s",soft_language);
+        ARG("-metadata:s:s:0");ARG(language);ARG("-f");ARG("matroska");
     } else {
         metrics->encoder=p->software_encoder;
         snprintf(crf,sizeof(crf),"%u",p->quantizer);
@@ -769,7 +771,7 @@ static bool encode(const vr_config *config,const vr_native_stage_lease *lease,co
     vr_json_document *doc=NULL;
     int raw=input->assets[VR_RENDER_RAW].fd,drm=-1,lane=-1;
     bool okay=false;
-    if (soft) return software_encode(config,raw,subtitle,output,true,media->duration_seconds,
+    if (soft) return software_encode(config,raw,subtitle,output,input->language.mkv,media->duration_seconds,
         &profile,guard,report,context,metrics,error);
     if (!read_encode_profile(input->profile.json,&doc,&profile,error)) goto done;
     const char *auto_env=getenv("VIDEOROLL_V2_RENDER_GPU_AUTO");
@@ -823,7 +825,7 @@ static bool encode(const vr_config *config,const vr_native_stage_lease *lease,co
         metrics->rate_fallback=false;
         metrics->fallback=cuda?"NVENC render failed; using software encoder":"VAAPI render failed; using software encoder";
     }
-    okay=software_encode(config,raw,subtitle,output,false,media->duration_seconds,
+    okay=software_encode(config,raw,subtitle,output,NULL,media->duration_seconds,
         &profile,guard,report,context,metrics,error);
 done:
     if (lane>=0) close(lane);

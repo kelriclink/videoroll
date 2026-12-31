@@ -2,6 +2,7 @@
 #define VR_RENDER_INPUT_H
 
 #include "render_profile_private.h"
+#include "subtitle_language.h"
 #include "videoroll/config.h"
 #include "videoroll/native_subtitle_lease.h"
 #include "videoroll/storage.h"
@@ -23,6 +24,7 @@ typedef struct {
 typedef struct {
     vr_db_result *rows;
     vr_dispatch_profile profile;
+    vr_subtitle_language language;
     vr_render_asset assets[VR_RENDER_INPUTS];
     char *script;
     size_t script_size;
