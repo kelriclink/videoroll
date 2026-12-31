@@ -2,6 +2,7 @@
 
 #include "videoroll/task_upload.h"
 
+#include "videoroll/artifact_commit.h"
 #include "videoroll/crypto.h"
 #include "videoroll/json.h"
 #include "videoroll/storage.h"
@@ -66,7 +67,7 @@ struct vr_task_upload {
     bool temporary_exists;
     bool staging_exists;
     bool output_exists;
-    bool committed;
+    vr_artifact_commit_outcome outcome;
     bool file_seen;
     uint64_t file_size;
     uint64_t maximum_size;
@@ -153,6 +154,13 @@ static int directory_open_or_create(int parent, const char *name) {
     if (fstat(descriptor, &status) != 0 || !S_ISDIR(status.st_mode)) {
         (void)close(descriptor);
         errno = ENOTDIR;
+        return -1;
+    }
+    /* EEXIST may be a competing upload's not-yet-durable mkdir. */
+    if (!vr_artifact_sync(parent)) {
+        const int cause = errno;
+        (void)close(descriptor);
+        errno = cause;
         return -1;
     }
     return descriptor;
@@ -1105,12 +1113,8 @@ static int commit_asset(vr_task_upload *upload, const char *key,
     if (upload->kind == TASK_UPLOAD_VIDEO &&
         !database_command(transaction, video_update, 1,
                           (const char *const[]){upload->task_id}, &error)) goto done;
-    if (!vr_db_transaction_commit(transaction, &error)) {
-        transaction = NULL;
-        goto done;
-    }
-    transaction = NULL;
-    upload->committed = true;
+    upload->outcome = vr_artifact_commit(&transaction, upload->file_id, key, &error);
+    if (upload->outcome != VR_ARTIFACT_COMMITTED) goto done;
     if (!response_asset(upload->database, upload->file_id,
                         response, response_length, &error)) goto done;
     *detail = NULL;
@@ -1158,7 +1162,7 @@ int vr_task_upload_finish(vr_task_upload *upload, char **response,
             ? "invalid input: empty local video" : "invalid input: cover image is empty");
         return 400;
     }
-    if (fsync(upload->file_descriptor) != 0) return 500;
+    if (!vr_artifact_sync(upload->file_descriptor)) return 500;
     if (upload->kind == TASK_UPLOAD_COVER && !close_upload_file(upload)) return 500;
     if (EVP_DigestFinal_ex(upload->digest, upload->final_digest,
                            &upload->final_digest_length) != 1 ||
@@ -1172,7 +1176,7 @@ int vr_task_upload_finish(vr_task_upload *upload, char **response,
                      upload->task_directory, upload->output_name) != 0) return 500;
         upload->temporary_exists = false;
         upload->output_exists = true;
-        if (!close_upload_file(upload)) return 500;
+        if (!vr_artifact_sync(upload->task_directory) || !close_upload_file(upload)) return 500;
         hex_digest(upload->final_digest, upload->digest_hex);
         char key[VR_TASK_UPLOAD_KEY_MAX + 1U];
         const int key_length = snprintf(key, sizeof(key), "v2/artifacts/%s/%s",
@@ -1203,10 +1207,9 @@ int vr_task_upload_finish(vr_task_upload *upload, char **response,
     uint64_t output_size = 0U;
     vr_error error;
     vr_error_clear(&error);
-    const bool hashed = vr_storage_fd_sha256(output_fd, output_digest,
-                                              &output_size, &error);
-    (void)close(output_fd);
-    if (!hashed) return 500;
+    const bool durable = vr_storage_fd_sha256(output_fd, output_digest, &output_size, &error) &&
+                         vr_artifact_sync(output_fd);
+    if (close(output_fd) != 0 || !durable) return 500;
     if (output_size == 0U || output_size > VR_TASK_COVER_MAX_BYTES) {
         set_detail(detail, "payload too large: canonical cover exceeds size limit");
         return 413;
@@ -1215,6 +1218,7 @@ int vr_task_upload_finish(vr_task_upload *upload, char **response,
                  upload->task_directory, upload->output_name) != 0) return 500;
     upload->staging_exists = false;
     upload->output_exists = true;
+    if (!vr_artifact_sync(upload->task_directory)) return 500;
     char key[VR_TASK_UPLOAD_KEY_MAX + 1U];
     const int key_length = snprintf(key, sizeof(key), "v2/artifacts/%s/%s",
                                     upload->task_id, upload->output_name);
@@ -1231,7 +1235,7 @@ void vr_task_upload_abort(vr_task_upload *upload) {
             (void)unlinkat(upload->task_directory, upload->temporary_name, 0);
         if (upload->staging_exists)
             (void)unlinkat(upload->task_directory, upload->staging_name, 0);
-        if (upload->output_exists && !upload->committed)
+        if (upload->output_exists && upload->outcome == VR_ARTIFACT_ABORTED)
             (void)unlinkat(upload->task_directory, upload->output_name, 0);
         (void)close(upload->task_directory);
     }

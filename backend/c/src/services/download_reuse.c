@@ -1286,13 +1286,9 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
             " AND e.kind='workflow.succeeded' AND e.details='{}'::jsonb)",
             12,(const char *const[]){task_id,workflow_id,fields[URL],generation,lease.job_id,fields[KEY],sha,bytes,
                                      transferred?"true":"false",duration,fields[ID],fresh?"true":"false"},error)) goto done;
-        okay=vr_db_transaction_commit(tx,error);tx=NULL;*settled=okay;
-        if (manual_transfer) {
-            commit_uncertain=!okay;
-            /* The linked cover may already be durable after a lost COMMIT
-             * response. Retain it for reconciliation; never delete on unknown. */
-            vr_youtube_downloaded_cover_committed(cover);
-        }
+        const vr_artifact_commit_outcome outcome=vr_youtube_downloaded_cover_commit(&tx,cover,error);
+        *settled=okay=outcome==VR_ARTIFACT_COMMITTED;
+        commit_uncertain=outcome==VR_ARTIFACT_UNKNOWN;
         goto done;
     }
     /* Non-Echo ordinary Download always advances to Subtitle. Preserve the original
@@ -1313,9 +1309,9 @@ static bool ordinary_download(vr_db_pool *database, const vr_config *config,
     if (!changed_one(tx,"UPDATE vr2_workflows SET current_stage='subtitle',updated_at=now() WHERE id=$1::uuid",
                      1,&params[1],error)) goto done;
     if (local && *local->stop) goto done;
-    okay=vr_db_transaction_commit(tx,error);tx=NULL;*settled=okay;
-    if (local && !okay) commit_uncertain=true;
-    if (okay) vr_youtube_downloaded_cover_committed(cover);
+    const vr_artifact_commit_outcome outcome=vr_youtube_downloaded_cover_commit(&tx,cover,error);
+    *settled=okay=outcome==VR_ARTIFACT_COMMITTED;
+    commit_uncertain=outcome==VR_ARTIFACT_UNKNOWN;
 done:
     if (fd>=0) close(fd);
     if (destination>=0) close(destination);
@@ -1686,6 +1682,7 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
     vr_download_job_lease lease;
     bool claimed = false, okay = false, staged = false, suspended = false;
     bool recovery_hash_enospc = false;
+    vr_artifact_commit_outcome cover_outcome = VR_ARTIFACT_ABORTED;
     int fd = -1, dir = -1;
     uint64_t opened_size = 0, size = 0;
     int64_t duration;
@@ -1968,10 +1965,8 @@ static bool download_recovery_checkpoint(vr_db_pool *database, const vr_config *
         !changed_one(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'workflow.source_recovered',jsonb_build_object('asset_id',$3::uuid))",
         3,(const char *const[]){workflow_id,lease.job_id,fields[RID]},error)) goto done;
-    okay = vr_db_transaction_commit(tx,error);
-    tx = NULL;
-    *settled = okay;
-    if (okay) vr_youtube_downloaded_cover_committed(cover);
+    cover_outcome = vr_youtube_downloaded_cover_commit(&tx,cover,error);
+    *settled = okay = cover_outcome == VR_ARTIFACT_COMMITTED;
 done:
     if (fd >= 0) close(fd);
     if (dir >= 0) close(dir);
@@ -1981,6 +1976,7 @@ done:
     free(downloaded_key);
     vr_youtube_downloaded_info_free(downloaded_info);
     vr_youtube_downloaded_cover_free(cover);
+    if (cover_outcome == VR_ARTIFACT_UNKNOWN) return false;
     if (worker && claimed && !okay) {
         /* Release all file/transaction guards before durable settlement. A
          * stale lease cannot change the task, retry budget or pause samples. */

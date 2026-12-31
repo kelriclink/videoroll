@@ -12,18 +12,20 @@ import uuid
 
 root = Path(os.environ["VIDEOROLL_V2_STORAGE_ROOT"])
 token = os.environ["VIDEOROLL_V2_INTERNAL_TOKEN"]
+container = os.environ.get("VIDEOROLL_TEST_PG_CONTAINER", "videoroll-worker-test")
+base_url = os.environ.get("VIDEOROLL_TEST_API_URL", "http://127.0.0.1:18080")
 
 
 def sql(query):
     return subprocess.check_output(
-        ["docker", "exec", "videoroll-worker-test", "psql", "-U", "postgres",
+        ["docker", "exec", container, "psql", "-U", "postgres",
          "-Atq", "-v", "ON_ERROR_STOP=1", "-c", query], text=True
     ).strip()
 
 
 def call(task, *, expected=200):
     request = Request(
-        f"http://127.0.0.1:18080/api/v1/tasks/{task}/youtube_meta",
+        f"{base_url}/api/v1/tasks/{task}/youtube_meta",
         headers={"x-videoroll-v2-internal-token": token},
     )
     try:
@@ -38,7 +40,7 @@ def call(task, *, expected=200):
 
 def call_fetch(task, *, expected=200):
     request = Request(
-        f"http://127.0.0.1:18080/api/v1/tasks/{task}/actions/youtube_meta",
+        f"{base_url}/api/v1/tasks/{task}/actions/youtube_meta",
         data=b"", method="POST",
         headers={"x-videoroll-v2-internal-token": token},
     )
