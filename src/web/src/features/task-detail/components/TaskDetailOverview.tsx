@@ -1,3 +1,4 @@
+import { RenderMetrics } from "../../RenderMetrics";
 import type { TaskDetailController } from "../useTaskDetailController";
 import { Button } from "../../../components/ui";
 import StatusBadge from "../../../components/StatusBadge";
@@ -55,6 +56,7 @@ export function TaskDetailOverview({ controller }: { controller: TaskDetailContr
               {task ? <StatusBadge status={task.status} /> : null}
             </div>
             <div className="mt-3">{workflowSteps.length ? <WorkflowStepper steps={workflowSteps} /> : <div className="text-sm text-slate-500">等待任务加载。</div>}</div>
+            <RenderMetrics metrics={task?.render_metrics} />
             {activeRenderExecutions.length ? <div className="mt-4 space-y-2">
               {activeRenderExecutions.map((execution) => {
                 const telemetry = getRenderTelemetry(execution);

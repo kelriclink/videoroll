@@ -70,6 +70,21 @@ def check(root, db, port):
     task = entry['case']['task']
     assert f.sql(f"SELECT title,duration_seconds FROM task_media_summary WHERE task_id='{task}'") == '标题 😀|61'
     assert page(q='标题 😀')[0]['id'] == task
+    # Only the current workflow's successful render may supply whitelisted metrics.
+    flow, job = uuid4(), uuid4()
+    receipt = json.dumps({'render_metrics': {'decode_mode': 'vaapi', 'subtitle_event_cache_states': 8,
+                                             'secret': 'hidden', 'encoder': ['bad']}})
+    f.sql(f"INSERT INTO vr2_workflows(id,task_id,state,generation,current_stage,configuration) "
+          f"VALUES('{flow}','{old}','failed',1,'render','{{}}');"
+          f"INSERT INTO operation_inbox(id,operation_key,runtime_engine,workflow_id,task_id,stage,"
+          f"generation,status,result_json,completed_at) VALUES('{job}','fixture:{job}','rust-v2',"
+          f"'{flow}','{old}','render',1,'succeeded',{f.literal(receipt)}::jsonb,now())")
+    detail = f.request(port, '/api/v1/tasks/' + old)[1]
+    assert detail['render_metrics'] == {'decode_mode': 'vaapi', 'subtitle_event_cache_states': 8}, detail
+    assert 'render_metrics' not in page(q=old)[0]
+    f.sql(f"UPDATE vr2_workflows SET generation=2 WHERE id='{flow}'")
+    assert 'render_metrics' not in f.request(port, '/api/v1/tasks/' + old)[1]
+    print('PASS: current generation render metrics and field filtering')
     print('PASS: cursor ties, history, metadata backfill, read-only GET, POST/worker reconcile, download summary')
 
 

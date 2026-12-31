@@ -268,7 +268,6 @@ bool vr_render_cache_worthwhile(const vr_render_cache_plan *plan,uint32_t width,
         +(double)plan->output_frame_count*0.015;
     return cache<=0.8*live;
 }
-
 int vr_render_plan_event_cache(const char *ass,size_t size,const char *rate_text,size_t rate_size,
     double duration,vr_render_cache_plan *result){
     *result=(vr_render_cache_plan){0};
