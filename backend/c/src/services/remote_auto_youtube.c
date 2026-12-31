@@ -764,7 +764,7 @@ done:
 }
 
 static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
-                                const char *license, const char *proof, bool remote_readback,
+                                const char *license, const char *proof, bool remote_readback, const bool *publish,
                                 vr_remote_dispatch *dispatch, vr_error *error) {
     static const char advisory_sql[] =
         "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))";
@@ -792,7 +792,9 @@ static bool create_auto_youtube(vr_db_pool *database, const char *video_id,
     static const char event_sql[] =
         "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) "
         "VALUES($1::uuid,$2::uuid,NULL,'workflow.started',$3::jsonb)";
-    static const char legacy_configuration[] = "{\"legacy_auto_runtime_profile\":true}";
+    const char *legacy_configuration = !publish ? "{\"legacy_auto_runtime_profile\":true,\"youtube_auto_policy_v1\":true}" :
+        *publish ? "{\"legacy_auto_runtime_profile\":true,\"youtube_auto_policy_v1\":true,\"auto_publish\":true}" :
+                   "{\"legacy_auto_runtime_profile\":true,\"youtube_auto_policy_v1\":true,\"auto_publish\":false}";
     vr_db_transaction *transaction = NULL;
     vr_db_result *result = NULL;
     char task_compact[33];
@@ -1070,7 +1072,7 @@ int vr_auto_youtube_post(vr_db_pool *database,const char *body,size_t body_lengt
     size_t url_length=0,license_length=10U,proof_length=0;
     char *url_copy=NULL,*proof=NULL;
     char video_id[12],license_copy[11];
-    bool ignored=false;
+    bool publish=false;
     int status=500;
     if (!database || !response || !response_length || !error) return 500;
     if (!body) body="";
@@ -1088,7 +1090,7 @@ int vr_auto_youtube_post(vr_db_pool *database,const char *body,size_t body_lengt
         (vr_json_object_has(doc,"proof_url") && !vr_json_object_is_null(doc,"proof_url") &&
          !vr_json_object_string(doc,"proof_url",&proof_text,&proof_length)) ||
         (vr_json_object_has(doc,"auto_publish") && !vr_json_object_is_null(doc,"auto_publish") &&
-         !vr_json_object_bool(doc,"auto_publish",&ignored))) goto shape;
+         !vr_json_object_bool(doc,"auto_publish",&publish))) goto shape;
     if (!((license_length==3U && memcmp(license,"own",3U)==0) ||
           (license_length==10U && memcmp(license,"authorized",10U)==0) ||
           (license_length==2U && memcmp(license,"cc",2U)==0) ||
@@ -1108,7 +1110,8 @@ int vr_auto_youtube_post(vr_db_pool *database,const char *body,size_t body_lengt
     if (!vr_youtube_video_id_from_url(url_copy,video_id,error)) {
         status=error_status(error);goto done;
     }
-    if (!create_auto_youtube(database,video_id,license_copy,proof,false,&dispatch,error)) goto done;
+    if (!create_auto_youtube(database,video_id,license_copy,proof,false,
+        vr_json_object_has(doc,"auto_publish")&&!vr_json_object_is_null(doc,"auto_publish")?&publish:NULL,&dispatch,error)) goto done;
     if (dispatch.deduped) {
         if (!vr_db_query_params(database,
             "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=$1::uuid AND"
@@ -1422,7 +1425,8 @@ static int dispatch_authorized(const vr_remote_preflight *ticket,
         result_status = remote_error_status(error);
         goto done;
     }
-    const bool created=create_auto_youtube(database,source_id,license,proof,true,&dispatch,error);
+    const bool created=create_auto_youtube(database,source_id,license,proof,true,
+        has_auto_publish?&auto_publish:NULL,&dispatch,error);
     const vr_remote_receipt_outcome receipt=created?remote_receipt_readback(database,&dispatch,error):VR_REMOTE_RECEIPT_FAILED;
     if (receipt==VR_REMOTE_RECEIPT_HELD) {
         /* Rust may panic on unrepresentable Chrono timestamps; a conservative
