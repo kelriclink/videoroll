@@ -1,4 +1,5 @@
 #include "videoroll/outbox_audit.h"
+#include "outbox_publish_cleanup_policy.h"
 #include "sau_publish_lifecycle_sql.h"
 #include "yyjson.h"
 
@@ -24,7 +25,7 @@ _Static_assert(LEGACY_HANDLER_COUNT == 9, "audit SQL expects nine legacy handler
 /* Keep the Rust audit CASE order, aliases, and database sort order. In
  * particular, a queued SAU row need not be due or available to a worker,
  * and an acknowledged row says nothing about the outcome of publishing. */
-static const char audit_sql[] =
+static const char audit_prefix[] =
     "WITH legacy AS (SELECT ARRAY[$1,$2,$3,$4,$5,$6,$7,$8,$9]::text[] AS handlers) "
     "SELECT e.task_name,e.status,CASE "
     "WHEN e.status='native_completed' AND e.task_name IN "
@@ -34,8 +35,10 @@ static const char audit_sql[] =
     "WHEN e.task_name='rust.render.dubbing_failed' THEN 'rust-render-events' "
     "ELSE 'rust-publish-batch' END THEN 'native_acknowledged' "
     "WHEN e.status='native_pending' AND e.task_name IN ('rust.publish.batch_finished','rust.publish.cleanup') "
-    "AND EXISTS(SELECT 1 FROM publish_batches b JOIN tasks t ON t.id=b.task_id "
-    "WHERE b.id::text=e.aggregate_id AND t.runtime_owner='rust') THEN 'native_batch_queue' "
+    "THEN ";
+static const char batch_policy[] = VR_BATCH_DISPOSITION;
+static const char audit_suffix[] =
+    " "
     "WHEN e.status='native_pending' AND e.task_name='social_publisher.process_job' "
     "AND EXISTS(SELECT 1 FROM publish_jobs j JOIN tasks t ON t.id=j.task_id "
     "WHERE j.id::text=e.aggregate_id AND j.operation_key=e.operation_key AND t.runtime_owner='rust' "
@@ -86,12 +89,20 @@ static bool encode_report(const vr_db_result *rows, char **json, bool *ready, vr
         errno = 0;
         const intmax_t count = strtoimax(raw_count, &end, 10);
         if (errno != 0 || end == raw_count || *end || count <= 0 || count > INT64_MAX) goto invalid_row;
-        if (!strcmp(disposition, "legacy_unattempted") || !strcmp(disposition, "requires_reconciliation")) {
+        const char *eligibility = !strcmp(disposition,"native_batch_queue") ? "CONSUMABLE" :
+            (!strcmp(disposition,"native_batch_deferred") || !strcmp(disposition,"native_sau_queue")) ? "DEFERRED" :
+            (!strcmp(disposition,"native_acknowledged") || !strcmp(disposition,"legacy_acknowledged")) ? "COMPLETED" :
+            !strcmp(disposition,"requires_reconciliation") &&
+            (strcmp(status,"native_pending") || !strcmp(handler,"rust.publish.cleanup") ||
+             !strcmp(handler,"rust.publish.batch_finished") || !strcmp(handler,"social_publisher.process_job"))
+                ? "RECONCILE_REQUIRED" : "UNSUPPORTED";
+        if (!strcmp(eligibility,"UNSUPPORTED") || !strcmp(eligibility,"RECONCILE_REQUIRED")) {
             if (count > INT64_MAX - blockers) goto invalid_row;
             blockers += (int64_t)count;
         }
         yyjson_mut_val *group = yyjson_mut_obj(doc);
         if (!group || !yyjson_mut_obj_add_sint(doc, group, "count", (int64_t)count) ||
+            !yyjson_mut_obj_add_str(doc, group, "eligibility", eligibility) ||
             !yyjson_mut_obj_add_strcpy(doc, group, "disposition", disposition) ||
             !yyjson_mut_obj_add_strcpy(doc, group, "handler", handler) ||
             !yyjson_mut_obj_add_strcpy(doc, group, "status", status) ||
@@ -123,6 +134,10 @@ bool vr_outbox_audit_snapshot(vr_db_transaction *tx, char **json, bool *ready, v
     if (!tx || !json || !ready) return false;
     *json = NULL;
     *ready = false;
+    char audit_sql[sizeof(audit_prefix)+sizeof(batch_policy)+sizeof(audit_suffix)-2];
+    memcpy(audit_sql,audit_prefix,sizeof(audit_prefix)-1);
+    memcpy(audit_sql+sizeof(audit_prefix)-1,batch_policy,sizeof(batch_policy)-1);
+    memcpy(audit_sql+sizeof(audit_prefix)+sizeof(batch_policy)-2,audit_suffix,sizeof(audit_suffix));
     bool ok = vr_db_transaction_query(tx, audit_sql, LEGACY_HANDLER_COUNT, legacy_handlers, &rows, error) &&
               encode_report(rows, json, ready, error);
     vr_db_result_free(rows);

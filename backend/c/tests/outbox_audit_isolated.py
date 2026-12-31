@@ -63,8 +63,12 @@ def seed(f, expected):
         for handler in list(BATCH_ACK)[:2]:
             batch = uuid4()
             record("publish_batches", id=lit(batch), task_id=lit(task), state=lit("failed"))
+            cleanup = handler == 'rust.publish.cleanup'
             event(handler, "native_pending", "native_batch_queue" if owner == "rust" else RECONCILE,
-                  aggregate=batch, available_at="now()+interval '1 day'")
+                  aggregate=batch, aggregate_type='publish_batch',
+                  event_type='publish.cleanup' if cleanup else 'workflow.publish.finished',
+                  key=f'publish-cleanup:{batch}' if cleanup else f'workflow-publish-finished:{batch}:failed',
+                  args={'args': [str(task), str(batch)] if cleanup else [str(batch), 'failed', str(task)]})
 
     # All four engine-specific native acknowledgments, including failed receipts.
     for handler, engine in BATCH_ACK.items():
@@ -161,7 +165,7 @@ def snapshot(f):
 def verify(f, c_exe, rust_exe):
     assert int(f.sql("SHOW server_version_num")) // 10000 == 18
     f.sql(f"CREATE ROLE outbox_audit_reader LOGIN PASSWORD {lit(f.password)}; "
-          "GRANT SELECT ON outbox_events,operation_inbox,tasks,publish_batches,publish_jobs TO outbox_audit_reader")
+          "GRANT SELECT ON outbox_events,operation_inbox,tasks,publish_batches,publish_jobs,app_settings,pipeline_runs TO outbox_audit_reader")
     dsn = f.db.replace(f"postgres:{f.password}@", f"outbox_audit_reader:{f.password}@")
     assert dsn != f.db
     env = dict(f.env, DATABASE_URL=dsn, PGOPTIONS="-c default_transaction_read_only=off",
@@ -180,13 +184,18 @@ def verify(f, c_exe, rust_exe):
                       unresolved_delivery_rows=blockers, delivery_ledger_ready=report_ready)
         for option in ((), ("--require-ready",)):
             expected_rc = int(bool(option) and not report_ready)
-            outputs = []
             for exe in (c_exe, rust_exe):
                 rc, output, err = run(exe, *option)
-                assert rc == expected_rc and json.loads(output) == report, (exe, rc, output, err)
+                actual = json.loads(output)
+                if exe == c_exe:
+                    for group in actual['groups']:
+                        unsupported = group['status'] == 'native_pending' and group['handler'] not in (
+                            'rust.publish.cleanup', 'rust.publish.batch_finished', 'social_publisher.process_job')
+                        assert group.pop('eligibility') == {RECONCILE: 'UNSUPPORTED' if unsupported else 'RECONCILE_REQUIRED',
+                            'native_batch_queue': 'CONSUMABLE', SAU: 'DEFERRED',
+                            'legacy_unattempted': 'UNSUPPORTED'}.get(group['disposition'], 'COMPLETED')
+                assert rc == expected_rc and actual == report, (exe, rc, output, err)
                 assert err.strip() == (f"Error: {BLOCKED}" if expected_rc else ""), err
-                outputs.append(output)
-            assert outputs[0] == outputs[1], "C and Rust report formatting differed"
         return blockers
 
     expected = Counter()

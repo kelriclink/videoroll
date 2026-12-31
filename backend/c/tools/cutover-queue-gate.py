@@ -58,10 +58,11 @@ def main():
             handler, status, disposition, count = (group[k] for k in ("handler", "status", "disposition", "count"))
             if not all(isinstance(v, str) and v for v in (handler, status, disposition)) or type(count) is not int or count <= 0:
                 raise ValueError("invalid delivery ledger group")
-            if (disposition, status) in ACKNOWLEDGED:
+            eligibility = group["eligibility"]
+            if eligibility == "COMPLETED" and (disposition, status) in ACKNOWLEDGED:
                 continue
             owner = capabilities.get(handler)
-            if status == "native_pending" and disposition == "native_batch_queue" and owner:
+            if status == "native_pending" and eligibility in ("CONSUMABLE", "DEFERRED") and owner:
                 if owner["enabled"]:
                     continue
                 reason = "consumer_flags_disabled" if owner["declared_role"] else "no_declared_consumer"

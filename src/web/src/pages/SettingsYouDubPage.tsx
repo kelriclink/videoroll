@@ -15,6 +15,10 @@ type NativeStatus = {
   parallel_phases?: boolean;
 };
 type Summary = { native: NativeStatus; worker: { state: string } };
+const workerLabels: Record<string, string> = {
+  unconfigured: "未配置", not_started: "未启动", running: "运行中，等待首次轮询",
+  idle: "空闲", busy: "忙碌", paused: "已暂停", fault: "故障", heartbeat_timeout: "心跳超时",
+};
 
 export default function SettingsDubbingPage() {
   const [state, setState] = useState<Summary | null>(null);
@@ -134,7 +138,7 @@ export default function SettingsDubbingPage() {
         <span>模型：{!native ? "未知" : modelReady ? (native.model ?? (moss ? "MOSS 8B" : "VoxCPM2")) + " 已安装" : "尚未就绪"}</span>
         <span>控制：{!native ? "未知" : native.enabled ? "已启用" : "已停用"}</span>
         <span>任务：{native?.active_jobs ?? "未知"} 项</span>
-        <span>Rust Worker：{!state ? "未知" : state.worker.state === "active" ? "运行中" : "未运行"}</span>
+        <span>配音 Worker：{state ? workerLabels[state.worker.state] ?? "未知" : "未知"}</span>
         <span>显存：{!native ? "未知" : native.gpu_loaded === true ? "模型已驻留" : native.resident_idle_released ? "空闲显存已释放" : residentMismatch ? `正在从${native.resident_provider === "moss-tts" ? "MOSS 8B" : "VoxCPM2"}切换到${moss ? "MOSS 8B" : "VoxCPM2"}` : native.resident ? "正在预热 / 执行中" : native.busy ? "任务使用中" : "按需加载"}</span>
         <span>合成后交由原有对齐与混音流程</span>
       </div>

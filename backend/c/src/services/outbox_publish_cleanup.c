@@ -22,15 +22,7 @@ static const char batch_sql[] =
     "SELECT b.id::text,b.state,b.cleanup_enqueued_at IS NOT NULL FROM outbox_events e" VR_PUBLISH_CLEANUP_BATCH_JOIN
     " WHERE" DUE " AND b.task_id=$2::uuid FOR UPDATE OF b";
 static const char event_sql[] =
-    "SELECT e.operation_key,CASE"
-    " WHEN (e.event_type='publish.cleanup' AND e.aggregate_type='publish_batch'"
-    " AND e.operation_key='publish-cleanup:'||$3::uuid::text"
-    " AND e.args_json->'args'=jsonb_build_array($2::uuid,$3::uuid)"
-    " AND COALESCE(e.args_json->'kwargs','{}'::jsonb)='{}'::jsonb) IS NOT TRUE"
-    " THEN 'batch event envelope does not match original record'"
-    " WHEN e.attempt_count<>0 OR e.delivered_at IS NOT NULL OR e.lease_owner IS NOT NULL"
-    " OR e.lease_until IS NOT NULL OR e.heartbeat_at IS NOT NULL OR NOT isfinite(e.available_at)"
-    " THEN 'existing operation requires reconciliation' END"
+    "SELECT e.operation_key," VR_EVENT_REJECTION(VR_CLEANUP_ENVELOPE("$2::uuid","$3::uuid"))
     " FROM outbox_events e WHERE" DUE " AND e.aggregate_id=$3::uuid::text FOR UPDATE OF e";
 
 /* Preserve target-based currentness. A newer batch supersedes an older one
@@ -291,21 +283,8 @@ bool vr_outbox_publish_cleanup(vr_db_pool *db, const char *event, bool *acknowle
     vr_db_result_free(r);r=NULL;
     reason=vr_db_result_value(outbox,0,1,NULL);
     if (reason) goto postpone;
-    if (!vr_db_transaction_query(tx,"SELECT runtime_engine='rust-publish-batch' AND status='completed'"
-            " AND isfinite(completed_at) AND completed_at<=now() AND lease_owner IS NULL"
-            " AND lease_until IS NULL AND lease_token IS NULL"
-            " AND EXISTS(SELECT 1 FROM outbox_events original WHERE original.operation_key=i.operation_key"
-            " AND original.id::text=i.request_json->>'outbox_event_id' AND original.status='native_completed'"
-            " AND original.task_name='rust.publish.cleanup' AND original.aggregate_id=$3::uuid::text"
-            " AND original.args_json->'args'=jsonb_build_array($2::uuid,$3::uuid)"
-            " AND original.attempt_count=1 AND original.delivered_at=i.completed_at)"
-            " AND (i.result_json->>'status' IN ('superseded','canceled','already_scheduled') OR"
-            " (i.result_json->>'status'='scheduled' AND i.result_json->'task_id'=to_jsonb($2::uuid)"
-            " AND i.result_json->'publish_batch_id'=to_jsonb($3::uuid)"
-            " AND jsonb_typeof(i.result_json->'released_refs')='number'"
-            " AND (i.result_json->>'released_refs') ~ '^[0-9]+$'"
-            " AND EXISTS(SELECT 1 FROM publish_batches WHERE id=$3::uuid AND cleanup_delivery_version=2"
-            " AND cleanup_enqueued_at=i.completed_at)))"
+    if (!vr_db_transaction_query(tx,"SELECT" VR_BATCH_RECEIPT("now()")
+            VR_CLEANUP_RECEIPT("$2::uuid","$3::uuid")
             " FROM operation_inbox i WHERE operation_key=$1 FOR UPDATE",3,
             (const char *const[]){key,p[1],p[2]},&r,e)) goto done;
     if (vr_db_result_rows(r)) {

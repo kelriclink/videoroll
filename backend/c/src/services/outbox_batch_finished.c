@@ -1,3 +1,4 @@
+#include "outbox_publish_cleanup_policy.h"
 #include "videoroll/outbox_delivery_guard.h"
 #include "videoroll/outbox_batch_finished.h"
 
@@ -15,16 +16,7 @@ static const char hint_sql[] =
     " ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN e.aggregate_id::uuid END"
     " WHERE" DUE;
 static const char event_sql[] =
-    "SELECT e.operation_key,CASE"
-    " WHEN (e.aggregate_type='publish_batch' AND e.event_type='workflow.publish.finished'"
-    " AND e.args_json->'args'->>1 IN ('succeeded','failed','partial_failed')"
-    " AND e.args_json->'args'=jsonb_build_array($3::uuid,e.args_json->'args'->>1,$2::uuid)"
-    " AND e.operation_key='workflow-publish-finished:'||$3::uuid::text||':'||(e.args_json->'args'->>1)"
-    " AND COALESCE(e.args_json->'kwargs','{}'::jsonb)='{}'::jsonb) IS NOT TRUE"
-    " THEN 'batch event envelope does not match original record'"
-    " WHEN e.attempt_count<>0 OR e.delivered_at IS NOT NULL OR e.lease_owner IS NOT NULL"
-    " OR e.lease_until IS NOT NULL OR e.heartbeat_at IS NOT NULL OR NOT isfinite(e.available_at)"
-    " THEN 'existing operation requires reconciliation' END"
+    "SELECT e.operation_key," VR_EVENT_REJECTION(VR_FINISHED_ENVELOPE("$2::uuid","$3::uuid"))
     " FROM outbox_events e WHERE" DUE " AND e.aggregate_id=$3::uuid::text FOR UPDATE OF e";
 
 /* Only a freshly inserted receipt can emit a workflow notification. A
@@ -151,10 +143,8 @@ bool vr_outbox_batch_finished(vr_db_pool *pool, const char *event_id,
 
     /* Rust checks an existing receipt before requiring ownership for new work.
      * Uncertain receipts (including stale lease evidence) remain untouched. */
-    if (!vr_db_transaction_query(tx, "SELECT runtime_engine='rust-publish-batch' AND status='completed'"
-            " AND isfinite(completed_at) AND completed_at<=clock_timestamp() AND lease_owner IS NULL"
-            " AND lease_until IS NULL AND lease_token IS NULL"
-            " FROM operation_inbox WHERE operation_key=$1 FOR UPDATE", 1, &key, &r, error)) goto done;
+    if (!vr_db_transaction_query(tx, "SELECT" VR_BATCH_RECEIPT("clock_timestamp()")
+            " FROM operation_inbox i WHERE operation_key=$1 FOR UPDATE", 1, &key, &r, error)) goto done;
     duplicate = vr_db_result_rows(r) != 0;
     if (duplicate && !cell_equals(r, 0, "t")) {
         reason = "existing operation requires reconciliation";

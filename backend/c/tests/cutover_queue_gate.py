@@ -47,8 +47,9 @@ def exercise(env):
         VALUES (gen_random_uuid(),'publish.cleanup','publish_batch','20000000-0000-0000-0000-000000000001',
                 'rust.publish.cleanup','publish-cleanup:20000000-0000-0000-0000-000000000001','native_pending',now()+interval '1 day',
                 '{"args":["10000000-0000-0000-0000-000000000001","20000000-0000-0000-0000-000000000001"]}'),
-               (gen_random_uuid(),'publish.batch_finished','publish_batch','20000000-0000-0000-0000-000000000001',
-                'rust.publish.batch_finished','gate-batch','native_pending',now(),'{}');
+               (gen_random_uuid(),'workflow.publish.finished','publish_batch','20000000-0000-0000-0000-000000000001',
+                'rust.publish.batch_finished','workflow-publish-finished:20000000-0000-0000-0000-000000000001:succeeded',
+                'native_pending',now(),'{"args":["20000000-0000-0000-0000-000000000001","succeeded","10000000-0000-0000-0000-000000000001"]}');
     """)
     before = fixture.sql("SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM outbox_events e")
     result = subprocess.run([str(fixture.C), "standalone-preflight"], env=env,
@@ -68,10 +69,11 @@ def exercise(env):
     check(True, "--batch-finished", "publish-batch-finished-worker", *cleanup_role,
           VIDEOROLL_V2_C_OUTBOX_WORKER="false")
     assert fixture.sql("SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM outbox_events e") == before
-    fixture.sql("UPDATE outbox_events SET task_name='rust.unknown' WHERE operation_key='gate-batch'")
+    fixture.sql("UPDATE outbox_events SET task_name='rust.unknown' WHERE task_name='rust.publish.batch_finished'")
     body = check(False, *complete)
     assert body["delivery_ledger_ready"] is False and body["blockers"][0]["handler"] == "rust.unknown", body
-    fixture.sql("DELETE FROM outbox_events WHERE operation_key='gate-batch';"
+    assert body["blockers"][0]["eligibility"] == "UNSUPPORTED"
+    fixture.sql("DELETE FROM outbox_events WHERE task_name='rust.unknown';"
                 "UPDATE outbox_events SET available_at=now() WHERE task_name='rust.publish.cleanup'")
     subprocess.run([str(fixture.C), "publish-cleanup-tick"], env=env, check=True, timeout=20)
     assert fixture.sql("SELECT status FROM outbox_events") == "native_completed"

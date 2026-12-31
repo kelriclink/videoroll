@@ -3,6 +3,11 @@
 #include "videoroll/db.h"
 #include <string.h>
 
+#define VR_DELIVERY_ADMISSIBLE \
+    " length(e.operation_key) BETWEEN 1 AND 230" \
+    " AND e.last_error IS DISTINCT FROM 'existing operation requires reconciliation'"
+#define VR_DELIVERY_INTENT "'c.outbox.intent.'||e.operation_key"
+
 /* A single-connection worker cannot write a quarantine record after losing
  * its socket. Persist a per-operation intent first; consume it atomically
  * with ACK/effects. An interrupted attempt never expires automatically. */
@@ -15,10 +20,9 @@ static inline bool vr_delivery_begin(vr_db_pool *db,const char *event,const char
                                      vr_delivery_guard *g,vr_db_transaction **tx,vr_error *e) {
     static const char claim[] =
         "INSERT INTO app_settings(key,value_json)"
-        " SELECT 'c.outbox.intent.'||operation_key,jsonb_build_object('event',id,'token',gen_random_uuid(),'pid',pg_backend_pid())"
-        " FROM outbox_events WHERE id=$1::uuid AND task_name=$2 AND status='native_pending'"
-        " AND available_at<=now() AND length(operation_key) BETWEEN 1 AND 230"
-        " AND last_error IS DISTINCT FROM 'existing operation requires reconciliation'"
+        " SELECT " VR_DELIVERY_INTENT ",jsonb_build_object('event',id,'token',gen_random_uuid(),'pid',pg_backend_pid())"
+        " FROM outbox_events e WHERE id=$1::uuid AND task_name=$2 AND status='native_pending'"
+        " AND available_at<=now() AND " VR_DELIVERY_ADMISSIBLE
         " ON CONFLICT(key) DO NOTHING RETURNING substr(key,length('c.outbox.intent.')+1),value_json->>'token'";
     vr_db_result *r=NULL;
     if (!vr_db_transaction_begin(db,tx,e)) return false;
@@ -32,8 +36,8 @@ static inline bool vr_delivery_begin(vr_db_pool *db,const char *event,const char
         ok=vr_db_transaction_query(*tx,
             "SELECT pg_sleep(0.01) FROM outbox_events e WHERE e.id=$1::uuid AND e.task_name=$2"
             " AND e.status='native_pending' AND e.available_at<=now()"
-            " AND e.last_error IS DISTINCT FROM 'existing operation requires reconciliation'"
-            " AND NOT EXISTS(SELECT 1 FROM app_settings a WHERE a.key='c.outbox.intent.'||e.operation_key"
+            " AND " VR_DELIVERY_ADMISSIBLE
+            " AND NOT EXISTS(SELECT 1 FROM app_settings a WHERE a.key=" VR_DELIVERY_INTENT
             " AND NOT EXISTS(SELECT 1 FROM pg_stat_activity p WHERE p.pid::text=a.value_json->>'pid'))",
             2,(const char *const[]){event,handler},&r,e);
         if (!ok || !vr_db_result_rows(r)) break;
