@@ -233,15 +233,18 @@ static bool stage_entry(yyjson_mut_doc *d,yyjson_mut_val *a,const char *task,con
     vr_quality_normalized_clear(&norm);return ok;
 }
 
-bool vr_subtitle_memory_store(vr_db_transaction *tx,const char *task,const char *lang,
-    const char *domain,const vr_asr_overlap_cue *source,const vr_asr_overlap_cue *target,size_t count,vr_error *e){
+bool vr_subtitle_memory_store(vr_db_transaction *tx,const vr_subtitle_execution *s,vr_error *e){
+    const char *task=s->lease.task_id,*lang=s->profile.target,*domain=s->pending_memory.domain;
+    const vr_asr_overlap_cue *source=s->pending_memory.source,*target=s->pending_memory.target;
+    size_t count=s->pending_memory.count;
     static const char query[]="INSERT INTO translation_memory_entries(id,source_text,source_norm,target_text,target_lang,"
         "domain,task_id,subtitle_job_id,source_kind,status,quality_score,usage_count)"
         " SELECT DISTINCT ON (value->>0) (value->>0)::uuid,"
         " first_value(value->>1) OVER (PARTITION BY value->>0 ORDER BY ordinality),value->>2,value->>3,"
-        " $2,$3,$1::uuid,NULL,'machine','machine',0,0"
+        " $2,$3,$1::uuid,$5::uuid,'machine','machine',0,0"
         " FROM jsonb_array_elements($4::jsonb) WITH ORDINALITY ORDER BY value->>0,ordinality DESC"
-        " ON CONFLICT(id) DO UPDATE SET target_text=EXCLUDED.target_text,domain=EXCLUDED.domain,updated_at=now()"
+        " ON CONFLICT(id) DO UPDATE SET target_text=EXCLUDED.target_text,domain=EXCLUDED.domain,"
+        " subtitle_job_id=EXCLUDED.subtitle_job_id,updated_at=now()"
         " WHERE translation_memory_entries.status='machine' AND translation_memory_entries.source_kind='machine'";
     char *language=copy_prefix(lang,16),*topic=copy_prefix(domain,500);
     bool ok=language&&topic;
@@ -255,7 +258,7 @@ bool vr_subtitle_memory_store(vr_db_transaction *tx,const char *task,const char 
             vr_db_result *r=NULL;
             yyjson_mut_doc_set_root(d,a);
             char *raw=yyjson_mut_write(d,0,NULL);
-            ok=raw&&vr_db_transaction_query(tx,query,4,(const char *const[]){task,language,topic,raw},&r,e);
+            ok=raw&&vr_db_transaction_query(tx,query,5,(const char *const[]){task,language,topic,raw,s->lease.job_id},&r,e);
             free(raw);vr_db_result_free(r);
         }
         yyjson_mut_doc_free(d);

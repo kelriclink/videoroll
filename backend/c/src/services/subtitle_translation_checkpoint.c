@@ -712,11 +712,11 @@ bool vr_subtitle_translate_rows(vr_subtitle_execution *s,const vr_asr_overlap_cu
        !yyjson_mut_obj_add_val(meta,root,"translation_scenes",vr_subtitle_scene_json(meta,&plan,settings,options.parallelism))||
        !quality(meta,issues,source,out,count,error)||!add_copy(meta,root,"context_memory",state_value(&options,"memory"))||
        !yyjson_mut_obj_add_strcpy(meta,root,"running_summary",string(yyjson_doc_get_root(options.state),"summary")))goto done;
-    if(machine&&!vr_subtitle_remember(s,domain,source,out,count,error)){
-        if(error->code==VR_ERROR_CONFLICT||s->db_failed||s->commit_uncertain)goto done;
-        vr_error_clear(error);
-    }
     if(!(*metadata=yyjson_mut_val_imut_copy(root,NULL)))goto done;
+    if(machine){
+        s->pending_memory.source=source;s->pending_memory.target=out;
+        s->pending_memory.domain=domain;s->pending_memory.count=count;
+    }
     *translated=out;out=NULL;ok=true;
 done:
     if(!ok&&error->code==VR_ERROR_NONE)vr_error_set(error,VR_ERROR_INTERNAL,"cannot assemble subtitle translation checkpoint");

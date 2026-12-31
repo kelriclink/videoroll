@@ -328,14 +328,6 @@ bool vr_subtitle_save_checkpoint(vr_subtitle_execution *s,const char *key,
     return finish(s,tx,ok,NULL,0,error);
 }
 
-bool vr_subtitle_remember(vr_subtitle_execution *s,const char *domain,const vr_asr_overlap_cue *source,
-    const vr_asr_overlap_cue *target,size_t count,vr_error *error){
-    vr_db_transaction *tx=NULL;
-    if(!begin(s,&tx,true,error))return false;
-    return finish(s,tx,vr_subtitle_memory_store(tx,s->lease.task_id,s->profile.target,domain,
-        source,target,count,error),NULL,0,error);
-}
-
 static bool register_track(vr_subtitle_execution *s,vr_db_transaction *tx,const char *format,
     const char *key,vr_error *error){
     char gen[16];snprintf(gen,sizeof(gen),"%d",s->lease.generation);
@@ -384,7 +376,9 @@ bool vr_subtitle_publish_output(vr_subtitle_execution *s,const vr_subtitle_outpu
         register_track(s,tx,"srt",out->srt.key,error)&&(!out->ass.data||register_track(s,tx,"ass",out->ass.key,error))&&
         command(s,tx,"UPDATE tasks SET status='subtitle_ready',updated_at=now() WHERE id=$1::uuid"
         " AND status IN ('asr_done','translated')",1,(const char *const[]){task},false,error);
-    if(ok&&((out->count&&!schedule_dubbing(s,tx,error))||
+    /* A retry must not recall this attempt's own unpublished translations. */
+    if(ok&&((s->pending_memory.count&&!vr_subtitle_memory_store(tx,s,error))||
+           (out->count&&!schedule_dubbing(s,tx,error))||
            !vr_native_subtitle_finish_tx(tx,&s->lease,out->receipt,out->count==0U,error))){
         /* A settlement error must leave the lease and saved work available
          * for recovery. Do not turn it into a provider failure in a new transaction. */
