@@ -81,11 +81,20 @@ static yyjson_doc *batch_context(const translation_profile *options,
     yyjson_mut_doc_free(terms);yyjson_mut_doc_free(d);return result;
 }
 
-static bool provider_identity(yyjson_mut_doc *d,yyjson_mut_val *o,const vr_model_provider *model){
+static bool provider_identity(yyjson_mut_doc *d,yyjson_mut_val *o,const vr_model_provider *model,bool overview,vr_error *e){
     if(!model)return yyjson_mut_obj_add_null(d,o,"resolved_model")&&yyjson_mut_obj_add_null(d,o,"endpoint")&&
         yyjson_mut_obj_add_null(d,o,"provider_parameters");
     yyjson_mut_val *p=yyjson_mut_obj_add_obj(d,o,"provider_parameters");
-    return p&&yyjson_mut_obj_add_strcpy(d,o,"resolved_model",model->model)&&
+    /* Mirror the prompt budget, then use the sender's API-specific conversion.
+     * Retain raw limits too: context splitting and retry policy depend on them. */
+    yyjson_mut_val *wire=p?yyjson_mut_obj_add_obj(d,p,"wire"):NULL;
+    uint64_t cap=overview?4096:8192,limit=model->max_output_tokens;
+    if(limit>cap||(overview&&!limit))limit=cap;
+    return wire&&yyjson_mut_obj_add_real(d,wire,"temperature",overview?0:model->temperature)&&
+        (!limit||yyjson_mut_obj_add_uint(d,wire,"max_tokens",limit))&&
+        vr_subtitle_translation_options(model,d,wire,e)&&
+        yyjson_mut_obj_add_strcpy(d,p,"api_type",model->api_type)&&
+        yyjson_mut_obj_add_strcpy(d,o,"resolved_model",model->model)&&
         yyjson_mut_obj_add_strcpy(d,o,"endpoint",model->endpoint)&&
         yyjson_mut_obj_add_real(d,p,"temperature",model->temperature)&&
         (model->max_output_tokens?yyjson_mut_obj_add_uint(d,p,"max_output_tokens",model->max_output_tokens):
@@ -115,7 +124,10 @@ static bool identity(const vr_external_subtitle_profile *p,const translation_pro
         yyjson_mut_obj_add_strcpy(d,o,"translate_provider",options->provider)&&
         yyjson_mut_obj_add_strcpy(d,o,"translate_model_provider_id",options->provider_id)&&
         yyjson_mut_obj_add_strcpy(d,o,"translate_model_id",options->model_id)&&
-        provider_identity(d,o,options->model)&&add_copy(d,o,"index_options",options->index_options)&&
+        provider_identity(d,o,options->model,false,error)&&
+        yyjson_mut_obj_add_uint(d,o,"prompt_context_revision",1)&&add_copy(d,o,"glossary",options->glossary)&&
+        yyjson_mut_obj_add_str(d,o,"rag_prompt",options->rag->prompt?options->rag->prompt:"")&&
+        add_copy(d,o,"index_options",options->index_options)&&
         yyjson_mut_obj_add_strcpy(d,o,"index_source_context_fingerprint",options->source_hash)&&
         vr_rag_subtitle_metadata(d,o,options->rag)&&
         yyjson_mut_obj_add_strcpy(d,o,"target",p->target)&&yyjson_mut_obj_add_strcpy(d,o,"style",options->style)&&
@@ -203,11 +215,7 @@ static bool overview_identity(const vr_external_subtitle_profile *p,const transl
     yyjson_mut_val *o=d?yyjson_mut_obj(d):NULL;
     bool ok=o&&yyjson_mut_obj_add_uint(d,o,"revision",1)&&
         yyjson_mut_obj_add_str(d,o,"source",options->source_hash)&&yyjson_mut_obj_add_str(d,o,"provider",m->id)&&
-        yyjson_mut_obj_add_str(d,o,"model",m->model)&&yyjson_mut_obj_add_str(d,o,"endpoint",m->endpoint)&&
-        (m->context_window?yyjson_mut_obj_add_uint(d,o,"context_window",m->context_window):
-            yyjson_mut_obj_add_null(d,o,"context_window"))&&
-        (m->max_output_tokens?yyjson_mut_obj_add_uint(d,o,"max_output_tokens",m->max_output_tokens):
-            yyjson_mut_obj_add_null(d,o,"max_output_tokens"))&&yyjson_mut_obj_add_bool(d,o,"thinking",m->enable_thinking)&&
+        provider_identity(d,o,m,true,error)&&yyjson_mut_obj_add_uint(d,o,"overview_prompt_revision",1)&&
         yyjson_mut_obj_add_str(d,o,"target",p->target)&&yyjson_mut_obj_add_str(d,o,"style",options->style)&&
         add_copy(d,o,"glossary",options->glossary)&&hash_json(d,o,hash,error);
     yyjson_mut_doc_free(d);return ok;
