@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise C's synchronous cached YouTube download response and fences."""
+"""Exercise C's synchronous YouTube download response and atomic admission."""
 
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -12,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -25,6 +27,7 @@ DATABASE_URL = os.environ.get(
     "DATABASE_URL", "postgresql://postgres@127.0.0.1:55432/postgres"
 )
 database = urlparse(DATABASE_URL).path.lstrip("/")
+container = os.environ.get("VIDEOROLL_C_TEST_POSTGRES", "videoroll-worker-test")
 assert database and BINARY.is_file(), (DATABASE_URL, BINARY)
 token = "c-youtube-download-test-" + uuid.uuid4().hex * 2
 storage_root = Path(tempfile.mkdtemp(prefix="videoroll-c-youtube-download-"))
@@ -32,11 +35,26 @@ log_path = storage_root / "yt-meta.log"
 tracked = []
 
 
+def psql(*args):
+    return ["docker", "exec", "-i", container, "psql", "-U", "postgres",
+            "-d", database, "-XAtq", "-v", "ON_ERROR_STOP=1", *args]
+
+
 def sql(statement):
-    return subprocess.check_output([
-        "docker", "exec", "videoroll-worker-test", "psql", "-U", "postgres",
-        "-d", database, "-Atq", "-v", "ON_ERROR_STOP=1", "-c", statement,
-    ], text=True).strip()
+    return subprocess.check_output(psql("-c", statement), text=True).strip()
+
+
+@contextmanager
+def hold_claim_lock():
+    with subprocess.Popen(psql(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as lock:
+        try:
+            lock.stdin.write(b"BEGIN; DO $$ BEGIN PERFORM pg_advisory_xact_lock("
+                             b"hashtext('videoroll:v2:job-claim')); END $$; SELECT 'ready';\n")
+            assert select.select([lock.stdout], [], [], 5)[0] and lock.stdout.readline() == b"ready\n"
+            yield
+        finally:
+            lock.stdin.close()
+            assert lock.wait(timeout=5) == 0
 
 
 def lit(value):
@@ -98,6 +116,73 @@ def post(base, task):
         response = error
     with response:
         return response.status, json.load(response)
+
+
+def verify_admission_rollback(base, task):
+    # Check all writes, not just disappearance from the worker's pending view.
+    def snapshot():
+        return sql(f"""SELECT jsonb_build_array(
+            (SELECT to_jsonb(t) FROM tasks t WHERE id='{task}'),
+            (SELECT count(*) FROM vr2_workflows WHERE task_id='{task}'),
+            (SELECT count(*) FROM operation_inbox WHERE task_id='{task}'),
+            (SELECT count(*) FROM workflow_events))""")
+
+    def rejects(label, expected=409):
+        before = snapshot()
+        status, body = post(base, task)
+        assert status == expected, (label, status, body)
+        if expected == 409:
+            assert body["detail"]["code"] == "YOUTUBE_DOWNLOAD_IN_PROGRESS", body
+            assert "admission" in body["detail"]["message"], body
+        assert snapshot() == before, label
+        print(f"PASS manual download {label}: HTTP {status}, no persisted writes", flush=True)
+
+    def setting(key, value):
+        sql(f"UPDATE app_settings SET value_json={lit(json.dumps(value))} WHERE key='{key}'")
+
+    assert sql("SHOW server_version_num").startswith("18")
+    pause = "workflow.global_pause"
+    setting(pause, {"paused": True})
+    try:
+        rejects("global pause")
+    finally:
+        setting(pause, {"paused": False})
+
+    quota = "workflow.youtube_download_concurrency"
+    blocker = "youtube-download:" + str(uuid.uuid4())
+    sql(f"INSERT INTO operation_inbox(id,operation_key,status,lease_until) VALUES("
+        f"gen_random_uuid(),'{blocker}','processing',now()+interval '1 minute')")
+    setting(quota, {"max_concurrent": 1})
+    try:
+        rejects("capacity full")
+    finally:
+        sql(f"DELETE FROM operation_inbox WHERE operation_key='{blocker}'")
+        setting(quota, {"max_concurrent": 2})
+
+    with hold_claim_lock():
+        rejects("claim lock busy")
+
+    # Make the job ineligible *after* creation, to exercise the rollback
+    # branch beyond the admission checks.
+    sql(f"""CREATE FUNCTION defer_direct_download() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.available_at := now()+interval '1 minute'; RETURN NEW; END $$;
+        CREATE TRIGGER defer_direct_download BEFORE INSERT ON operation_inbox FOR EACH ROW
+        WHEN (NEW.task_id='{task}'::uuid AND NEW.stage='download')
+        EXECUTE FUNCTION defer_direct_download()""")
+    try:
+        rejects("newly created job unclaimable")
+    finally:
+        sql("DROP TRIGGER defer_direct_download ON operation_inbox; DROP FUNCTION defer_direct_download()")
+
+    # An invalid claim receipt must roll back the newly created rows too.
+    sql("""CREATE FUNCTION skip_direct_claim_event() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RETURN NULL; END $$;
+        CREATE TRIGGER skip_direct_claim_event BEFORE INSERT ON workflow_events FOR EACH ROW
+        WHEN (NEW.kind='job.claimed') EXECUTE FUNCTION skip_direct_claim_event()""")
+    try:
+        rejects("claim event missing", 500)
+    finally:
+        sql("DROP TRIGGER skip_direct_claim_event ON workflow_events; DROP FUNCTION skip_direct_claim_event()")
 
 
 sql(
@@ -212,6 +297,7 @@ try:
     status, body = post(base, active)
     assert status == 409 and body["detail"]["code"] == \
         "YOUTUBE_DOWNLOAD_IN_PROGRESS", (status, body)
+    verify_admission_rollback(base, executor_missing)
     status, downloaded = post(base, executor_missing)
     assert status == 200 and set(downloaded) == {
         "metadata", "metadata_asset", "video_asset", "cover_asset"
@@ -230,6 +316,10 @@ try:
     assert settled["task"] == "downloaded" and settled["workflow"] == "succeeded" \
         and settled["job"] == "succeeded" and settled["attempts"] == 1, settled
     assert settled["result"]["storage_key"] == raw_key, settled
+    assert sql("SELECT count(*) FROM vr2_workflows WHERE task_id=" + lit(executor_missing)) == "1"
+    assert sql("SELECT count(*) FROM workflow_events e JOIN vr2_jobs j ON j.id=e.job_id"
+               " WHERE e.kind='job.claimed' AND j.task_id=" + lit(executor_missing)) == "1"
+    print("PASS manual download retry: HTTP 200, one workflow, one settled attempt", flush=True)
     status, downloaded_again = post(base, executor_missing)
     assert status == 200 and downloaded_again["metadata_asset"]["id"] == \
         downloaded["metadata_asset"]["id"], downloaded_again

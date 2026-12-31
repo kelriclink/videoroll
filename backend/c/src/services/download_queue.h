@@ -33,6 +33,15 @@ typedef enum {
     VR_QUEUE_RECOVERY
 } vr_download_queue_kind;
 
+/* The claim owns the transaction. Prepare may create the scoped workflow
+ * only on that transaction, and must not commit or run the downloader. */
+typedef bool (*vr_download_prepare_manual)(vr_db_transaction *transaction,
+    const char *task_id, const void *context, char workflow_id[37], vr_error *error);
+
+bool vr_download_start_manual(vr_db_pool *database, const char *task_id,
+    unsigned int lease_seconds, vr_download_prepare_manual prepare, const void *context,
+    vr_download_job_lease *lease, bool *claimed, vr_error *error);
+
 bool vr_download_claim_resident(vr_db_pool *database, unsigned int lease_seconds,
                                 vr_download_job_lease *lease, vr_download_queue_kind *kind,
                                 bool *claimed, vr_error *error);

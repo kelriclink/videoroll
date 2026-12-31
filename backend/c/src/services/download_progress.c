@@ -659,7 +659,8 @@ static bool runtime_identity(char *host, size_t host_capacity,
 static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
                               const char *workflow_id, unsigned int lease_seconds, const char *claim_kind,
                               bool unscoped, const char *const *raw_proof, vr_download_job_lease *lease, bool *claimed,
-                              vr_local_raw *local, vr_download_queue_kind *kind, vr_error *error) {
+                              vr_local_raw *local, vr_download_queue_kind *kind,
+                              vr_download_prepare_manual prepare, const void *context, vr_error *error) {
     static const char admission_lock_sql[] =
         "SELECT pg_try_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))";
     static const char pause_sql[] =
@@ -768,6 +769,7 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
     bool allowed;
     int64_t active;
     char lease_seconds_text[16];
+    char prepared_workflow_id[37] = {0};
     bool okay = false;
 
     if (claimed != NULL) *claimed = false;
@@ -775,7 +777,7 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
     if (database == NULL || (local && (!local->stop || kind)) ||
         (unscoped ? (task_id || workflow_id || strcmp(claim_kind,
                      local ? "ordinary-local" : kind ? "resident" : "ordinary") != 0)
-                  : (!uuid_text(task_id) || !uuid_text(workflow_id))) ||
+                  : (!uuid_text(task_id) || (!prepare && !uuid_text(workflow_id)))) ||
         lease_seconds < 30U || lease_seconds > 3600U || lease == NULL ||
         claimed == NULL || error == NULL) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT,
@@ -876,6 +878,16 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
         transaction=NULL;
         goto done;
     }
+    /* Only create the direct manual workflow after winning admission. Keep
+     * its writes private until the matching lease and claim event commit. */
+    if (prepare) {
+        if (!prepare(transaction, task_id, context, prepared_workflow_id, error)) goto done;
+        if (!uuid_text(prepared_workflow_id)) {
+            vr_error_set(error, VR_ERROR_INTERNAL, "prepared download workflow has invalid id");
+            goto done;
+        }
+        workflow_id = prepared_workflow_id;
+    }
     (void)snprintf(lease_seconds_text, sizeof(lease_seconds_text), "%u",
                    lease_seconds);
     const char *boot_value = has_boot_id ? boot_id : NULL;
@@ -950,6 +962,12 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
     }
     vr_db_result_free(result);
     result = NULL;
+    if (prepare && !*claimed) {
+        okay = vr_db_transaction_rollback_checked(transaction);
+        transaction = NULL;
+        if (!okay) vr_error_set(error, VR_ERROR_INTERNAL, "download admission rollback unconfirmed");
+        goto done;
+    }
     if (local && *local->stop) {
         *claimed=false;
         okay=vr_db_transaction_rollback_checked(transaction);
@@ -964,7 +982,8 @@ static bool download_claim_scoped(vr_db_pool *database, const char *task_id,
     okay = true;
 done:
     vr_db_result_free(result);
-    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    if (transaction != NULL && !vr_db_transaction_rollback_checked(transaction) && prepare)
+        vr_error_set(error, VR_ERROR_INTERNAL, "download admission rollback unconfirmed");
     if (!okay) {
         if (lease != NULL) memset(lease, 0, sizeof(*lease));
         if (claimed != NULL) *claimed = false;
@@ -972,12 +991,23 @@ done:
     return okay;
 }
 
+bool vr_download_start_manual(vr_db_pool *database, const char *task_id,
+    unsigned int lease_seconds, vr_download_prepare_manual prepare, const void *context,
+    vr_download_job_lease *lease, bool *claimed, vr_error *error) {
+    if (!prepare) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "missing manual download preparation");
+        return false;
+    }
+    return download_claim_scoped(database, task_id, NULL, lease_seconds, "manual",
+                                 false, NULL, lease, claimed, NULL, NULL, prepare, context, error);
+}
+
 bool vr_download_claim_manual(vr_db_pool *database, const char *task_id,
                               const char *workflow_id, unsigned int lease_seconds,
                               vr_download_job_lease *lease, bool *claimed,
                               vr_error *error) {
     return download_claim_scoped(database, task_id, workflow_id, lease_seconds,
-                                 "manual", false, NULL, lease, claimed, NULL, NULL, error);
+                                 "manual", false, NULL, lease, claimed, NULL, NULL, NULL, NULL, error);
 }
 
 bool vr_download_claim_manual_enqueued(vr_db_pool *database, const char *task_id,
@@ -989,7 +1019,7 @@ bool vr_download_claim_manual_enqueued(vr_db_pool *database, const char *task_id
         return false;
     }
     return download_claim_scoped(database,task_id,workflow_id,lease_seconds,
-                                 "manual-enqueued",false,raw_proof,lease,claimed,NULL,NULL,error);
+                                 "manual-enqueued",false,raw_proof,lease,claimed,NULL,NULL,NULL,NULL,error);
 }
 
 /* No independent native transfer owner/ingress qualification exists.  This
@@ -1009,14 +1039,14 @@ bool vr_download_claim_manual_enqueued_transfer(vr_db_pool *database, const char
         return false;
     }
     return download_claim_scoped(database,task_id,workflow_id,lease_seconds,
-                                 "manual-enqueued-transfer",false,raw_proof,lease,claimed,NULL,NULL,error);
+                                 "manual-enqueued-transfer",false,raw_proof,lease,claimed,NULL,NULL,NULL,NULL,error);
 }
 
 bool vr_download_claim_resident(vr_db_pool *database, unsigned int lease_seconds,
                                 vr_download_job_lease *lease, vr_download_queue_kind *kind,
                                 bool *claimed, vr_error *error) {
     return download_claim_scoped(database, NULL, NULL, lease_seconds,
-                                 "resident", true, NULL, lease, claimed, NULL, kind, error);
+                                 "resident", true, NULL, lease, claimed, NULL, kind, NULL, NULL, error);
 }
 
 bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
@@ -1024,7 +1054,7 @@ bool vr_download_claim_recovery(vr_db_pool *database, const char *task_id,
                                 vr_download_job_lease *lease, bool *claimed,
                                 vr_error *error) {
     return download_claim_scoped(database, task_id, workflow_id, lease_seconds,
-                                 "recovery", false, NULL, lease, claimed, NULL, NULL, error);
+                                 "recovery", false, NULL, lease, claimed, NULL, NULL, NULL, NULL, error);
 }
 
 bool vr_download_claim_ordinary(vr_db_pool *database, const char *task_id,
@@ -1032,19 +1062,19 @@ bool vr_download_claim_ordinary(vr_db_pool *database, const char *task_id,
                                 vr_download_job_lease *lease, bool *claimed,
                                 vr_error *error) {
     return download_claim_scoped(database, task_id, workflow_id, lease_seconds,
-                                 "ordinary", false, NULL, lease, claimed, NULL, NULL, error);
+                                 "ordinary", false, NULL, lease, claimed, NULL, NULL, NULL, NULL, error);
 }
 
 bool vr_download_claim_ordinary_next(vr_db_pool *database, unsigned int lease_seconds,
                                      vr_download_job_lease *lease, bool *claimed,
                                      vr_error *error) {
     return download_claim_scoped(database, NULL, NULL, lease_seconds,
-                                 "ordinary", true, NULL, lease, claimed, NULL, NULL, error);
+                                 "ordinary", true, NULL, lease, claimed, NULL, NULL, NULL, NULL, error);
 }
 
 bool vr_download_claim_local(vr_db_pool *database, unsigned int seconds, vr_local_raw *raw,
                              vr_download_job_lease *lease, bool *claimed, vr_error *error) {
-    return download_claim_scoped(database,NULL,NULL,seconds,"ordinary-local",true,NULL,lease,claimed,raw,NULL,error);
+    return download_claim_scoped(database,NULL,NULL,seconds,"ordinary-local",true,NULL,lease,claimed,raw,NULL,NULL,NULL,error);
 }
 
 bool vr_download_queue_paused(vr_db_pool *database, bool *paused, vr_error *error) {

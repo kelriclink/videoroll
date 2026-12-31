@@ -9,6 +9,7 @@
 #include "videoroll/storage.h"
 #include "videoroll/youtube_meta.h"
 #include "videoroll/youtube_sources.h"
+#include "download_queue.h"
 #include "youtube_asset_time.h"
 
 #include <errno.h>
@@ -207,20 +208,20 @@ static bool transaction_changed_one(vr_db_transaction *transaction,
     return okay;
 }
 
-static bool manual_download_start(vr_db_pool *database, const char *task_id,
-                                  const char *source_url, char workflow_id[37],
-                                  char job_id[37], vr_error *error) {
+static bool manual_download_prepare(vr_db_transaction *transaction, const char *task_id,
+                                    const void *context, char workflow_id[37],
+                                    vr_error *error) {
     static const char task_lock_sql[] =
         "SELECT source_type::text,source_url,upper(status::text),COALESCE(runtime_owner,'')"
-        " FROM tasks WHERE id=$1::uuid FOR UPDATE";
+        " FROM tasks WHERE id=$1::uuid FOR UPDATE NOWAIT";
     static const char legacy_sql[] =
         "SELECT status FROM operation_inbox WHERE operation_key=$1::text LIMIT 1";
     static const char latest_job_sql[] =
         "SELECT state FROM vr2_jobs WHERE task_id=$1::uuid AND stage='download'"
-        " ORDER BY generation DESC,created_at DESC LIMIT 1 FOR UPDATE";
+        " ORDER BY generation DESC,created_at DESC LIMIT 1 FOR UPDATE NOWAIT";
     static const char latest_workflow_sql[] =
         "SELECT state FROM vr2_workflows WHERE task_id=$1::uuid"
-        " ORDER BY generation DESC LIMIT 1 FOR UPDATE";
+        " ORDER BY generation DESC LIMIT 1 FOR UPDATE NOWAIT";
     static const char overrides[] =
         "{\"manual_download_only\":true,\"legacy_auto_runtime_profile\":false,"
         "\"auto_publish\":false,\"auto_publish_platforms\":[],\"auto_dub_p2\":false}";
@@ -239,23 +240,19 @@ static bool manual_download_start(vr_db_pool *database, const char *task_id,
         " task_id,stage,generation,max_attempts,runtime_engine)"
         " SELECT gen_random_uuid(),'vr2:'||id::text||':download:'||generation::text,"
         " 'pending','{}'::jsonb,id,$1::uuid,'download',generation,1,'rust-v2' FROM workflow"
-        " RETURNING id,workflow_id),"
+        " RETURNING workflow_id),"
         " task AS (UPDATE tasks SET status='created'::task_status,error_code=NULL,"
         " error_message=NULL,updated_at=now() WHERE id=$1::uuid),"
         " event AS (INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " SELECT gen_random_uuid(),id,NULL,'workflow.restarted_from_stage',"
         " jsonb_build_object('generation',generation,'stage','download') FROM workflow)"
-        " SELECT w.id::text,j.id::text FROM workflow w JOIN job j ON j.workflow_id=w.id";
+        " SELECT workflow_id::text FROM job";
     char operation_key[64];
-    vr_db_transaction *transaction = NULL;
+    const char *source_url = context;
     vr_db_result *result = NULL;
     bool okay = false;
-    if (database == NULL || task_id == NULL || source_url == NULL ||
-        workflow_id == NULL || job_id == NULL || error == NULL) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid manual download start");
-        return false;
-    }
-    if (!vr_db_transaction_begin(database, &transaction, error)) goto done;
+    /* Admission already holds the shared claim fence. Do not wait for a row
+     * locked by another task transition while holding the global fence. */
     if (!vr_db_transaction_query(transaction, task_lock_sql, 1,
             (const char *const[]){task_id}, &result, error)) goto done;
     if (vr_db_result_rows(result) != 1U || vr_db_result_columns(result) != 4U ||
@@ -339,29 +336,19 @@ static bool manual_download_start(vr_db_pool *database, const char *task_id,
     result = NULL;
     if (!vr_db_transaction_query(transaction, insert_sql, 2,
             (const char *const[]){task_id, overrides}, &result, error)) goto done;
-    if (vr_db_result_rows(result) != 1U || vr_db_result_columns(result) != 2U ||
+    if (vr_db_result_rows(result) != 1U || vr_db_result_columns(result) != 1U ||
         vr_db_result_value(result, 0U, 0U, NULL) == NULL ||
-        vr_db_result_value(result, 0U, 1U, NULL) == NULL ||
-        strlen(vr_db_result_value(result, 0U, 0U, NULL)) != 36U ||
-        strlen(vr_db_result_value(result, 0U, 1U, NULL)) != 36U) {
+        strlen(vr_db_result_value(result, 0U, 0U, NULL)) != 36U) {
         vr_error_set(error, VR_ERROR_INTERNAL, "manual download workflow was not persisted");
         goto done;
     }
     (void)snprintf(workflow_id, 37U, "%s",
                    vr_db_result_value(result, 0U, 0U, NULL));
-    (void)snprintf(job_id, 37U, "%s",
-                   vr_db_result_value(result, 0U, 1U, NULL));
-    vr_db_result_free(result);
-    result = NULL;
-    if (!vr_db_transaction_commit(transaction, error)) {
-        transaction = NULL;
-        goto done;
-    }
-    transaction = NULL;
     okay = true;
 done:
     vr_db_result_free(result);
-    if (transaction != NULL) vr_db_transaction_rollback(transaction);
+    if (!okay && error->code == VR_ERROR_LOCK_BUSY)
+        vr_error_set(error, VR_ERROR_CONFLICT, "YouTube download admission rows are busy");
     return okay;
 }
 
@@ -906,10 +893,13 @@ int vr_task_youtube_download_json(vr_db_pool *database,
                               "V2-owned task not found", json, error);
         goto done;
     }
-    char workflow_id[37];
-    char job_id[37];
-    if (!manual_download_start(database, task_id, source_url,
-                               workflow_id, job_id, error)) {
+    vr_download_job_lease lease;
+    bool claimed = false;
+    unsigned int lease_seconds = config->job_lease_seconds;
+    if (lease_seconds < 30U) lease_seconds = 30U;
+    if (lease_seconds > 3600U) lease_seconds = 3600U;
+    if (!vr_download_start_manual(database, task_id, lease_seconds,
+                                  manual_download_prepare, source_url, &lease, &claimed, error)) {
         if (error->code == VR_ERROR_CONFLICT) {
             status = direct_download_conflict(database,
                 "YOUTUBE_DOWNLOAD_IN_PROGRESS", error->message, json, error);
@@ -919,26 +909,15 @@ int vr_task_youtube_download_json(vr_db_pool *database,
         }
         goto done;
     }
-    vr_download_job_lease lease;
-    bool claimed = false;
-    unsigned int lease_seconds = config->job_lease_seconds;
-    if (lease_seconds < 30U) lease_seconds = 30U;
-    if (lease_seconds > 3600U) lease_seconds = 3600U;
-    if (!vr_download_claim_manual(database, task_id, workflow_id, lease_seconds,
-                                  &lease, &claimed, error)) {
-        status = direct_error(database, 500, "", "internal server error", json, error);
-        goto done;
-    }
     if (!claimed) {
         status = direct_download_conflict(database,
             "YOUTUBE_DOWNLOAD_IN_PROGRESS",
             "download admission is paused or concurrency is full", json, error);
         goto done;
     }
-    (void)job_id;
     char directory_key[128];
     int directory_length = snprintf(directory_key, sizeof(directory_key),
-                                    "v2/raw/%s/%s", task_id, workflow_id);
+                                    "v2/raw/%s/%s", task_id, lease.workflow_id);
     if (directory_length < 0 || (size_t)directory_length >= sizeof(directory_key)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "download storage path is too long");
         status = direct_error(database, 502, "youtube download failed: ",
