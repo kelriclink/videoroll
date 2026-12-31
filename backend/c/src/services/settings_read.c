@@ -20,6 +20,7 @@ bool vr_settings_storage_json(vr_db_pool *database, bool include_capabilities,
         " 'manual_cleanup_batch_limit',32) ELSE NULL END))::text FROM parsed";
     char hours[32];
     const char *parameters[4];
+    vr_db_transaction *transaction = NULL;
     vr_db_result *result = NULL;
     const char *raw;
     size_t length = 0U;
@@ -43,7 +44,20 @@ bool vr_settings_storage_json(vr_db_pool *database, bool include_capabilities,
     parameters[1] = cleanup_enabled ? "true" : "false";
     parameters[2] = scheduled_cleanup_enabled ? "true" : "false";
     parameters[3] = hours;
-    if (!vr_db_query_prepared(database, query, 4, parameters, &result, error)) {
+    if (!vr_db_transaction_begin_read_only(database, &transaction, error)) {
+        return false;
+    }
+    const bool bounded = vr_db_transaction_query(transaction,
+        "SELECT set_config('lock_timeout','1s',true),set_config('statement_timeout','3s',true)",
+        0, NULL, &result, error);
+    vr_db_result_free(result);
+    result = NULL;
+    if (!bounded || !vr_db_transaction_query_prepared(transaction, query, 4, parameters, &result, error)) {
+        vr_db_transaction_rollback(transaction);
+        return false;
+    }
+    if (!vr_db_transaction_commit(transaction, error)) {
+        vr_db_result_free(result);
         return false;
     }
     if (vr_db_result_rows(result) != 1U || vr_db_result_is_null(result, 0U, 0U)) {

@@ -387,6 +387,7 @@ bool vr_settings_storage_update_json(vr_db_pool *database,
         " version=app_settings.version+1,updated_at=now()";
     char value_json[64];
     const char *parameters[1];
+    vr_db_transaction *transaction = NULL;
     vr_db_result *result = NULL;
     int length;
 
@@ -408,10 +409,22 @@ bool vr_settings_storage_update_json(vr_db_pool *database,
             return false;
         }
         parameters[0] = value_json;
-        if (!vr_db_query_params(database, update_query, 1, parameters, &result, error)) {
+        if (!vr_db_transaction_begin(database, &transaction, error)) {
+            return false;
+        }
+        const bool bounded = vr_db_transaction_query(transaction,
+            "SELECT set_config('lock_timeout','1s',true),set_config('statement_timeout','3s',true)",
+            0, NULL, &result, error);
+        vr_db_result_free(result);
+        result = NULL;
+        if (!bounded || !vr_db_transaction_query(transaction, update_query, 1, parameters, &result, error)) {
+            vr_db_transaction_rollback(transaction);
             return false;
         }
         vr_db_result_free(result);
+        if (!vr_db_transaction_commit(transaction, error)) {
+            return false;
+        }
     }
     return vr_settings_storage_json(database, false, false, false, 0U,
                                     json, json_length, error);
