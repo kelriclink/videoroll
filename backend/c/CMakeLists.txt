@@ -552,6 +552,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_translation_prompt_core_test PRIVATE vr_services)
     add_executable(vr_translate_test_core_test tests/translate_test_core.c)
     target_link_libraries(vr_translate_test_core_test PRIVATE vr_services)
+    add_executable(vr_subtitle_config_regression tests/subtitle_config_regression.c)
+    target_include_directories(vr_subtitle_config_regression PRIVATE src/services)
+    target_link_libraries(vr_subtitle_config_regression PRIVATE vr_services)
+    target_compile_options(vr_subtitle_config_regression PRIVATE -UNDEBUG -Wall -Wextra)
+    target_link_options(vr_subtitle_config_regression PRIVATE "LINKER:--wrap=vr_subtitle_translation_chat")
+    add_test(NAME vr_subtitle_config_regression COMMAND vr_subtitle_config_regression)
     if(VR_WITH_MAINTENANCE_CLEANUP_FIXTURE_TEST)
         add_executable(vr_maintenance_cleanup_fixture EXCLUDE_FROM_ALL
             tests/maintenance_cleanup_fixture.c

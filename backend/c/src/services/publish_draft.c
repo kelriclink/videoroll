@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "videoroll/publish_draft.h"
+#include "index_settings.h"
 
 #include "videoroll/curl_runtime.h"
 #include "videoroll/ai_usage.h"
@@ -1704,9 +1705,11 @@ static char *translate_title(vr_db_pool *database, const char *task_id,
                 parsed < 512U ? parsed : 512U;
         option_value = vr_json_object_get_value(
             translate_settings, settings_root, "index_timeout_seconds");
-        if (vr_json_value_u64(translate_settings, option_value, &parsed)) {
-            timeout_seconds = parsed < 15U ? 15U : parsed > 180U ? 180U : parsed;
-        } else timeout_seconds = 120U;
+        double seconds;
+        if (vr_json_value_number(translate_settings, option_value, &seconds)) {
+            timeout_seconds = vr_index_seconds(seconds);
+            if (timeout_seconds > 180U) timeout_seconds = 180U; /* title-specific cap */
+        }
     } else {
         if (!load_provider(database, profile, &provider, error)) goto fail;
         endpoint = strdup(provider.endpoint);

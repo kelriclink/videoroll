@@ -1,4 +1,5 @@
 #include "videoroll/translate_test.h"
+#include "index_settings.h"
 #include "videoroll/translation_prompt.h"
 #include "videoroll/management.h"
 #include "videoroll/json.h"
@@ -99,10 +100,6 @@ char *vr_index_translate_url(const char *raw,vr_error *e){
     out=copy_text(lit(normalized));if(!out)fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to copy Index URL");
 done:curl_free(scheme);curl_free(host);curl_free(user);curl_free(password);curl_free(normalized);curl_url_cleanup(url);return out;
 }
-static uint64_t bounded(yyjson_val *v,uint64_t fallback,uint64_t min,uint64_t max){
-    uint64_t n=yyjson_is_uint(v)?yyjson_get_uint(v):fallback;
-    return n<min?min:n>max?max:n;
-}
 static bool add_message(yyjson_mut_doc *d,yyjson_mut_val *messages,const char *role,const text *parts,size_t count){
     size_t n=0;
     for(size_t i=0;i<count;i++){if(parts[i].n>RESPONSE_MAX-n)return false;n+=parts[i].n;}
@@ -129,8 +126,8 @@ bool vr_translate_test_prepare(const vr_translate_test_input *in,yyjson_val *set
         p->endpoint=vr_index_translate_url(endpoint?endpoint:index_default_url,e);if(!p->endpoint)goto done;
         p->model=copy_text(lit(index_model));p->api_type=copy_text(lit("index_translate"));
         if(!p->model||!p->api_type){fail(e,VR_ERROR_OUT_OF_MEMORY,"unable to allocate Index test plan");goto done;}
-        p->max_output_tokens=bounded(yyjson_obj_get(settings,"index_max_tokens"),4096,128,8192);
-        p->timeout_seconds=bounded(yyjson_obj_get(settings,"index_timeout_seconds"),120,15,300);
+        p->max_output_tokens=vr_index_max_tokens(settings);
+        p->timeout_seconds=vr_index_timeout(settings);
         yyjson_val *t=yyjson_obj_get(settings,"index_temperature");
         double temp=yyjson_is_num(t)?yyjson_get_num(t):0.0;p->temperature=temp<0?0:temp>2?2:temp;
         out->operation="index_translate_test";out->user_agent="Index-Translate-Client/1.0";
