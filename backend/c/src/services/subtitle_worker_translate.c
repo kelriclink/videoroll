@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "subtitle_worker_translate.h"
 #include "videoroll/model_translation.h"
+#include "videoroll/model_usage.h"
 #include "videoroll/translation_checkpoint.h"
 #include "videoroll/translation_glossary.h"
 #include "videoroll/translation_memory.h"
@@ -62,7 +63,9 @@ oom:
     return fail(e,VR_ERROR_OUT_OF_MEMORY,"cannot encode translation options");
 }
 
-bool vr_subtitle_translation_chat(vr_subtitle_execution *s,const vr_model_provider *model,
+typedef struct { unsigned remaining,retries; } request_budget;
+
+static bool chat(vr_subtitle_execution *s,const vr_model_provider *model,request_budget *budget,
     const char *operation,yyjson_mut_doc *payload,vr_model_result *result,vr_error *e){
     *result=(vr_model_result){.outcome=VR_MODEL_LOCAL_ERROR};
     yyjson_mut_doc *d=yyjson_mut_doc_mut_copy(payload,NULL);
@@ -72,6 +75,10 @@ bool vr_subtitle_translation_chat(vr_subtitle_execution *s,const vr_model_provid
     bool ok=false;
     if(vr_subtitle_translation_options(model,d,body,e)){
         for(unsigned i=0;i<2;i++){
+            if(budget){
+                if(!budget->remaining){fail(e,VR_ERROR_UNAVAILABLE,"translation request budget exhausted");break;}
+                budget->remaining--;
+            }
             if(!vr_subtitle_check(s,true,e))break;
             char *raw=yyjson_mut_write(d,0,NULL);
             if(!raw)goto oom;
@@ -89,9 +96,39 @@ oom:
     yyjson_mut_doc_free(d);return fail(e,VR_ERROR_OUT_OF_MEMORY,"cannot encode translation request");
 }
 
-static bool can_shrink(const vr_model_result *r){
-    return r->outcome==VR_MODEL_SUCCESS||r->outcome==VR_MODEL_TRANSPORT_ERROR||r->outcome==VR_MODEL_READ_ERROR||
-        (r->outcome==VR_MODEL_HTTP_ERROR&&(r->status==408||r->status==413||r->status==502||r->status==503||r->status==504));
+bool vr_subtitle_translation_chat(vr_subtitle_execution *s,const vr_model_provider *model,
+    const char *operation,yyjson_mut_doc *payload,vr_model_result *result,vr_error *e){
+    return chat(s,model,NULL,operation,payload,result,e);
+}
+
+/* Task/UI values count retries after the first request. The legacy provider
+ * setting counts total attempts. Neither may exceed eleven attempts. */
+static request_budget batch_budget(const vr_subtitle_execution *s,const vr_model_provider *model,size_t count){
+    yyjson_val *v=yyjson_obj_get(yyjson_doc_get_root(s->profile.profile),"translate_max_retries");
+    if(!yyjson_is_uint(v))v=yyjson_obj_get(yyjson_doc_get_root(s->profile.translation_settings),"default_max_retries");
+    uint64_t n=yyjson_is_uint(v)?yyjson_get_uint(v):model->max_retries?model->max_retries-1U:0;
+    unsigned retries=n>10?10:(unsigned)n;
+    /* Reserve productive subranges and targeted repairs, but never reset the
+     * retry allowance on split. Count compatibility fallback HTTP calls too. */
+    unsigned calls=count>31?64:2U*(unsigned)count+1U+retries;
+    return (request_budget){calls>64?64:calls,retries};
+}
+
+static bool can_shrink(const vr_model_result *r,const vr_error *e){
+    if(r->outcome==VR_MODEL_HTTP_ERROR)return r->status==413||r->rejection==VR_MODEL_REJECT_CONTEXT;
+    if(r->outcome!=VR_MODEL_SUCCESS)return false;
+    yyjson_val *choice=yyjson_arr_get_first(yyjson_obj_get(yyjson_doc_get_root(r->envelope),"choices"));
+    const char *stop=yyjson_get_str(yyjson_obj_get(choice,"finish_reason"));
+    return (stop&&!strcmp(stop,"length"))||!strcmp(e->message,"translation is not a JSON object")||
+        !strcmp(e->message,"translation repair omitted rows");
+}
+
+static void usage(vr_subtitle_execution *s,const vr_model_provider *m,const char *op,
+    const vr_model_result *r,bool parsed,const vr_translation_rows *rows){
+    vr_error ignored={0};
+    bool valid=parsed&&vr_translation_context_eligible(rows);
+    for(size_t i=0;valid&&i<rows->count;i++)valid=strlen(rows->rows[i].text)==rows->rows[i].length;
+    (void)vr_model_translation_usage(s->db,m->endpoint,m->model,op,s->lease.task_id,r,valid,&ignored);
 }
 
 yyjson_val *vr_subtitle_translation_content(yyjson_doc *reply){
@@ -101,7 +138,7 @@ yyjson_val *vr_subtitle_translation_content(yyjson_doc *reply){
 
 static bool translate_once(vr_subtitle_execution *s,const vr_model_provider *model,
     const vr_translation_prompt_profile *profile,const vr_translation_rows *source,const char *context,const char *research,
-    bool summary,vr_translation_rows *rows,yyjson_doc **parsed,bool *shrink,vr_error *e){
+    bool summary,request_budget *budget,vr_translation_rows *rows,yyjson_doc **parsed,bool *shrink,vr_error *e){
     yyjson_mut_doc *payload=NULL;
     *shrink=false;
     if(!vr_translation_context_prompt(model,profile,source,research,strlen(research),context,strlen(context),summary,&payload,e)){
@@ -110,9 +147,10 @@ static bool translate_once(vr_subtitle_execution *s,const vr_model_provider *mod
         return false;
     }
     bool ok=false;
+    unsigned attempts=budget->retries+1;
     for(unsigned i=0;;i++){
         vr_model_result r;
-        bool request=vr_subtitle_translation_chat(s,model,"subtitle_translate",payload,&r,e);
+        bool request=chat(s,model,budget,"subtitle_translate",payload,&r,e);
         bool malformed=false;
         if(request){
             yyjson_val *content=vr_subtitle_translation_content(r.envelope);
@@ -120,13 +158,15 @@ static bool translate_once(vr_subtitle_execution *s,const vr_model_provider *mod
                 ok=vr_translation_parse(yyjson_get_str(content),yyjson_get_len(content),source->count,rows,parsed,e);
                 malformed=!ok&&e->code==VR_ERROR_UNAVAILABLE;
             }else fail(e,VR_ERROR_UNAVAILABLE,"subtitle translation content missing");
+            usage(s,model,"subtitle_translate",&r,ok,rows);
         }
+        *shrink=!ok&&alive(s)&&e->code==VR_ERROR_UNAVAILABLE&&can_shrink(&r,e);
         yyjson_doc_free(r.envelope);
-        if(ok)break;
-        *shrink=alive(s)&&e->code==VR_ERROR_UNAVAILABLE&&can_shrink(&r);
+        if(ok||!alive(s)||e->retry_after_seconds||e->db_fault!=VR_DB_FAULT_NONE||!budget->remaining)break;
         uint64_t ms=0;
-        if(!alive(s)||!vr_model_translation_retry_delay(model->max_retries,i,&r,malformed&&source->count==1,&ms)||
+        if(!budget->retries||!vr_model_translation_retry_delay(attempts,i,&r,malformed&&source->count==1,&ms)||
             !wait_guard(s,ms,e))break;
+        budget->retries--;
         vr_error_clear(e);
     }
     yyjson_mut_doc_free(payload);return ok;
@@ -134,7 +174,7 @@ static bool translate_once(vr_subtitle_execution *s,const vr_model_provider *mod
 
 static bool repair(vr_subtitle_execution *s,const vr_model_provider *model,
     const vr_translation_prompt_profile *profile,const vr_translation_rows *source,
-    vr_translation_rows *draft,yyjson_val *constraints,yyjson_val *issues,bool *shrink,vr_error *e){
+    request_budget *budget,vr_translation_rows *draft,yyjson_val *constraints,yyjson_val *issues,bool *shrink,vr_error *e){
     yyjson_mut_doc *payload=NULL;bool needed=false;
     *shrink=false;
     if(!vr_translation_repair_prompt(model,profile,source,draft,constraints,issues,&needed,&payload,e)){
@@ -143,14 +183,15 @@ static bool repair(vr_subtitle_execution *s,const vr_model_provider *model,
     if(!needed)return true;
     vr_model_result r;
     vr_translation_rows repaired={0};
-    bool ok=vr_subtitle_translation_chat(s,model,"subtitle_translate_repair",payload,&r,e);
+    bool ok=chat(s,model,budget,"subtitle_translate_repair",payload,&r,e);
     if(ok){
         yyjson_val *content=vr_subtitle_translation_content(r.envelope);
         ok=yyjson_is_str(content)?vr_translation_repair(yyjson_get_str(content),yyjson_get_len(content),draft,issues,&repaired,e):
             fail(e,VR_ERROR_UNAVAILABLE,"subtitle translation repair content missing");
+        usage(s,model,"subtitle_translate_repair",&r,ok,&repaired);
     }
     if(ok){vr_translation_rows_clear(draft);*draft=repaired;}
-    else *shrink=alive(s)&&e->code==VR_ERROR_UNAVAILABLE&&can_shrink(&r);
+    else *shrink=alive(s)&&e->code==VR_ERROR_UNAVAILABLE&&can_shrink(&r,e);
     yyjson_doc_free(r.envelope);yyjson_mut_doc_free(payload);return ok;
 }
 
@@ -258,7 +299,7 @@ static yyjson_doc *missing_issues(const vr_translation_rows *rows){
 static bool translate_range(vr_subtitle_execution *s,const vr_model_provider *model,
     const vr_translation_prompt_profile *profile,const vr_translation_rows *source,vr_translation_range range,
     const char *context,const char *research,const char *key,const char *identity,bool enable_summary,bool auto_shrink,
-    vr_translation_rows *out,yyjson_doc **update,char **summary,vr_translation_adaptive *plan,vr_error *e){
+    request_budget *budget,vr_translation_rows *out,yyjson_doc **update,char **summary,vr_translation_adaptive *plan,vr_error *e){
     vr_translation_rows batch={source->rows+range.start,range.end-range.start},draft={0};
     yyjson_mut_doc *projected=NULL;
     yyjson_doc *response=NULL,*issues=NULL,*reference=NULL;
@@ -268,7 +309,7 @@ static bool translate_range(vr_subtitle_execution *s,const vr_model_provider *mo
     size_t n=0;raw=yyjson_mut_write(projected,0,&n);
     reference=raw?yyjson_read(raw,n,0):NULL;
     if(!reference)goto oom;
-    if(!translate_once(s,model,profile,&batch,raw,research,enable_summary,&draft,&response,&shrink,e)){
+    if(!translate_once(s,model,profile,&batch,raw,research,enable_summary,budget,&draft,&response,&shrink,e)){
         if(shrink&&auto_shrink&&batch.count>1){
             vr_error_clear(e);ok=vr_translation_adaptive_after_error(plan,true,e);
         }
@@ -294,7 +335,7 @@ static bool translate_range(vr_subtitle_execution *s,const vr_model_provider *mo
     if(!issues)goto oom;
     if(!collect_rows(out,range.start,&draft,e)||!write_partial(s,key,identity,out,yyjson_doc_get_root(*update),*summary,e))goto done;
     if(yyjson_arr_size(yyjson_doc_get_root(issues))){
-        if(!repair(s,model,profile,&batch,&draft,yyjson_obj_get(yyjson_doc_get_root(reference),"translation_constraints"),
+        if(!repair(s,model,profile,&batch,budget,&draft,yyjson_obj_get(yyjson_doc_get_root(reference),"translation_constraints"),
             yyjson_doc_get_root(issues),&shrink,e)){
             if(!auto_shrink||!shrink)goto done;
             vr_error_clear(e);
@@ -325,11 +366,12 @@ bool vr_subtitle_openai_batch(vr_subtitle_execution *s,const vr_model_provider *
     out->count=source->count;
     if(!restore_partial(s,key,identity,resume,out,&update,summary,e)||
         !vr_translation_adaptive_start(out,*width,auto_shrink,&plan,e))goto done;
+    request_budget budget=batch_budget(s,model,source->count);
     vr_translation_range range;
     vr_translation_plan_status state;
     while((state=vr_translation_adaptive_next(plan,out,&range,e))==VR_TRANSLATION_PLAN_READY){
         if(!translate_range(s,model,profile,source,range,raw,research,key,identity,enable_summary,auto_shrink,
-            out,&update,summary,plan,e))goto done;
+            &budget,out,&update,summary,plan,e))goto done;
     }
     if(state!=VR_TRANSLATION_PLAN_DONE)goto done;
     *width=vr_translation_adaptive_width(plan);
@@ -337,7 +379,7 @@ bool vr_subtitle_openai_batch(vr_subtitle_execution *s,const vr_model_provider *
     if(!vr_translation_quality_issues(source,out,constraints,&quality,e))goto done;
     issues=yyjson_mut_val_imut_copy(yyjson_mut_doc_get_root(quality),NULL);
     if(!issues){fail(e,VR_ERROR_OUT_OF_MEMORY,"cannot allocate subtitle quality issues");goto done;}
-    if(!repair(s,model,profile,source,out,constraints,yyjson_doc_get_root(issues),&shrink,e)){
+    if(!repair(s,model,profile,source,&budget,out,constraints,yyjson_doc_get_root(issues),&shrink,e)){
         if(!alive(s)||vr_translation_quality_blocking(yyjson_doc_get_root(issues)))goto done;
         vr_error_clear(e);
     }

@@ -33,6 +33,7 @@ typedef struct {
      * not an IO classification; DB/protocol/validation errors stay distinct. */
     int system_errno;
     vr_db_fault db_fault;
+    unsigned retry_after_seconds; /* Scoped provider cooldown, zero when unset. */
 } vr_error;
 
 void vr_error_clear(vr_error *error);

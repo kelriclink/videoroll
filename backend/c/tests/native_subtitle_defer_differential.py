@@ -138,18 +138,16 @@ def main():
             x=fixture();token=claim(db,x)["lease_token"];p=defer(db,x,token,kind)
             assert p.returncode==0,p.stderr;check(x,kind)
             paused,stage,count,samples=pause_summary()
-            assert not paused
-            if kind==2:assert not samples
-            else:assert len(samples)==1 and samples[0][0]=="subtitle"
-        # GPU admission wait must never enter circuit, while typed provider
-        # availability from distinct tasks trips after three and all refund.
-        for kind in (2,4):
+            assert not paused and not samples
+        # Local resources and service providers must not trip the global
+        # circuit. Repeated storage failures still do, and all refund.
+        for kind in (1,2,3,4,5):
             setting("workflow.global_pause",{"paused":False})
             for i in range(3):
                 x=fixture();token=claim(db,x)["lease_token"];assert defer(db,x,token,kind).returncode==0
                 check(x,kind)
             paused,stage,count,samples=pause_summary()
-            if kind==2:assert not paused and not samples
+            if kind!=5:assert not paused and not samples
             else:assert paused and stage=="subtitle" and count==3
         setting("workflow.global_pause",{"paused":False})
         for kind in (0,5):

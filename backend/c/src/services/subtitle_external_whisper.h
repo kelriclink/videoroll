@@ -24,6 +24,10 @@ typedef struct {
     yyjson_val *options;
 } vr_external_whisper;
 
+/* NULL model selects the provider-wide scope. Zero delay checks admission;
+ * a positive delay extends (never shortens) the durable gate. */
+bool vr_subtitle_cooldown(vr_db_pool *db,const char *kind,const char *endpoint,const char *model,
+    unsigned seconds,long status,vr_error *error);
 char *vr_external_whisper_url(const char *base,vr_error *error);
 bool vr_external_whisper_request(const vr_config *config,vr_db_pool *db,const char *task,
     const vr_external_whisper *provider,int wav,uint64_t bytes,vr_storage_digest_guard guard,

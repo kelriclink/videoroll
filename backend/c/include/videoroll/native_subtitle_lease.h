@@ -28,6 +28,9 @@ bool vr_native_subtitle_heartbeat(vr_db_pool *db,const char *job,const char *tok
 /* Called only for ordinary classified failure; not suspend or infrastructure deferral. */
 bool vr_native_subtitle_fail(vr_db_pool *db,const vr_native_subtitle_lease *lease,
     const char *message,vr_error *error);
+/* Provider/configuration failures consume the task budget, not the global circuit. */
+bool vr_native_subtitle_scoped_fail(vr_db_pool *db,const vr_native_subtitle_lease *lease,
+    const char *message,vr_error *error);
 /* Caller must classify the original typed error / cooperative pause first. */
 typedef enum {
     VR_SUBTITLE_DEFER_GLOBAL_PAUSE=0,

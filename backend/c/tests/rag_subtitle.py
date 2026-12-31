@@ -251,7 +251,9 @@ def run(root, db, server):
     server.chat_fixture = None
     assert server.chat_requests and job(limited)[:2] == ["pending", 0], job(limited)
     assert not (subtitle_dir(root, limited) / "segments.json").exists()
-    assert sql(f"SELECT last_error FROM vr2_jobs WHERE id='{limited[2]}'") == "subtitle provider temporarily unavailable"
+    assert "HTTP 429" in sql(f"SELECT last_error FROM vr2_jobs WHERE id='{limited[2]}'")
+    # The next fixture must not inherit this model's durable cooldown.
+    sql("UPDATE app_settings SET value_json='{}' WHERE key LIKE 'runtime.subtitle.cooldown.%'")
     print("PASS model 429 defers without spending an attempt or publishing output", flush=True)
 
     setting("subtitle.rag", {**RAG, "collection": "no_hits"})

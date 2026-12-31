@@ -25,6 +25,10 @@ bool vr_model_usage_reported_cost(yyjson_val *pricing,const char *provider,const
 bool vr_model_usage_record(vr_db_pool *database,const char *endpoint,const char *model,
                            const char *operation,const char *task_id,const vr_model_result *result,
                            vr_error *error);
+/* Translation rows are validated after decoding. Keep billed tokens even on
+ * unusable rows; no provider text or credentials enter the failure detail. */
+bool vr_model_translation_usage(vr_db_pool *db,const char *endpoint,const char *model,
+    const char *operation,const char *task,const vr_model_result *result,bool valid,vr_error *e);
 /* H1 private asynchronous best-effort usage sink. Captures only one
  * actual terminal provider attempt from the trusted transport owner;
  * never captures response bodies, prompts, endpoint paths or credentials.
