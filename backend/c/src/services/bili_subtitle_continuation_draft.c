@@ -2,6 +2,7 @@
 #include "videoroll/bili_subtitle_continuation_draft.h"
 #include "videoroll/agent_verification.h"
 #include "videoroll/storage.h"
+#include "bilibili_native_authority.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -34,7 +35,13 @@ static bool private_scope(const char *marker){
        if(n<=0||m<=0||n>=(ssize_t)sizeof(x)||m>=(ssize_t)sizeof(y)||(n==m&&!memcmp(x,y,(size_t)n)))return false;}
     return true;
 }
-bool vr_bili_subtitle_enqueue_ready_draft(const char *marker){return private_scope(marker);}
+bool vr_bili_subtitle_enqueue_ready_draft(const char *marker){
+#ifdef VR_BILI_PRODUCTION_WORKER
+    return uuid(marker);
+#else
+    return private_scope(marker);
+#endif
+}
 static bool q(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_db_result **r,vr_error *e){
     vr_db_result_free(*r);*r=NULL;return vr_db_transaction_query(tx,sql,n,p,r,e);
 }
@@ -51,8 +58,12 @@ static bool change(vr_db_transaction *tx,const char *sql,int n,const char *const
 }
 static bool command(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_db_result **r,vr_error *e){return q(tx,sql,n,p,r,e);}
 static bool marker(vr_db_transaction *tx,const char *m,vr_db_result **r,vr_error *e){
+#ifdef VR_BILI_PRODUCTION_WORKER
+    return q(tx,"SELECT " VR_BILI_NATIVE_LEASE_SQL "$1::uuid)",1,&m,r,e)&&col(*r,0,"t");
+#else
     return q(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS(SELECT 1 FROM app_settings"
        " WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($1::text))",1,&m,r,e)&&col(*r,0,"t");
+#endif
 }
 static bool start(vr_db_pool *db,const char *m,const atomic_bool *cancel,vr_db_transaction **tx,vr_db_result **r,vr_error *e){
     return db&&private_scope(m)&&active(cancel)&&vr_db_transaction_begin(db,tx,e)&&marker(*tx,m,r,e)&&
@@ -99,7 +110,7 @@ static vr_bili_subtitle_enqueue_result enqueue(vr_db_transaction *tx,const char 
        " AND w.id=$2::uuid AND w.generation=$6::integer AND w.state='running' AND w.current_stage='publish'"
        " AND j.id=$3::uuid AND j.generation=$6::integer AND j.stage='publish' AND j.state='running' AND j.lease_token=$4::uuid"
        " AND isfinite(j.lease_until) AND j.lease_until>clock_timestamp()"
-       " AND p.id=$5::uuid AND p.batch_id IS NULL AND p.platform::text='bilibili' AND p.state='published'"
+       " AND p.id=$5::uuid AND " VR_BILI_DIRECT_SCOPE " AND p.platform::text='bilibili' AND p.state='published'"
        " AND p.xmin::text=(txid_current()%4294967296)::text AND p.id::text=w.configuration->'bilibili_direct_v1'->>'publish_job_id'"
        " AND p.response_json->'native_bilibili'='true'::jsonb AND p.response_json->'confirmed'='true'::jsonb"
        " AND p.response_json->>'aid'=p.aid AND p.response_json->>'bvid'=p.bvid AND p.external_id=p.bvid"
@@ -144,8 +155,11 @@ static vr_bili_subtitle_enqueue_result enqueue(vr_db_transaction *tx,const char 
 }
 vr_bili_subtitle_enqueue_result vr_bili_subtitle_enqueue_optional_draft(vr_db_transaction *tx,const char *m,
     const vr_bili_subtitle_enqueue_item *item,const atomic_bool *cancel,vr_error *e){
-    if(!private_scope(m)||!tx||!item||!uuid(item->task)||!uuid(item->workflow)||!uuid(item->stage_job)||!uuid(item->lease_token)||
+    if(!vr_bili_subtitle_enqueue_ready_draft(m)||!tx||!item||!uuid(item->task)||!uuid(item->workflow)||!uuid(item->stage_job)||!uuid(item->lease_token)||
        !uuid(item->original_publish_job)||!active(cancel))return VR_BILI_SUBTITLE_HELD;
+#ifdef VR_BILI_PRODUCTION_WORKER
+    if(strcmp(m,item->lease_token))return VR_BILI_SUBTITLE_HELD;
+#endif
     const char *env=getenv("VIDEOROLL_V2_BILIBILI_SUBTITLES");if(env&&(!strcmp(env,"false")||!strcmp(env,"0")))return VR_BILI_SUBTITLE_SKIPPED;
     vr_db_result *r=NULL;vr_bili_subtitle_enqueue_result out=VR_BILI_SUBTITLE_HELD;
     if(!marker(tx,m,&r,e)||!command(tx,"SAVEPOINT bili_subtitle_optional",0,NULL,&r,e))goto done;

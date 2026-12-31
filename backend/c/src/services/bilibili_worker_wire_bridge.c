@@ -8,9 +8,12 @@
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "videoroll/agent_verification.h"
+#include "videoroll/download_reuse.h"
+#include "bilibili_direct_private.h"
 #include <unicode/utf8.h>
 #include "videoroll/crypto.h"
 #include "bili_worker_credential_sink.h"
+#include "bilibili_native_authority.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -33,17 +36,16 @@ typedef struct {
     char *meta,*payload,*receipt;size_t receipt_length;
     media parts[2],cover;unsigned count,worker_count,index;uint64_t before,total;
     bool upload_gate,submit_gate,marker_confirmed,terminal,confirmed,observer_used,optional_subtitle_admitted;
-    bool cover_attempted,cover_wire_active,cover_done;
+    bool cover_attempted,cover_wire_active,cover_done,rejected,activity_active;
+    bool predict;
+    uint32_t original_type,predicted;
     bool fixture;
     const char *safe_error;
     int64_t deadline;
 } bridge;
-/* Neither an arbitrary function pointer, macro, fixture marker nor
- * namespace constitutes trusted registry authority. No issuer exists. */
-static bool qualified_registry_executor(void){return false;}
 static bool enabled(void){
-#if defined(VR_ENABLE_QUALIFIED_BILI_WIRE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_WIRE_BRIDGE == 1
-    return qualified_registry_executor();
+#ifdef VR_BILI_PRODUCTION_WORKER
+    return true;
 #else
     return false;
 #endif
@@ -93,22 +95,26 @@ static bool q(vr_db_transaction *tx,const char *sql,int n,const char *const p[],
 static bool one(vr_db_result *r){return vr_db_result_rows(r)==1U;}
 static bool col(vr_db_result *r,size_t i,const char *s){const char *v=one(r)?vr_db_result_value(r,0,i,NULL):NULL;return v&&!strcmp(v,s);}
 static bool marker(bridge *b,vr_db_transaction *tx,vr_db_result **r,vr_error *e){
+#ifdef VR_BILI_PRODUCTION_WORKER
+    return q(tx,"SELECT " VR_BILI_NATIVE_LEASE_SQL "$1::uuid)",1,&b->marker,r,e)&&col(*r,0,"t");
+#else
     return q(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS(SELECT 1 FROM app_settings"
        " WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($1::text))",1,&b->marker,r,e)&&col(*r,0,"t");
+#endif
 }
 static bool begin(bridge *b,vr_db_transaction **tx,vr_db_result **r,vr_error *e){
     return alive(b)&&vr_db_transaction_begin(b->db,tx,e)&&q(*tx,"SET LOCAL statement_timeout='3s'",0,NULL,r,e)&&
        q(*tx,"SET LOCAL lock_timeout='2s'",0,NULL,r,e)&&marker(b,*tx,r,e);
 }
 static bool cover_ready(void){
-#if defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1
+#if defined(VR_BILI_PRODUCTION_WORKER) || (defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1)
     return vr_bili_wire_cover_ready_draft();
 #else
     return false;
 #endif
 }
 static bool optional_ready(bridge *b){
-#if defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1
+#if defined(VR_BILI_PRODUCTION_WORKER) || (defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1)
     return b->optional_subtitle_admitted&&(b->marker_confirmed||vr_bili_subtitle_enqueue_ready_draft(b->marker));
 #else
     (void)b;return false;
@@ -130,7 +136,7 @@ static bool current_tx(bridge *b,vr_db_transaction *tx,vr_db_result **r,vr_error
       " AND NOT w.configuration ? 'bilibili_auto_job_id' AND NOT w.configuration ? 'post_publish_p2'"
       " AND NOT COALESCE(w.configuration->'parallel_echo'='true'::jsonb,false) AND NOT COALESCE(w.configuration->'parallel_youdub'='true'::jsonb,false)"
       " AND j.operation_key='vr2:'||w.id::text||':publish:'||w.generation::text AND j.attempts=1 AND j.max_attempts=1"
-      " AND p.id=$6::uuid AND p.platform::text='bilibili' AND p.batch_id IS NULL AND p.state='submitting' AND p.lease_owner='rust-v2' AND isfinite(p.lease_until)"
+       " AND p.id=$6::uuid AND p.platform::text='bilibili' AND " VR_BILI_DIRECT_SCOPE " AND p.state='submitting' AND p.lease_owner='rust-v2' AND isfinite(p.lease_until)"
       " AND p.operation_key='publish-job:'||p.id::text AND p.account_id IS NOT DISTINCT FROM NULLIF(w.configuration->'bilibili_direct_v1'->>'account_id','')::uuid"
       " AND p.bili_account_id IS NOT DISTINCT FROM p.account_id AND p.finished_at IS NULL"
       " AND COALESCE(p.aid,'')='' AND COALESCE(p.bvid,'')='' AND COALESCE(p.external_id,'')='' AND COALESCE(p.external_url,'')=''"
@@ -138,8 +144,12 @@ static bool current_tx(bridge *b,vr_db_transaction *tx,vr_db_result **r,vr_error
       " AND i.runtime_engine='python' AND i.status='processing' AND i.lease_owner='rust-v2' AND i.completed_at IS NULL AND i.lease_token IS NULL"
       " AND isfinite(i.lease_until) AND i.lease_until>clock_timestamp()"
       " AND encode(sha256(convert_to((w.configuration->'bilibili_direct_v1')::text,'UTF8')),'hex')=$7::text"
-      " AND encode(sha256(convert_to(p.meta_json::text,'UTF8')),'hex')=$8::text)"
-      " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($9::text))"
+       " AND encode(sha256(convert_to(p.meta_json::text,'UTF8')),'hex')=$8::text"
+#ifdef VR_BILI_PRODUCTION_WORKER
+       " AND j.lease_token::text=$9::text)"
+#else
+       ") AND EXISTS(SELECT 1 FROM app_settings WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($9::text))"
+#endif
       " AND NOT COALESCE((SELECT value_json->'bilibili'='false'::jsonb FROM app_settings WHERE key='publish.platforms'),false)"
       " AND NOT COALESCE((SELECT value_json->'ai_activity_enabled'='true'::jsonb FROM app_settings WHERE key='bilibili.publish'),false)",
       10,p,r,e)&&col(*r,0,"t");
@@ -155,13 +165,14 @@ static bool asset(bridge *b,media *m,const char *kind,vr_error *e){
     bool is_cover=!strcmp(kind,"cover_image");
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
     const char *p[]={b->item->task,kind,m->key};
-    if(!task_key(b->item->task,m->key)||!begin(b,&tx,&r,e)||!current_tx(b,tx,&r,e)||!q(tx,"SELECT o.checksum_sha256,o.size_bytes::text FROM assets a"
-       " JOIN storage_objects o ON o.storage_key=a.storage_key AND o.state='live'"
+    if(!task_key(b->item->task,m->key)||!begin(b,&tx,&r,e)||!current_tx(b,tx,&r,e)||!q(tx,"SELECT COALESCE(o.checksum_sha256,lower(a.sha256)),COALESCE(o.size_bytes,a.size_bytes)::text FROM assets a"
+       " LEFT JOIN storage_objects o ON o.storage_key=a.storage_key"
        " WHERE a.task_id=$1::uuid AND a.kind::text=$2::text AND a.storage_key=$3::text"
+       " AND ((o.storage_key IS NULL AND a.sha256 IS NOT NULL AND a.size_bytes>0) OR (o.state='live'"
        " AND (a.sha256 IS NULL OR a.sha256='' OR lower(a.sha256)=o.checksum_sha256)"
        " AND (a.size_bytes IS NULL OR a.size_bytes=o.size_bytes)"
-       " AND EXISTS(SELECT 1 FROM storage_object_refs r WHERE r.storage_key=o.storage_key AND r.owner_type='task' AND r.owner_id=a.task_id AND r.role=$2::text)"
-       " ORDER BY a.created_at DESC,a.id DESC LIMIT 1 FOR UPDATE OF a,o",3,p,&r,e)||!one(r))goto done;
+       " AND EXISTS(SELECT 1 FROM storage_object_refs r WHERE r.storage_key=o.storage_key AND r.owner_type='task' AND r.owner_id=a.task_id AND r.role=$2::text)))"
+       " ORDER BY a.created_at DESC,a.id DESC LIMIT 1 FOR UPDATE OF a",3,p,&r,e)||!one(r))goto done;
     const char *sha=vr_db_result_value(r,0,0,NULL),*raw=vr_db_result_value(r,0,1,NULL);char *end=NULL;errno=0;
     if(!digest(sha)||!raw||!*raw)goto done;
     uintmax_t n=strtoumax(raw,&end,10);if(errno||!end||*end||!n||n>(is_cover?UINT64_C(8)*1024U*1024U:MAX_FILE))goto done;
@@ -171,7 +182,9 @@ static bool asset(bridge *b,media *m,const char *kind,vr_error *e){
     memcpy(m->checksum,computed,65);ok=true;
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
-    return ok&&(is_cover||b->ops->video_probe(b->ops->context,m->fd,&m->st,b->cancel,e))&&same_file(m)&&alive(b);
+    vr_video_probe probe={0};
+    return ok&&(is_cover||(b->fixture?b->ops->video_probe(b->ops->context,m->fd,&m->st,b->cancel,e):
+        vr_probe_video_controlled(b->cfg->ffprobe_binary,m->fd,&probe,guard_hash,b,e)))&&same_file(m)&&alive(b);
 }
 static bool dual_source(bridge *b,vr_error *e){
     if(b->count==1U)return true;
@@ -198,7 +211,8 @@ static bool snapshot(bridge *b,const vr_bili_worker_view *v,vr_error *e){
     yyjson_val *o=yyjson_doc_get_root(d),*parts=yyjson_obj_get(o,"parts"),*meta=yyjson_obj_get(o,"meta"),*cover=yyjson_obj_get(o,"cover_key");
     /* Optional explicit cover is now a separate qualified wire stage.
      * AI/predict/activity and Youtube collection remain held. */
-    if(!eq(yyjson_obj_get(o,"typeid_mode"),"meta")||
+    b->predict=eq(yyjson_obj_get(o,"typeid_mode"),"bilibili_predict");
+    if((!b->predict&&!eq(yyjson_obj_get(o,"typeid_mode"),"meta"))||
        !yyjson_is_arr(parts)||yyjson_arr_size(parts)!=v->parts||!yyjson_is_obj(meta))goto done;
     if(cover&&!yyjson_is_null(cover)){
         const char *key=str(cover);
@@ -263,11 +277,9 @@ static bool safe_document(const char *doc,const char *cookie,size_t cn,const cha
 typedef struct {bridge *b;char *cookie,*csrf;size_t cookie_cap,csrf_cap;bool establish;} creds;
 static bool credential_sink(void *context,const char *cookie,size_t cn,const char *csrf,size_t sn,const char binding[65],vr_error *e){
     creds *c=context;bridge *b=c->b;
-    /* Match B145's conservative exact lowerhex CSRF and header domain
-     * before any durable marker, rather than discovering it after start. */
-    if(!cn||sn!=32U)return false;
+    if(!cn||sn<12U||sn>80U)return false;
     for(size_t i=0;i<cn;i++)if((unsigned char)cookie[i]<32U||(unsigned char)cookie[i]==127U)return false;
-    for(size_t i=0;i<sn;i++)if(!((csrf[i]>='0'&&csrf[i]<='9')||(csrf[i]>='a'&&csrf[i]<='f')))return false;
+    for(size_t i=0;i<sn;i++)if(!((csrf[i]>='0'&&csrf[i]<='9')||(csrf[i]>='a'&&csrf[i]<='z')||(csrf[i]>='A'&&csrf[i]<='Z')))return false;
     if(!alive(b)||!digest(binding)||!safe_document(b->meta,cookie,cn,csrf,sn)||!safe_document(b->payload,cookie,cn,csrf,sn)||
        !safe_document(b->receipt,cookie,cn,csrf,sn))return hold(e,"Bilibili typed publication data not credential-free");
     for(unsigned i=0;i<b->count;i++)if(!safe_material(b->parts[i].title,cookie,cn,csrf,sn)||
@@ -293,12 +305,13 @@ static bool same_snapshot(bridge *b,const vr_bili_worker_view *v){
 static bool active_asset_tx(bridge *b,vr_db_transaction *tx,vr_db_result **r,media *m,const char *kind,vr_error *e){
     char size[32];(void)snprintf(size,sizeof(size),"%" PRIu64,(uint64_t)m->st.st_size);
     const char *p[]={b->item->task,m->key,kind,m->checksum,size};
-    return task_key(b->item->task,m->key)&&same_file(m)&&q(tx,"SELECT EXISTS(SELECT 1 FROM assets a JOIN storage_objects o ON o.storage_key=a.storage_key"
-       " WHERE a.task_id=$1::uuid AND a.storage_key=$2::text AND a.kind::text=$3::text AND o.state='live'"
+    return task_key(b->item->task,m->key)&&same_file(m)&&q(tx,"SELECT EXISTS(SELECT 1 FROM assets a LEFT JOIN storage_objects o ON o.storage_key=a.storage_key"
+       " WHERE a.task_id=$1::uuid AND a.storage_key=$2::text AND a.kind::text=$3::text AND "
+       " ((o.storage_key IS NULL AND lower(a.sha256)=$4::text AND a.size_bytes=$5::bigint) OR (o.state='live'"
        " AND o.checksum_sha256=$4::text AND o.size_bytes=$5::bigint"
        " AND (a.sha256 IS NULL OR a.sha256='' OR lower(a.sha256)=o.checksum_sha256)"
        " AND (a.size_bytes IS NULL OR a.size_bytes=o.size_bytes) AND EXISTS(SELECT 1 FROM storage_object_refs r"
-       " WHERE r.storage_key=o.storage_key AND r.owner_type='task' AND r.owner_id=a.task_id AND r.role=$3::text))",5,p,r,e)&&col(*r,0,"t");
+       " WHERE r.storage_key=o.storage_key AND r.owner_type='task' AND r.owner_id=a.task_id AND r.role=$3::text))))",5,p,r,e)&&col(*r,0,"t");
 }
 static bool active_assets(bridge *b,vr_error *e){
     vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
@@ -347,6 +360,18 @@ done:
         if(nanosleep(&t,NULL)!=0&&errno!=EINTR)return false;
     }return false;
 }
+static bool authorize_wire(void *,vr_bili_wire_stage,const struct stat *,const char *,size_t,const atomic_bool *,vr_error *);
+static bool credential_wire(void *,char *,size_t,char *,size_t,const atomic_bool *,vr_error *);
+static int review(bridge *b,const char *meta,vr_error *e){
+    return b->fixture?vr_publish_review_ensure_approved(b->db,b->cfg->storage_root,b->item->task,meta,b->cancel,NULL,NULL,e):
+        vr_publish_review_ensure_approved_v1(b->db,b->cfg->storage_root,b->item->task,meta,b->cancel,e);
+}
+static bool verify_activity(bridge *b,vr_error *e){
+    vr_bili_wire_operator op={.authorize=authorize_wire,.credential=credential_wire,.context=b};
+    b->activity_active=true;
+    bool ok=vr_bili_wire_verify_activity(&op,b->meta,strlen(b->meta),b->cancel,e);
+    b->activity_active=false;return ok;
+}
 static bool preflight(void *context,const vr_bili_worker_view *v,char binding[65],const atomic_bool *cancel,vr_error *e){
     bridge *b=context;(void)cancel;
     if(!snapshot(b,v,e)||!same_snapshot(b,v)||!credential(b,true,NULL,0,NULL,0,e)||!dual_source(b,e))return false;
@@ -357,8 +382,8 @@ static bool preflight(void *context,const vr_bili_worker_view *v,char binding[65
     if(b->cover.key&&(!cover_ready()||!asset(b,&b->cover,"cover_image",e)||!cover_named_current(b,e)))return false;
     /* Existing exact force=false review, no fake provider result. NULL
      * adapter permits only independently qualified disabled/cached approval. */
-    if(vr_publish_review_ensure_approved(b->db,b->cfg->storage_root,b->item->task,b->meta,b->cancel,NULL,NULL,e)!=200||
-       !b->ops->creator_verify(b->ops->context,v,b->binding,b->meta,b->cancel,e)||!active_assets(b,e)||
+    if(review(b,b->meta,e)!=200||
+       !(b->fixture?b->ops->creator_verify(b->ops->context,v,b->binding,b->meta,b->cancel,e):verify_activity(b,e))||!active_assets(b,e)||
        !credential(b,false,NULL,0,NULL,0,e)||!gate(b,false,e))return false;
     b->upload_gate=true;memcpy(binding,b->binding,65);return true;
 }
@@ -374,7 +399,10 @@ done:vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 static bool authorize_wire(void *context,vr_bili_wire_stage stage,const struct stat *file,const char *doc,size_t n,
     const atomic_bool *cancel,vr_error *e){
     bridge *b=context;(void)cancel;
+    if(stage==VR_BILI_WIRE_ACTIVITY)return !b->fixture&&b->activity_active&&alive(b)&&doc&&n==strlen(b->meta)&&
+        !memcmp(doc,b->meta,n)&&active_assets(b,e)&&credential(b,false,NULL,0,NULL,0,e);
     if(!b->marker_confirmed||!alive(b)||!active_assets(b,e)||!credential(b,false,NULL,0,NULL,0,e))return false;
+    if(stage==VR_BILI_WIRE_PREDICT)return b->predict&&b->index==b->count&&b->before==b->total&&!b->submit_gate;
     if(stage==VR_BILI_WIRE_CREATE)return b->submit_gate&&(!b->cover.key||b->cover_done)&&b->payload&&doc&&strlen(b->payload)==n&&!memcmp(doc,b->payload,n);
     if(stage==VR_BILI_WIRE_COVER){
         const struct stat *st=&b->cover.st;
@@ -388,7 +416,7 @@ static bool authorize_wire(void *context,vr_bili_wire_stage stage,const struct s
     return file->st_dev==st->st_dev&&file->st_ino==st->st_ino&&file->st_size==st->st_size;
 }
 static bool credential_wire(void *context,char *cookie,size_t cn,char *csrf,size_t sn,const atomic_bool *cancel,vr_error *e){
-    (void)cancel;bridge *b=context;return b->marker_confirmed&&current(b,e)&&credential(b,false,cookie,cn,csrf,sn,e);
+    (void)cancel;bridge *b=context;return (b->marker_confirmed||(!b->fixture&&b->activity_active))&&current(b,e)&&credential(b,false,cookie,cn,csrf,sn,e);
 }
 static bool progress_wire(void *context,uint64_t done,bool active,const atomic_bool *cancel,vr_error *e){
     (void)cancel;bridge *b=context;
@@ -426,6 +454,25 @@ static bool apply_cover(bridge *b,const char *url,vr_error *e){
      * from this final typed metadata, not the pre-upload draft. */
     b->cover_done=credential(b,false,NULL,0,NULL,0,e);ok=b->cover_done;
 done:free(raw);free(next);yyjson_mut_doc_free(out);yyjson_doc_free(original);return ok;
+}
+static bool select_type(bridge *b,const vr_bili_wire_operator *op,vr_error *e){
+    yyjson_doc *d=yyjson_read(b->meta,strlen(b->meta),0);
+    yyjson_mut_doc *out=NULL;char *raw=NULL,*next=NULL;bool ok=false;
+    if(!d)goto done;
+    yyjson_val *meta=yyjson_doc_get_root(d);
+    b->original_type=(uint32_t)yyjson_get_uint(yyjson_obj_get(meta,"typeid"));if(!b->original_type)goto done;
+    vr_error optional={0};
+    if(!b->predict||!vr_bili_wire_predict(op,&b->parts[0].uploaded,str(yyjson_obj_get(meta,"title")),b->cancel,&b->predicted,&optional)){
+        ok=true;goto done;
+    }
+    out=yyjson_mut_doc_new(NULL);if(!out)goto done;
+    yyjson_mut_val *root=yyjson_val_mut_copy(out,meta),*key=yyjson_mut_str(out,"typeid"),*value=yyjson_mut_uint(out,b->predicted);
+    if(!root||!key||!value||!yyjson_mut_obj_put(root,key,value))goto done;
+    yyjson_mut_doc_set_root(out,root);size_t n=0;raw=yyjson_mut_write(out,0,&n);
+    if(!raw||vr_bili_prepared_meta(raw,n,&next,e)!=200)goto done;
+    free(b->meta);b->meta=next;next=NULL;ok=true;
+done:
+    free(raw);free(next);yyjson_mut_doc_free(out);yyjson_doc_free(d);return ok;
 }
 static bool payload(bridge *b,vr_error *e){
     if(b->cover.key&&!b->cover_done)return false;
@@ -465,6 +512,35 @@ static bool payload(bridge *b,vr_error *e){
     ok=b->payload&&length<=MAX_JSON&&credential(b,false,NULL,0,NULL,0,e);
 done:yyjson_doc_free(d);yyjson_mut_doc_free(out);return ok;
 }
+static bool downgrade_description(bridge *b,vr_error *e){
+    yyjson_doc *d=yyjson_read(b->meta,strlen(b->meta),0);
+    yyjson_mut_doc *out=yyjson_mut_doc_new(NULL);char *shorter=NULL,*raw=NULL,*next=NULL;bool ok=false;
+    if(!d||!out)goto done;
+    yyjson_val *meta=yyjson_doc_get_root(d),*extra=yyjson_obj_get(meta,"desc_v2");
+    const char *desc=str(yyjson_obj_get(meta,"desc"));size_t start=0,n=0;
+    if(!desc||!vr_management_trim_unicode_space(desc,strlen(desc),&start,&n)||n>INT32_MAX)goto done;
+    int32_t i=0,take=0;unsigned units=0;
+    while(i<(int32_t)n){UChar32 cp;U8_NEXT((const uint8_t *)desc+start,i,(int32_t)n,cp);if(cp<0)goto done;
+        units+=cp<128?1U:2U;if(units<=1598U)take=i;}
+    if(units<=1600U&&(!extra||yyjson_is_null(extra)))goto done;
+    yyjson_mut_val *root=yyjson_val_mut_copy(out,meta);if(!root)goto done;
+    if(units>1600U){
+        size_t left=0,len=0;
+        if(!vr_management_trim_unicode_space(desc+start,(size_t)take,&left,&len))goto done;
+        shorter=malloc(len+4U);if(!shorter)goto done;
+        memcpy(shorter,desc+start+left,len);memcpy(shorter+len,"…",4U);
+        yyjson_mut_val *key=yyjson_mut_str(out,"desc"),*value=yyjson_mut_strcpy(out,shorter);
+        if(!key||!value||!yyjson_mut_obj_put(root,key,value))goto done;
+    }
+    (void)yyjson_mut_obj_remove_key(root,"desc_v2");
+    yyjson_mut_doc_set_root(out,root);size_t length=0;
+    raw=yyjson_mut_write(out,0,&length);
+    if(!raw||vr_bili_prepared_meta(raw,length,&next,e)!=200||review(b,next,e)!=200)goto done;
+    free(b->meta);b->meta=next;next=NULL;free(b->payload);b->payload=NULL;
+    ok=payload(b,e)&&gate(b,true,e);
+done:
+    free(shorter);free(raw);free(next);yyjson_mut_doc_free(out);yyjson_doc_free(d);return ok;
+}
 static bool receipt(bridge *b,const char *wire,vr_error *e){
     yyjson_doc *d=yyjson_read(wire,strlen(wire),0),*m=yyjson_read(b->meta,strlen(b->meta),0);
     yyjson_mut_doc *out=yyjson_mut_doc_new(NULL);bool ok=false;
@@ -484,10 +560,12 @@ static bool receipt(bridge *b,const char *wire,vr_error *e){
     if(!root||!binding||!type||!activity||!tag||!ai||
        !(*b->account?yyjson_mut_obj_add_strcpy(out,binding,"account_id",b->account):yyjson_mut_obj_add_null(out,binding,"account_id"))||
        !yyjson_mut_obj_add_strcpy(out,binding,"credential_sha256",b->binding)||
-       !yyjson_mut_obj_add_str(out,type,"mode","meta")||!yyjson_mut_obj_add_str(out,type,"selected_by","meta")||
+       !yyjson_mut_obj_add_str(out,type,"mode",b->predict?"bilibili_predict":"meta")||
+       !yyjson_mut_obj_add_str(out,type,"selected_by",b->predicted?"bilibili_predict":"meta")||
        !yyjson_mut_obj_add_val(out,type,"selected",yyjson_val_mut_copy(out,yyjson_obj_get(meta,"typeid")))||
-       !yyjson_mut_obj_add_val(out,type,"meta",yyjson_val_mut_copy(out,yyjson_obj_get(meta,"typeid")))||
-       !yyjson_mut_obj_add_null(out,type,"predicted")||!yyjson_mut_obj_add_bool(out,ai,"ok",false)||!yyjson_mut_obj_add_val(out,type,"ai",ai)||
+       !yyjson_mut_obj_add_uint(out,type,"meta",b->original_type)||
+       !(b->predicted?yyjson_mut_obj_add_uint(out,type,"predicted",b->predicted):yyjson_mut_obj_add_null(out,type,"predicted"))||
+       !yyjson_mut_obj_add_bool(out,ai,"ok",false)||!yyjson_mut_obj_add_val(out,type,"ai",ai)||
        !yyjson_mut_obj_add_bool(out,activity,"enabled",false)||!yyjson_mut_obj_add_bool(out,activity,"selected",false)||
        !yyjson_mut_obj_add_str(out,activity,"reason",(topic&&!yyjson_is_null(topic))||(mission&&!yyjson_is_null(mission))?"manual_preserved":"disabled")||
        !(topic?yyjson_mut_obj_add_val(out,activity,"submitted_topic_id",yyjson_val_mut_copy(out,topic)):yyjson_mut_obj_add_null(out,activity,"submitted_topic_id"))||
@@ -508,13 +586,14 @@ static bool observe(void *context,const vr_bili_worker_view *view,const char *st
         return hold(e,"Bilibili exact terminal observation not qualified");
     b->observer_used=true;memset(out,0,sizeof(*out));
     if(b->confirmed){out->outcome=VR_BILI_OBS_CONFIRMED;out->receipt_json=b->receipt;out->receipt_length=b->receipt_length;b->receipt=NULL;b->receipt_length=0;}
-    else{out->outcome=VR_BILI_OBS_UNCERTAIN;out->safe_error=b->safe_error;}
+    else{out->outcome=b->rejected?VR_BILI_OBS_REJECTED:VR_BILI_OBS_UNCERTAIN;out->safe_error=b->safe_error;}
     return true;
 }
 static vr_bili_worker_bridge_result execute(vr_db_pool *db,const vr_config *cfg,const char *marker_id,
     const vr_bili_worker_item *item,const vr_bili_worker_wire_prerequisites *ops,const atomic_bool *cancel,bool fixture,vr_error *e){
     if((!fixture&&!enabled())||!db||!cfg||!cfg->native_bilibili_allowed||!cfg->storage_root||!*cfg->storage_root||!marker_id||!item||
-       !ops||!ops->creator_verify||!ops->video_probe||(cfg->native_bilibili_api_base&&strcmp(cfg->native_bilibili_api_base,"https://member.bilibili.com")&&
+       (fixture?(!ops||!ops->creator_verify||!ops->video_probe):(ops||!cfg->ffprobe_binary))||
+       (cfg->native_bilibili_api_base&&strcmp(cfg->native_bilibili_api_base,"https://member.bilibili.com")&&
        strcmp(cfg->native_bilibili_api_base,"https://member.bilibili.com/"))){hold(e,"Bilibili direct Worker wire bridge not qualified");return VR_BILI_BRIDGE_HELD;}
     bridge b={.db=db,.cfg=cfg,.marker=marker_id,.item=item,.ops=ops,.cancel=cancel,.fixture=fixture,.parts={{.fd=-1},{.fd=-1}},.cover={.fd=-1}};
     int64_t now=milliseconds();if(now<0||now>INT64_MAX-14400000)return VR_BILI_BRIDGE_HELD;b.deadline=now+14400000;
@@ -522,7 +601,11 @@ static vr_bili_worker_bridge_result execute(vr_db_pool *db,const vr_config *cfg,
     bool ok=false,marker_attempted=false;char *wire=NULL,*cover_url=NULL;
     if(!vr_bili_worker_capture_draft(db,marker_id,item,cancel,&b.proof,e))goto done;
     marker_attempted=true;
-    if(!vr_bili_worker_mark_started_draft(db,marker_id,b.proof,preflight,&b,cancel,e)||!started(&b,e))goto done;
+    if(!vr_bili_worker_mark_started_draft(db,marker_id,b.proof,preflight,&b,cancel,e)){
+        if(!fixture&&vr_bili_worker_fail_before_start(db,marker_id,b.proof,cancel,e)){b.rejected=true;ok=true;}
+        goto done;
+    }
+    if(!started(&b,e))goto done;
     vr_bili_wire_operator wire_op={authorize_wire,credential_wire,progress_wire,&b};
     b.safe_error="Bilibili upload or submission outcome uncertain; verify platform before retry";
     if(b.cover.key){
@@ -539,9 +622,19 @@ static vr_bili_worker_bridge_result execute(vr_db_pool *db,const vr_config *cfg,
         b.before+=(uint64_t)m->st.st_size;
     }
     if(b.before!=b.total||!vr_bili_worker_progress_draft(db,marker_id,b.proof,0,b.before,b.total,false,cancel,e)||
-       !payload(&b,e)||!gate(&b,true,e))goto settle;
+       !select_type(&b,&wire_op,e)||!payload(&b,e)||!gate(&b,true,e))goto settle;
     b.submit_gate=true;
-    if(vr_bili_wire_create_draft(&wire_op,b.payload,strlen(b.payload),cancel,&wire,e)==VR_BILI_WIRE_OK&&wire&&receipt(&b,wire,e))b.confirmed=true;
+    if(!fixture&&!verify_activity(&b,e)){
+        b.rejected=true;b.safe_error="Bilibili activity could not be reverified; no archive was submitted";goto settle;
+    }
+    vr_bili_wire_outcome outcome=vr_bili_wire_create_draft(&wire_op,b.payload,strlen(b.payload),cancel,&wire,e);
+    if(outcome==VR_BILI_WIRE_DESC_REJECTED&&downgrade_description(&b,e))
+        outcome=vr_bili_wire_create_draft(&wire_op,b.payload,strlen(b.payload),cancel,&wire,e);
+    if(outcome==VR_BILI_WIRE_OK&&wire&&receipt(&b,wire,e))b.confirmed=true;
+    else if(outcome==VR_BILI_WIRE_REJECTED||outcome==VR_BILI_WIRE_DESC_REJECTED||outcome==VR_BILI_WIRE_RATE_LIMITED){
+        b.rejected=true;b.safe_error=outcome==VR_BILI_WIRE_RATE_LIMITED?"Bilibili rejected submission due to rate limit":
+            "Bilibili explicitly rejected archive submission";
+    }
 settle:
     b.terminal=true;
     ok=vr_bili_worker_finish_draft(db,marker_id,b.proof,observe,&b,cancel,e);
@@ -549,9 +642,9 @@ done:
     free(cover_url);free(wire);free(b.meta);free(b.payload);free(b.receipt);
     if(b.cover.fd>=0)close(b.cover.fd);free(b.cover.key);free(b.cover.title);
     for(unsigned i=0;i<2;i++){if(b.parts[i].fd>=0)close(b.parts[i].fd);free(b.parts[i].key);free(b.parts[i].title);}
-    bool confirmed=b.confirmed;
+    bool confirmed=b.confirmed,rejected=b.rejected;
     vr_bili_worker_proof_free(b.proof);vr_crypto_clear(&b,sizeof(b));
-    if(ok)return confirmed?VR_BILI_BRIDGE_CONFIRMED_SETTLED:VR_BILI_BRIDGE_UNKNOWN_SETTLED;
+    if(ok)return confirmed?VR_BILI_BRIDGE_CONFIRMED_SETTLED:rejected?VR_BILI_BRIDGE_REJECTED_SETTLED:VR_BILI_BRIDGE_UNKNOWN_SETTLED;
     hold(e,"Bilibili direct Worker path held or outcome uncertain; reconcile, never replay");
     return marker_attempted?VR_BILI_BRIDGE_UNKNOWN_RETAINED:VR_BILI_BRIDGE_HELD;
 }

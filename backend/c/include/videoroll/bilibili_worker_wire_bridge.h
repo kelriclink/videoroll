@@ -15,7 +15,8 @@ typedef struct {
 /* Direct nonbatch only, explicit private hard-off, receipt-only result.
  * Concrete worker invocation, actor heartbeat and actual adapter
  * qualification not supplied. Never caller-retry after marker attempt. */
-typedef enum {VR_BILI_BRIDGE_HELD,VR_BILI_BRIDGE_CONFIRMED_SETTLED,VR_BILI_BRIDGE_UNKNOWN_SETTLED,VR_BILI_BRIDGE_UNKNOWN_RETAINED} vr_bili_worker_bridge_result;
+typedef enum {VR_BILI_BRIDGE_HELD,VR_BILI_BRIDGE_CONFIRMED_SETTLED,VR_BILI_BRIDGE_UNKNOWN_SETTLED,
+    VR_BILI_BRIDGE_UNKNOWN_RETAINED,VR_BILI_BRIDGE_REJECTED_SETTLED} vr_bili_worker_bridge_result;
 vr_bili_worker_bridge_result vr_bili_worker_wire_bridge_draft(vr_db_pool *,const vr_config *,const char *marker,
     const vr_bili_worker_item *,const vr_bili_worker_wire_prerequisites *,
     const atomic_bool *,vr_error *);

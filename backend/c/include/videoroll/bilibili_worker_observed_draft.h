@@ -29,12 +29,13 @@ bool vr_bili_worker_progress_draft(vr_db_pool *,const char *marker,vr_bili_worke
  * receipt from the exact already-started submission, or a sanitized
  * uncertain terminal error. Never invokes upload/create/append/retry.
  * Receipt buffer is malloc-owned. No raw HTTP/worker output or credential. */
-typedef enum {VR_BILI_OBS_CONFIRMED,VR_BILI_OBS_UNCERTAIN} vr_bili_worker_outcome;
+typedef enum {VR_BILI_OBS_CONFIRMED,VR_BILI_OBS_UNCERTAIN,VR_BILI_OBS_REJECTED} vr_bili_worker_outcome;
 typedef struct {vr_bili_worker_outcome outcome;char *receipt_json;size_t receipt_length;const char *safe_error;} vr_bili_worker_observation;
 typedef bool (*vr_bili_worker_observer)(void *,const vr_bili_worker_view *,const char *started_at,
     vr_bili_worker_observation *,const atomic_bool *,vr_error *);
 bool vr_bili_worker_finish_draft(vr_db_pool *,const char *marker,vr_bili_worker_proof *,
     vr_bili_worker_observer,void *,const atomic_bool *,vr_error *);
+bool vr_bili_worker_fail_before_start(vr_db_pool *,const char *lease,vr_bili_worker_proof *,const atomic_bool *,vr_error *);
 /* Internal scheduler repeat-error transaction hook; independently gated. */
 bool vr_worker_record_bili_publish_failure_draft(vr_db_transaction *,const char *task,const char *workflow,
     const char *job,const char *lease,const char *generation,const char *marker,const char *message,bool *triggered,vr_error *);

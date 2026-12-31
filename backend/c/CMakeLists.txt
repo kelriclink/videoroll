@@ -227,6 +227,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/bilibili_direct.c
         src/services/bilibili_prepared_meta.c
         src/services/bilibili_prepared_credentials.c
+        src/services/bilibili_native_queue.c
+        src/services/bilibili_worker_observed_draft.c
+        src/services/bilibili_worker_wire_bridge.c
+        src/services/bilibili_wire_draft.c
+        src/services/bili_subtitle_continuation_draft.c
         src/services/bilibili_direct_prepare.c
         src/services/bilibili_direct_enqueue.c
         src/services/manual_publish_guard.c
@@ -424,11 +429,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
     set_property(SOURCE src/services/bilibili_account_control.c
         src/services/bilibili_prepared_credentials.c APPEND PROPERTY COMPILE_DEFINITIONS
         VR_WITH_BILI_NAMED_CHECK=1 VR_WITH_BILI_NAMED_CONTROL=1)
+    target_compile_definitions(vr_services PRIVATE VR_BILI_PRODUCTION_WORKER=1)
     target_include_directories(vr_services PUBLIC include)
     if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK)
         target_compile_definitions(vr_services PRIVATE VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK=1)
     endif()
-    target_link_libraries(vr_services PUBLIC vr_db vr_app vr_auth vr_crypto vr_storage vr_json PkgConfig::ICU_UC PkgConfig::EXPAT m PRIVATE CURL::libcurl vr_libzip)
+    target_link_libraries(vr_services PUBLIC vr_db vr_app vr_auth vr_crypto vr_storage vr_json PkgConfig::ICU_UC PkgConfig::EXPAT m PRIVATE CURL::libcurl vr_libzip OpenSSL::Crypto Threads::Threads)
     target_compile_options(vr_services PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
     )

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "bilibili_direct_private.h"
 #include "bili_worker_credential_sink.h"
+#include "bilibili_native_authority.h"
 #include "bili_p2_owner.h"
 #include "videoroll/bilibili_prepared_meta.h"
 #include "videoroll/agent_verification.h"
@@ -130,12 +131,9 @@ typedef struct {
     void *context;
     bool archive_read;
 } sink;
-/* No trusted Worker registry authority has been minted. Independent
- * fail-closed even when the development macro is explicitly enabled. */
-static bool qualified_wire_registry_authority(void){return false;}
 static bool use_credential(const sink *target,span cookie,span csrf,const char *fingerprint,vr_error *e){
     if(!target)return true;
-    if((!target->archive_read&&!qualified_wire_registry_authority())||!target->use||!cookie.n||!csrf.n||
+    if(!target->use||!cookie.n||!csrf.n||
        ((fingerprint||target->expected_fingerprint)&&(!fingerprint||!target->expected_fingerprint||strcmp(fingerprint,target->expected_fingerprint))))return false;
     size_t length=8U+cookie.n+csrf.n;if(length>2U*LIMIT+8U)return false;
     unsigned char *bytes=malloc(length);if(!bytes)return false;
@@ -156,7 +154,7 @@ static bool row_sha(vr_db_result *r,size_t col,char out[65],bool allow_absent){
     memcpy(out,v,65);return true;
 }
 static int default_credential(vr_db_pool *db,vr_db_transaction *tx,const vr_config *cfg,const sink *target,char bound[65],vr_error *e){
-    if(target&&(bound||(!target->archive_read&&!qualified_wire_registry_authority())))return fail(e,501,"default worker credential consumer not qualified");
+    if(target&&bound)return fail(e,501,"default worker credential consumer not qualified");
     /* Qualify entire stored Value before projecting only three credential
      * fields. Existing stored origin and startup fallback precedence match. */
     static const char sql[]="WITH credential AS (SELECT value_json FROM app_settings WHERE key='bilibili.auth'),"
@@ -235,7 +233,7 @@ static int selected_credential(vr_db_pool *db,vr_db_transaction *tx,bool lock_ro
         return fail(e,501,"named Bilibili account check is not qualified");
 #endif
     if(lock_row&&!tx)return fail(e,501,"selected account row lock is not qualified");
-    if(target&&((!target->archive_read&&(tx||!qualified_wire_registry_authority()))||lock_row||transport_cookie||row_token||bound))
+    if(target&&((!target->archive_read&&tx)||lock_row||transport_cookie||row_token||bound))
         return fail(e,501,"selected account worker credential consumer not qualified");
     if(bound&&(tx||lock_row||transport_cookie||row_token||target))
         return fail(e,501,"selected account bound credential mode is not qualified");
@@ -709,19 +707,29 @@ done:
 
 int vr_bili_worker_consume_credential(vr_db_pool *db,const vr_config *cfg,const char *marker,const char *account,
     const char *fingerprint,const char *binding,vr_bili_worker_credential_consumer consumer,void *ctx,vr_error *e){
-#if !defined(VR_ENABLE_QUALIFIED_BILI_WIRE_BRIDGE) || VR_ENABLE_QUALIFIED_BILI_WIRE_BRIDGE != 1
+#ifndef VR_BILI_PRODUCTION_WORKER
     (void)db;(void)cfg;(void)marker;(void)account;(void)fingerprint;(void)binding;(void)consumer;(void)ctx;
     return fail(e,501,"Bilibili Worker credential consumer not qualified");
 #else
-    if(!qualified_wire_registry_authority())return fail(e,501,"Bilibili Worker credential registry authority unavailable");
-    if(!db||!cfg||!consumer||!canonical_account(marker)||(account&&!fingerprint)||(!account&&fingerprint))return fail(e,409,"Bilibili Worker credential identity missing");
-    static const char *paths[][2]={{"/proc/self/ns/net","/proc/1/ns/net"},{"/proc/self/ns/mnt","/proc/1/ns/mnt"}};
-    for(size_t i=0;i<2;i++){char a[128],b[128];ssize_t n=readlink(paths[i][0],a,sizeof(a)),m=readlink(paths[i][1],b,sizeof(b));
-        if(n<=0||m<=0||n>=(ssize_t)sizeof(a)||m>=(ssize_t)sizeof(b)||(n==m&&!memcmp(a,b,(size_t)n)))return fail(e,409,"Bilibili Worker private namespace required");}
-    vr_db_result *r=NULL;bool qualified=vr_db_query_params(db,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL"
-        " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($1::text))",1,&marker,&r,e)&&
+    if(!db||!cfg||!cfg->native_bilibili_allowed||!consumer||!canonical_account(marker)||
+       (account&&(!canonical_account(account)||!fingerprint))||(!account&&fingerprint))
+        return fail(e,409,"Bilibili Worker credential identity missing");
+    /* The ticket is issued only by the queue's atomic claim. Require its
+     * still-current workflow, direct intent, and exact selected identity. */
+    vr_db_result *r=NULL;bool qualified=vr_db_query_params(db,"SELECT " VR_BILI_NATIVE_LEASE_SQL "$1::uuid AND EXISTS ("
+        " SELECT 1 FROM vr2_workflows w JOIN tasks t ON t.id=w.task_id JOIN publish_jobs p ON p.task_id=t.id"
+        " JOIN operation_inbox i ON i.operation_key='publish-job:'||p.id::text"
+        " WHERE w.id=bj.workflow_id AND t.id=bj.task_id AND w.generation=bj.generation AND w.state='running' AND w.current_stage='publish'"
+        " AND t.runtime_owner='rust' AND t.status='publishing' AND t.stopped_status IS NULL"
+        " AND p.id::text=w.configuration#>>'{bilibili_direct_v1,publish_job_id}' AND " VR_BILI_DIRECT_SCOPE " AND p.platform='bilibili'"
+        " AND p.state='submitting' AND p.lease_owner='rust-v2' AND p.lease_until>clock_timestamp()"
+        " AND i.runtime_engine='python' AND i.status='processing' AND i.lease_owner='rust-v2' AND i.lease_until>clock_timestamp()"
+        " AND p.account_id IS NOT DISTINCT FROM $2::uuid AND p.bili_account_id IS NOT DISTINCT FROM $2::uuid"
+        " AND w.configuration#>>'{bilibili_direct_v1,account_id}' IS NOT DISTINCT FROM $2::uuid::text"
+        " AND w.configuration#>>'{bilibili_direct_v1,cookie_fingerprint}' IS NOT DISTINCT FROM $3::text))",
+        3,(const char *const[]){marker,account,fingerprint},&r,e)&&
         vr_db_result_rows(r)==1U&&col(r,0,"t");vr_db_result_free(r);
-    if(!qualified)return fail(e,409,"Bilibili Worker private credential marker missing");
+    if(!qualified)return fail(e,409,"Bilibili Worker active credential lease missing");
     sink target={fingerprint,binding,consumer,ctx,false};char digest[65]={0};
     int status=account?selected_credential(db,NULL,false,account,digest,NULL,NULL,&target,NULL,e):default_credential(db,NULL,cfg,&target,NULL,e);
     vr_crypto_clear(digest,sizeof(digest));return status;

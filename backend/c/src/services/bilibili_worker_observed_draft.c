@@ -5,6 +5,7 @@
 #include "videoroll/agent_verification.h"
 #include "videoroll/json.h"
 #include "videoroll/crypto.h"
+#include "bilibili_native_authority.h"
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -16,13 +17,13 @@
 #include <yyjson.h>
 #define JSON_MAX (2U*1024U*1024U)
 struct vr_bili_worker_proof {
-    char marker[37],task[37],workflow[37],job[37],lease[37],generation[16];
+    char marker[37],task[37],workflow[37],job[37],lease[37],generation[16],batch[37];
     char original[37],account[37],cookie_fp[65],binding_hash[65],flow_hash[65],meta_hash[65],started_at[96];
     unsigned parts,attempts;int32_t generation_number;
     bool prepared,marked,marker_attempted,observer_attempted,optional_subtitle_admitted;
 };
 static bool enabled(void){
-#if defined(VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER) && VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER == 1
+#if defined(VR_BILI_PRODUCTION_WORKER) || (defined(VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER) && VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER == 1)
     return true;
 #else
     return false;
@@ -41,11 +42,15 @@ static bool digest(const char *s){
     for(size_t i=0;i<64;i++)if(!((s[i]>='0'&&s[i]<='9')||(s[i]>='a'&&s[i]<='f')))return false;
     return true;
 }
+#ifndef VR_BILI_PRODUCTION_WORKER
 static bool distinct(const char *a,const char *b){
     char x[128],y[128];ssize_t n=readlink(a,x,sizeof(x)),m=readlink(b,y,sizeof(y));
     return n>0&&m>0&&n<(ssize_t)sizeof(x)&&m<(ssize_t)sizeof(y)&&(n!=m||memcmp(x,y,(size_t)n));
 }
 static bool isolated(const char *m){return uuid(m)&&distinct("/proc/self/ns/net","/proc/1/ns/net")&&distinct("/proc/self/ns/mnt","/proc/1/ns/mnt");}
+#else
+static bool isolated(const char *m){return uuid(m);}
+#endif
 static bool q(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_db_result **r,vr_error *e){
     vr_db_result_free(*r);*r=NULL;return vr_db_transaction_query(tx,sql,n,p,r,e);
 }
@@ -64,8 +69,12 @@ static bool command(vr_db_transaction *tx,const char *sql,int n,const char *cons
     return q(tx,sql,n,p,r,e);
 }
 static bool marker(vr_db_transaction *tx,const char *m,vr_db_result **r,vr_error *e){
+#ifdef VR_BILI_PRODUCTION_WORKER
+    return q(tx,"SELECT " VR_BILI_NATIVE_LEASE_SQL "$1::uuid)",1,&m,r,e)&&col(*r,0,"t");
+#else
     return q(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS("
         "SELECT 1 FROM app_settings WHERE key='b137.synthetic.bili-worker' AND value_json=to_jsonb($1::text))",1,&m,r,e)&&col(*r,0,"t");
+#endif
 }
 static bool begin(vr_db_pool *db,const char *m,const atomic_bool *c,vr_db_transaction **tx,vr_db_result **r,vr_error *e){
     return enabled()&&db&&active(c)&&isolated(m)&&vr_db_transaction_begin(db,tx,e)&&
@@ -86,7 +95,7 @@ static bool subtitle_disabled(vr_db_transaction *tx,const char *job,vr_db_result
         " OR COALESCE((SELECT value_json->'enabled'='false'::jsonb FROM app_settings WHERE key='bilibili.subtitle_sync.'||$1::text),false)",1,&job,r,e)&&col(*r,0,"t");
 }
 static bool subtitle_registry_ready(const char *marker){
-#if defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1
+#if defined(VR_BILI_PRODUCTION_WORKER) || (defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1)
     return vr_bili_subtitle_enqueue_ready_draft(marker);
 #else
     (void)marker;return false;
@@ -104,8 +113,13 @@ static bool subtitle_admission(vr_db_transaction *tx,vr_bili_worker_proof *p,boo
  * operation inbox. At capture derive identities and digests only from
  * exact existing direct intent. Later compare every snapshot before effects. */
 static bool owned(vr_db_transaction *tx,vr_bili_worker_proof *p,bool capture,bool started,vr_db_result **r,vr_error *e){
-    if(!q(tx,"SELECT id FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' AND source_license::text<>'unknown'"
+    if(!q(tx,"SELECT id,active_publish_batch_id::text FROM tasks WHERE id=$1::uuid AND runtime_owner='rust' AND source_license::text<>'unknown'"
        " AND status::text='publishing' AND stopped_status IS NULL FOR UPDATE",1,(const char *const[]){p->task},r,e)||!row(*r))return false;
+    char batch[37]={0};
+    if(!copy(*r,1,batch,sizeof(batch),true)||(*batch&&!uuid(batch)))return false;
+    if(capture)memcpy(p->batch,batch,sizeof(batch));else if(strcmp(batch,p->batch))return false;
+    if(*batch&&(!q(tx,"SELECT id FROM publish_batches WHERE id=$1::uuid AND task_id=$2::uuid AND state='active' FOR UPDATE",
+        2,(const char *const[]){batch,p->task},r,e)||!row(*r)))return false;
     if(!q(tx,"SELECT configuration->'bilibili_direct_v1'->>'publish_job_id',configuration->'bilibili_direct_v1'->>'account_id',"
        " configuration->'bilibili_direct_v1'->>'cookie_fingerprint',encode(sha256(convert_to((configuration->'bilibili_direct_v1')::text,'UTF8')),'hex'),"
        " CASE WHEN jsonb_typeof(configuration->'bilibili_direct_v1'->'parts')='array' THEN jsonb_array_length(configuration->'bilibili_direct_v1'->'parts')::text END"
@@ -131,8 +145,9 @@ static bool owned(vr_db_transaction *tx,vr_bili_worker_proof *p,bool capture,boo
     unsigned long n=strtoul(attempt,NULL,10);if(n!=1U)return false;
     if(capture)p->attempts=(unsigned)n;else if(p->attempts!=n)return false;
     const char *pj[]={p->original,p->task,*p->account?p->account:NULL};
-    if(!q(tx,"SELECT encode(sha256(convert_to(meta_json::text,'UTF8')),'hex'),started_at::text FROM publish_jobs"
-       " WHERE id=$1::uuid AND task_id=$2::uuid AND platform::text='bilibili' AND batch_id IS NULL AND state::text='submitting'"
+    if(!q(tx,"SELECT encode(sha256(convert_to(meta_json::text,'UTF8')),'hex'),started_at::text FROM publish_jobs p"
+       " WHERE id=$1::uuid AND task_id=$2::uuid AND platform::text='bilibili' AND state::text='submitting'"
+       " AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=p.task_id AND " VR_BILI_DIRECT_SCOPE ")"
        " AND account_id IS NOT DISTINCT FROM $3::uuid AND bili_account_id IS NOT DISTINCT FROM $3::uuid"
        " AND operation_key='publish-job:'||$1::uuid::text AND lease_owner='rust-v2' AND isfinite(lease_until) AND lease_until>clock_timestamp()"
        " AND finished_at IS NULL AND octet_length(meta_json::text)<=2097152"
@@ -151,6 +166,9 @@ bool vr_bili_worker_capture_draft(vr_db_pool *db,const char *m,const vr_bili_wor
     if(!out||*out)return hold(e,"Bilibili Worker proof output must be empty");
     if(!enabled()||!isolated(m)||!item||!uuid(item->task)||!uuid(item->workflow)||!uuid(item->job)||!uuid(item->lease_token))
         return hold(e,"Bilibili observed Worker proof not qualified");
+#ifdef VR_BILI_PRODUCTION_WORKER
+    if(strcmp(m,item->lease_token))return hold(e,"Bilibili native claim does not match stage lease");
+#endif
     vr_bili_worker_proof *p=calloc(1,sizeof(*p));vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
     if(!p)goto done;
     memcpy(p->marker,m,37);memcpy(p->task,item->task,37);memcpy(p->workflow,item->workflow,37);memcpy(p->job,item->job,37);memcpy(p->lease,item->lease_token,37);
@@ -211,8 +229,8 @@ static bool val_is(yyjson_val *obj,const char *key,const char *expected){
     const char *v=str(yyjson_obj_get(obj,key));return v&&!strcmp(v,expected);
 }
 static bool bvid_valid(const char *s){
-    if(!s||strlen(s)<6U||strlen(s)>32U||strncmp(s,"BV",2))return false;
-    for(size_t i=2;s[i];i++){unsigned char c=(unsigned char)s[i];if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')))return false;}
+    if(!s||strlen(s)<3U||strlen(s)>32U||strncmp(s,"BV",2))return false;
+    for(size_t i=2;s[i];i++){unsigned char c=(unsigned char)s[i];if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||strchr("-_.~",c)))return false;}
     return true;
 }
 static bool positive_aid(const char *s){
@@ -302,6 +320,20 @@ done:
     yyjson_mut_doc_free(out);yyjson_doc_free(d);vr_json_document_free(m);free(rawmeta);free(canonical);
     if(!ok)confirmed_clear(c);return ok;
 }
+static bool settle_batch(vr_db_transaction *tx,const vr_bili_worker_proof *p,bool success,vr_db_result **r,vr_error *e){
+    if(!*p->batch)return true;
+    const char *args[]={p->task,p->batch,success?"succeeded":"failed"};
+    if(!changed(tx,"UPDATE publish_batches SET state=$3,finished_at=now(),updated_at=now()"
+        " WHERE id=$2::uuid AND task_id=$1::uuid AND state='active' AND finished_at IS NULL",3,args,r,e)||
+       !changed(tx,"INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,task_name,args_json,operation_key,available_at,status)"
+        " VALUES(gen_random_uuid(),'workflow.publish.finished','publish_batch',$2::uuid::text,'rust.publish.batch_finished',"
+        " jsonb_build_object('args',jsonb_build_array($2::uuid,$3::text,$1::uuid)),"
+        " 'workflow-publish-finished:'||$2::uuid::text||':'||$3::text,now(),'native_pending')",3,args,r,e))return false;
+    return !success||changed(tx,"INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,task_name,args_json,operation_key,available_at,status)"
+        " VALUES(gen_random_uuid(),'publish.cleanup','publish_batch',$2::uuid::text,'rust.publish.cleanup',"
+        " jsonb_build_object('args',jsonb_build_array($1::uuid,$2::uuid)),'publish-cleanup:'||$2::uuid::text,"
+        " now()+interval '24 hours','native_pending')",2,args,r,e);
+}
 static bool settle_confirmed(vr_db_transaction *tx,const vr_bili_worker_proof *p,const confirmed *c,const atomic_bool *cancel,vr_db_result **r,vr_error *e){
     char url[96];int n=snprintf(url,sizeof(url),"https://www.bilibili.com/video/%s",c->bvid);
     if(n<1||(size_t)n>=sizeof(url))return false;
@@ -309,7 +341,7 @@ static bool settle_confirmed(vr_db_transaction *tx,const vr_bili_worker_proof *p
     if(!changed(tx,"UPDATE publish_jobs SET state='published',aid=$3,bvid=$4,external_id=$4,external_url=$5,response_json=$6::jsonb,"
        " meta_json=CASE WHEN jsonb_typeof(meta_json->'meta')='object' THEN jsonb_set(meta_json,'{meta}',$7::jsonb) ELSE meta_json||$7::jsonb END,"
        " upload_active=false,upload_progress=100,lease_owner=NULL,lease_until=NULL,heartbeat_at=now(),finished_at=now(),updated_at=now()"
-       " WHERE id=$1::uuid AND task_id=$2::uuid AND state='submitting' AND started_at=$8::timestamptz AND batch_id IS NULL",8,a,r,e)||
+       " WHERE id=$1::uuid AND task_id=$2::uuid AND state='submitting' AND started_at=$8::timestamptz",8,a,r,e)||
        !changed(tx,"UPDATE operation_inbox SET status='completed',result_json=$2::jsonb,completed_at=now(),lease_owner=NULL,lease_until=NULL,updated_at=now()"
        " WHERE operation_key='publish-job:'||$1::uuid::text AND runtime_engine='python' AND status='processing' AND lease_owner='rust-v2'",
        2,(const char *const[]){p->original,c->receipt},r,e))return false;
@@ -318,7 +350,7 @@ static bool settle_confirmed(vr_db_transaction *tx,const vr_bili_worker_proof *p
      * Keep the outer savepoint to recover B162 HELD as optional failure
      * (including lost operator authority or inner savepoint error).
      * If even outer rollback/release fails, do not claim commit. */
-#if defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1
+#if defined(VR_BILI_PRODUCTION_WORKER) || (defined(VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE) && VR_ENABLE_QUALIFIED_BILI_COVER_SUBTITLE_BRIDGE == 1)
     if(p->optional_subtitle_admitted){
         vr_bili_subtitle_enqueue_item item={p->task,p->workflow,p->job,p->lease,p->original,p->generation_number};
         if(!command(tx,"SAVEPOINT bili_subtitle_bridge_optional",0,NULL,r,e))return false;
@@ -338,7 +370,7 @@ static bool settle_confirmed(vr_db_transaction *tx,const vr_bili_worker_proof *p
 #endif
     /* Direct nonbatch, no parallel P2. Same original Scheduler::settle_success
      * and normal Publish->Cleanup. Durable next operation only. */
-    if(!changed(tx,"UPDATE tasks SET status='published'::task_status,error_code=NULL,error_message=NULL,updated_at=now()"
+    if(!settle_batch(tx,p,true,r,e)||!changed(tx,"UPDATE tasks SET status='published'::task_status,error_code=NULL,error_message=NULL,updated_at=now()"
        " WHERE id=$1::uuid AND status<>'canceled'::task_status",1,(const char *const[]){p->task},r,e)||
        !changed(tx,"UPDATE vr2_jobs SET state='succeeded',result=$1::jsonb,last_error=NULL,lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()"
        " WHERE id=$2::uuid AND lease_token=$3::uuid AND state='running'",3,(const char *const[]){c->result,p->job,p->lease},r,e)||
@@ -362,6 +394,32 @@ static bool bounded_error(const char *s){
     for(int32_t i=0;i<(int32_t)n;){UChar32 c;U8_NEXT((const uint8_t*)s,i,(int32_t)n,c);if(c<0)return false;}
     return true;
 }
+static bool settle_rejected(vr_db_transaction *tx,const vr_bili_worker_proof *p,const char *message,vr_db_result **r,vr_error *e){
+    const char *const fields[]={p->original,p->task,p->workflow,p->job,p->lease,message};
+    if(!changed(tx,"UPDATE publish_jobs SET state='failed',upload_active=false,lease_owner=NULL,lease_until=NULL,"
+       " heartbeat_at=now(),finished_at=now(),updated_at=now(),response_json=jsonb_build_object('confirmed',false,'error',$6::text)"
+       " WHERE id=$1::uuid AND task_id=$2::uuid AND state='submitting'"
+       " AND EXISTS(SELECT 1 FROM vr2_jobs WHERE workflow_id=$3::uuid AND id=$4::uuid AND lease_token=$5::uuid)",6,fields,r,e)||
+       !changed(tx,"UPDATE operation_inbox SET status='completed',completed_at=now(),lease_owner=NULL,lease_until=NULL,updated_at=now(),"
+       " result_json=jsonb_build_object('confirmed',false,'error',$2::text) WHERE operation_key='publish-job:'||$1::uuid::text"
+       " AND runtime_engine='python' AND status='processing' AND lease_owner='rust-v2'",2,(const char *const[]){p->original,message},r,e)||
+       !changed(tx,"UPDATE vr2_jobs SET state='failed',last_error=$3,lease_token=NULL,lease_until=NULL,finished_at=now(),updated_at=now()"
+       " WHERE id=$1::uuid AND lease_token=$2::uuid AND state='running'",3,(const char *const[]){p->job,p->lease,message},r,e)||
+       !settle_batch(tx,p,false,r,e)||!changed(tx,"UPDATE tasks SET status='failed'::task_status,error_code='PUBLISH_FAILED',error_message=$2,updated_at=now()"
+       " WHERE id=$1::uuid AND status='publishing'",2,(const char *const[]){p->task,message},r,e)||
+       !changed(tx,"UPDATE vr2_workflows SET state='failed',last_error=$2,updated_at=now() WHERE id=$1::uuid AND state='running'",
+       2,(const char *const[]){p->workflow,message},r,e))return false;
+    return changed(tx,"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+       " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.failed',jsonb_build_object('stage','publish','error',$3::text))",
+       3,(const char *const[]){p->workflow,p->job,message},r,e);
+}
+bool vr_bili_worker_fail_before_start(vr_db_pool *db,const char *m,vr_bili_worker_proof *p,const atomic_bool *cancel,vr_error *e){
+    if(!p||!m||strcmp(m,p->marker)||!p->prepared||p->marked||p->marker_attempted)return false;
+    vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
+    bool ok=begin(db,m,cancel,&tx,&r,e)&&owned(tx,p,false,false,&r,e)&&active(cancel)&&
+        settle_rejected(tx,p,"Bilibili publication failed local or creator-center preflight; no archive was submitted",&r,e)&&commit(&tx,e);
+    vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
+}
 static bool settle_uncertain(vr_db_transaction *tx,const vr_bili_worker_proof *p,const char *message,const char *m,vr_db_result **r,vr_error *e){
     /* Original Scheduler::fail marks irreversible Publish UNKNOWN with
      * repeat-error queue ledger, no retry/stage recreation. */
@@ -380,13 +438,13 @@ static bool settle_uncertain(vr_db_transaction *tx,const vr_bili_worker_proof *p
        " finished_at=COALESCE(finished_at,now()),response_json=CASE WHEN response_json IS NULL THEN $2::jsonb"
        " WHEN jsonb_typeof(response_json)='object' THEN response_json||jsonb_build_object('previous_response',response_json)||$2::jsonb"
        " ELSE jsonb_build_object('previous_response',response_json)||$2::jsonb END,updated_at=now()"
-       " WHERE id=$1::uuid AND task_id=$3::uuid AND state='submitting' AND platform::text='bilibili' AND batch_id IS NULL",
+       " WHERE id=$1::uuid AND task_id=$3::uuid AND state='submitting' AND platform::text='bilibili'",
        3,(const char *const[]){p->original,details,p->task},r,e)||
        !changed(tx,"UPDATE operation_inbox SET status='completed',result_json=CASE WHEN result_json IS NULL THEN $2::jsonb"
        " ELSE jsonb_build_object('previous_result',result_json)||$2::jsonb END,completed_at=now(),lease_owner=NULL,lease_until=NULL,updated_at=now()"
        " WHERE operation_key='publish-job:'||$1::uuid::text AND runtime_engine='python' AND status='processing' AND lease_owner='rust-v2'",
        2,(const char *const[]){p->original,details},r,e)||
-       !changed(tx,"UPDATE tasks SET status='failed'::task_status,error_code='PUBLISH_OUTCOME_UNKNOWN',"
+       !settle_batch(tx,p,false,r,e)||!changed(tx,"UPDATE tasks SET status='failed'::task_status,error_code='PUBLISH_OUTCOME_UNKNOWN',"
        " error_message='Bilibili outcome uncertain: verify the archive on the platform before retry',updated_at=now()"
        " WHERE id=$1::uuid AND runtime_owner='rust' AND status='publishing'::task_status",1,(const char *const[]){p->task},r,e)||
        !changed(tx,"UPDATE vr2_workflows SET state='unknown',last_error=left($2::text,2000),updated_at=now()"
@@ -404,12 +462,17 @@ bool vr_bili_worker_finish_draft(vr_db_pool *db,const char *m,vr_bili_worker_pro
     if(!observer(context,&snapshot,p->started_at,&obs,cancel,e)||!active(cancel))goto done;
     if(obs.outcome==VR_BILI_OBS_CONFIRMED){
         if(obs.safe_error||!build_confirmed(p,&obs,&c,e))goto done;
-    }else if(obs.outcome==VR_BILI_OBS_UNCERTAIN){
+    }else if(obs.outcome==VR_BILI_OBS_UNCERTAIN||obs.outcome==VR_BILI_OBS_REJECTED){
         if(obs.receipt_json||obs.receipt_length||!bounded_error(obs.safe_error))goto done;
     }else goto done;
     if(!begin(db,m,cancel,&tx,&r,e)||!owned(tx,p,false,true,&r,e)||!active(cancel))goto done;
-    bool settled=obs.outcome==VR_BILI_OBS_CONFIRMED?settle_confirmed(tx,p,&c,cancel,&r,e):settle_uncertain(tx,p,obs.safe_error,m,&r,e);
-    if(!settled||!active(cancel)||!marker(tx,m,&r,e)||!commit(&tx,e))goto done;
+    bool settled=obs.outcome==VR_BILI_OBS_CONFIRMED?settle_confirmed(tx,p,&c,cancel,&r,e):
+        obs.outcome==VR_BILI_OBS_REJECTED?settle_rejected(tx,p,obs.safe_error,&r,e):settle_uncertain(tx,p,obs.safe_error,m,&r,e);
+    if(!settled||!active(cancel)||
+#ifndef VR_BILI_PRODUCTION_WORKER
+       !marker(tx,m,&r,e)||
+#endif
+       !commit(&tx,e))goto done;
     ok=true;
 done:
     if(obs.receipt_json){if(obs.receipt_length<=JSON_MAX)vr_crypto_clear(obs.receipt_json,obs.receipt_length);free(obs.receipt_json);}

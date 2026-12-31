@@ -1755,7 +1755,15 @@ done:
  * verified Bili terminal transaction. No existing caller changed. */
 bool vr_worker_record_bili_publish_failure_draft(vr_db_transaction *tx,const char *task,const char *flow,
     const char *job,const char *lease,const char *generation,const char *marker,const char *message,bool *triggered,vr_error *e){
-#if defined(VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER) && VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER == 1
+#ifdef VR_BILI_PRODUCTION_WORKER
+    bool current=false;
+    if(tx&&task&&flow&&job&&lease&&generation&&marker&&!strcmp(marker,lease)&&message&&*message&&strlen(message)<=8192U&&triggered&&
+       failure_tx_boolean(tx,"SELECT EXISTS(SELECT 1 FROM operation_inbox WHERE id=$1::uuid AND task_id=$2::uuid"
+         " AND workflow_id=$3::uuid AND generation=$4::integer AND runtime_engine='rust-v2' AND stage='publish' AND status='running'"
+         " AND lease_owner='c-bilibili-v1' AND lease_token=$5::uuid AND lease_until>clock_timestamp())",
+         5,(const char *const[]){job,task,flow,generation,lease},&current)&&current&&
+       failure_record_queue_error(tx,task,"publish",message,strlen(message),triggered))return true;
+#elif defined(VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER) && VR_ENABLE_QUALIFIED_BILI_OBSERVED_WORKER == 1
     if(tx&&task&&flow&&job&&lease&&generation&&marker&&message&&*message&&strlen(message)<=8192U&&triggered){
         const char *paths[][2]={{"/proc/self/ns/net","/proc/1/ns/net"},{"/proc/self/ns/mnt","/proc/1/ns/mnt"}};
         for(size_t i=0;i<2;i++){
