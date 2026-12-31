@@ -68,8 +68,8 @@ export default function RenderQueuePage({ root, signal, feedback, realtime }) {
   root.append(PageHeader({ title: "处理队列", description: "查看正在执行和等待处理的业务阶段。底层调度器、作业 ID 与原始错误放在技术详情中。",
     actions: [pause, refresh] }), notice, issue,
     Section({ className: "vr-stack", children: [el("div", { className: "rq-metrics" },
-      ["正在处理", "等待处理", "正在下载", "等待下载"].map((label, i) => Metric({ label, value: values[i], tone: i ? "neutral" : "info" })), filter),
-    actions(Field({ label: "同时下载任务上限", children: input }), save),
+      ["正在处理", "等待处理", "正在下载", "等待下载"].map((label, i) => Metric({ label, value: values[i], tone: i ? "neutral" : "info" })), filter,
+      actions(Field({ label: "同时下载任务上限", children: input }), save)),
     TechnicalDetails({ summary: "调度器信息", children: [scheduler, slots, "任务优先级只在创建或恢复工作流时映射到调度器；已提交执行不会伪装成可实时重排。"] }),
     ] }), health.node, current);
 

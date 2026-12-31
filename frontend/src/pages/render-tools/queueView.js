@@ -1,6 +1,7 @@
 import { DataTable, InlineNotice, Link, Section, TechnicalDetails, el } from "../../components/ui.js";
 import { queueStageLabel, queueStateLabel } from "../../lib/executionPresentation.js";
 import { presentTaskError } from "../../lib/taskPresentation.js";
+import { waitText } from "../../lib/displayTime.js";
 import { caption, date, header, keyedList, text, warning } from "./dom.js";
 
 const stages = new Map(Object.entries({
@@ -13,12 +14,7 @@ const brokers = new Map([["subtitle-control", "字幕控制 / Outbox"], ["publis
 const timings = [["初始排队", "initial_queue"], ["实测执行", "observed_execution"], ["重试等待", "observed_retry_wait"],
   ["基础设施等待", "observed_infrastructure_wait"], ["P2 渲染排队", "observed_render_queue"], ["暂停", "observed_pause"], ["中断未归因", "interrupted_unattributed"]];
 
-function elapsed(seconds) {
-  if (!Number.isFinite(seconds)) return "未知";
-  if (seconds < 60) return `${Math.max(0, Math.floor(seconds))} 秒`;
-  const minutes = Math.floor(seconds / 60);
-  return minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
-}
+const elapsed = value => Number.isFinite(value) ? waitText(value) : "未知";
 
 function telemetry({ render_progress: r, local_render_ready, estimated_render_seconds }) {
   if (!r) return local_render_ready ? `P2 音频完成 · 独立渲染队列${estimated_render_seconds ? ` · 预计编码 ${elapsed(estimated_render_seconds)}` : ""}` : "";
@@ -92,10 +88,23 @@ export function taskTable(view) {
   return { node, sync: items => list.sync(items, item => item.task_id), update: item => list.rows.get(item.task_id)?.update(item) };
 }
 
+function backlog(data, rust) {
+  const rows = data.queues;
+  const sum = key => rows.length && rows.every(row => Number.isFinite(row[key])) ? rows.reduce((n, row) => n + row[key], 0) : "未知";
+  const ready = sum("ready"), partial = rows.some(q => q.scan_truncated);
+  const seconds = rows.filter(row => row.ready !== 0).map(row => row.oldest_wait_seconds);
+  const oldest = seconds.length && seconds.every(Number.isFinite) ? Math.max(...seconds) : null;
+  const observation = data.worker_observed === true ? "已观测到 Worker" : data.worker_observed === false ? "未观测到 Worker（不代表离线）" : "Worker 观测未知";
+  return [el("strong", { title: oldest != null ? `最久等待 ${oldest} 秒` : null, className: oldest >= 600 ? "rq-observation" : "" },
+    `待领取 ${ready} · 最久 ${ready === 0 ? "不适用" : elapsed(oldest)} · ${rust ? "有效租约" : "执行中"} ${sum("active")} · 已尝试 ${sum("ready_retry_attempts")} 次${partial ? "（部分扫描）" : ""}`),
+    el("span", { className: `vr-chip ${data.worker_observed ? "" : "rq-observation"}` }, observation)];
+}
+
 export function brokerPanel() {
   const title = el("h2"), time = caption(), issue = el("div", { hidden: true }), warnings = el("div"), description = caption(), status = caption();
   const table = DataTable({ className: "rq-broker" });
-  const node = Section({ className: "vr-stack", children: [el("div", { className: "vr-between" }, title, time), table, status, issue, warnings, description] });
+  const summary = el("div", { className: "rq-backlog" });
+  const node = Section({ className: "vr-stack", children: [el("div", { className: "vr-between" }, title, time), summary, table, status, issue, warnings, description] });
   let last, lastScheduler;
   function update(data, scheduler, error) {
     warning(issue, error, "队列快照暂不可用");
@@ -105,16 +114,19 @@ export function brokerPanel() {
     lastScheduler = scheduler;
     const rust = scheduler === "rust-v2";
     text(title, rust ? "PostgreSQL 持久队列健康" : scheduler ? "Celery / Redis 队列健康" : "队列健康");
-    text(time, `快照时间：${data ? date(data.observed_at) : "尚未采集"}${data?.worker_observed === false ? " · 未观测到 Worker" : ""}`);
+    text(time, `快照时间：${data ? date(data.observed_at) : "尚未采集"}`);
+    summary.replaceChildren(...(data ? backlog(data, rust) : []));
     const extra = rust ? ["外部等待", "延迟", "回执待核对", "预算耗尽"] : [];
     table.firstChild.replaceChildren(header("队列", "Ready", "Reserved", "Active", "Unacked", ...extra, "最老等待", "排队重试次数"),
-      el("tbody", {}, data?.queues.map(q => el("tr", {}, [brokers.get(q.name) ?? q.name, q.ready, q.reserved, q.active,
-        q.unacked_applicable === false ? null : q.unacked, ...(rust ? [q.awaiting_external, q.delayed, q.unknown_receipt, q.exhausted] : []), elapsed(q.oldest_wait_seconds)]
-        .map(value => el("td", {}, value ?? "—")), el("td", { title: q.scan_truncated ? `已扫描 ${q.sampled_ready} 条；统计不完整` : "当前 Ready 任务已尝试次数之和" },
-          q.ready_retry_attempts ?? "—", q.scan_truncated && "+")))));
+      el("tbody", {}, data?.queues.map(q => el("tr", {}, [brokers.get(q.name) ?? q.name, q.ready, rust ? "不适用" : q.reserved, q.active,
+        q.unacked_applicable === false ? "不适用" : q.unacked, ...(rust ? [q.awaiting_external, q.delayed, q.unknown_receipt, q.exhausted] : [])]
+        .map(value => el("td", {}, value ?? "未知")), el("td", { title: q.oldest_wait_seconds != null ? `${q.oldest_wait_seconds} 秒` : null }, q.ready === 0 ? "不适用" : elapsed(q.oldest_wait_seconds)),
+        el("td", { title: q.scan_truncated ? `已扫描 ${q.sampled_ready} 条；统计不完整` : "当前 Ready 任务已尝试次数之和" },
+          q.ready_retry_attempts ?? "未知", q.scan_truncated && "+")))));
     warnings.replaceChildren(...(data?.warnings ?? []).map(message => InlineNotice({ tone: "warning", children: message })));
-    text(description, rust ? "Ready 是可领取阶段，Active 是有效租约；外部等待、延迟、未知回执与预算耗尽分别统计。不适用的指标显示为 —。"
-      : "Ready 是尚未领取的消息，Reserved 和 Active 来自 Worker 检查，Unacked 可能重叠。未知不会显示为零。");
+    text(description, (rust ? "Ready 是可领取阶段，Active 是有效租约，不代表 Worker 在线。"
+      : "Ready 是尚未领取的消息，Reserved 和 Active 来自 Worker 检查，Unacked 可能重叠。")
+      + "排队重试次数为 Ready 项已尝试次数之和，不是失败任务数；+ 表示仅统计已扫描部分。");
   }
   return { node, update };
 }

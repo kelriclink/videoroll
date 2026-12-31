@@ -8,6 +8,7 @@ import {
 import { createRequestState, loadSlices } from "../lib/requestState.js";
 import { subtitleProgress } from "../lib/subtitleProgress.js";
 import { presentTaskError } from "../lib/taskPresentation.js";
+import { dateText as formatDate } from "../lib/displayTime.js";
 
 const stages = new Map([
   ["download", "下载"], ["subtitle", "字幕 / ASR"], ["dubbing", "中文配音"], ["render", "P1 / P2 渲染"], ["publish", "投稿"],
@@ -22,11 +23,6 @@ const cudaReasons = new Map([
 const taskPath = id => `/tasks/${encodeURIComponent(id)}`;
 const caption = (...children) => el("div", { className: "vr-caption" }, children);
 const detailLink = (to, children) => Link({ to, children });
-function formatDate(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? date.toLocaleString() : "—";
-}
 
 function formatBytes(value) {
   if (!Number.isFinite(value) || value < 0) return "—";
@@ -45,17 +41,17 @@ function usage(resource) {
 
 function overviewPanel(overview, error) {
   const counts = overview?.counts;
-  const snapshot = overview ? `数据库快照 · ${formatDate(overview.sampled_at)}` : "正在读取全局状态";
+  const snapshot = overview ? `数据库快照 · ${formatDate(overview.sampled_at)}（浏览器时区）` : "正在读取全局状态";
   const queue = overview ? (overview.paused ? "队列已暂停" : "队列运行中") : "状态未知";
   return Section({ className: "vr-stack", children: [
     SectionHeader({ title: "生产总览", description: snapshot, actions: el("span", { className: "vr-chip" }, queue) }),
     error && InlineNotice({ tone: "warning", children: `全局状态刷新失败：${error.message}。${overview ? "显示上次成功数据。" : "暂无可用数据。"}` }),
     el("div", { className: "dash-metrics" },
       Metric({ label: "正在制作", value: counts?.active ?? "—", detail: "当前工作流及未完成任务", tone: "info" }),
-      Metric({ label: "需要处理", value: counts?.attention ?? "—", tone: counts?.attention ? "danger" : "neutral",
-        detail: counts ? `Rust 任务 ${counts.native_attention ?? "—"} · 含历史记录` : "失败或未知回执" }),
+      Metric({ label: "需要处理（含历史）", value: counts?.attention ?? "—", tone: counts?.attention ? "danger" : "neutral",
+        detail: counts ? `其中 Rust ${counts.native_attention ?? "—"} · 含未知回执` : "失败或未知回执" }),
       Metric({ label: "已停止", value: counts?.stopped ?? "—", detail: "暂停 / 取消" }),
-      Metric({ label: "服务器今日完成", value: counts?.today_completed ?? "—", tone: "success" }),
+      Metric({ label: "服务器今日完成", value: counts?.today_completed ?? "—", detail: "自数据库时区 00:00 起", tone: "success" }),
       Metric({ label: "累计已发布", value: counts?.published ?? "—", tone: "success" })),
     el("div", { className: "dash-stages" }, [...stages].map(([key, label]) => {
       const row = overview?.stages?.find(stage => stage.stage === key);

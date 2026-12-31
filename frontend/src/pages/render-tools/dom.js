@@ -3,7 +3,7 @@ import { el, InlineNotice } from "../../components/ui.js";
 export const caption = (...children) => el("div", { className: "vr-caption" }, children);
 export const actions = (...children) => el("div", { className: "vr-actions" }, children);
 export const header = (...labels) => el("thead", {}, el("tr", {}, labels.map(label => el("th", { scope: "col" }, label))));
-export const date = value => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : "—";
+export { dateText as date } from "../../lib/displayTime.js";
 export function text(node, value) {
   const next = String(value ?? "—");
   if (node.textContent !== next) node.textContent = next;

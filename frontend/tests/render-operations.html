@@ -117,7 +117,8 @@
         case `${renderPath}/connection`: return json({ server_url: "https://server.test", worker_api_path: "/worker" });
         case `${renderPath}/enrollments`: return json({ token: "fixture-only" });
         case "/fixture/operations/ai-usage?hours=24&recent_limit=25":
-        case "/fixture/operations/ai-usage?hours=168&recent_limit=25": return json({ requests: 22, estimated_cost_usd: null, by_status: [{ status_code: null, count: 2 }] });
+        case "/fixture/operations/ai-usage?hours=168&recent_limit=25": return json({ requests: 22, failures: 2, estimated_cost_usd: null, by_status: [{ status_code: null, count: 2 }] });
+        case "/fixture/operations/ai-usage?hours=1&recent_limit=25": return failure();
         case "/fixture/operations/alerts?status=active&limit=1000": return failAlerts ? failure() : json([{ id: "alert", status: "open", severity: "critical", title: "空间不足", details: { reason: "模拟原因" } }]);
         case "/fixture/operations/alerts?status=resolved&limit=20": return json([]);
         case "/fixture/operations/alerts/alert/ack": case "/fixture/operations/alerts/scan": return json({});
@@ -160,11 +161,12 @@
       check(!untouched.takeRecords().length && row.textContent.includes("99%") && row.isConnected && first.isConnected && $(".rq-metrics strong").textContent === "1", "按任务 ID 局部更新进度与计数");
       untouched.disconnect();
       check(document.activeElement === input && left === wrap.scrollLeft && details.open && !details.querySelector("em"), "焦点、滚动与展开详情保持，原文不解析 HTML");
-      event("queue.broker.snapshot", { queues: [{ name: "新快照", reserved: null, active: 0 }], warnings: ["待检查"] });
+      event("queue.broker.snapshot", { worker_observed: false, queues: [{ name: "新快照", reserved: null, active: 1, ready: 9, ready_retry_attempts: 20, oldest_wait_seconds: 572000 }], warnings: ["待检查"] });
       releaseBroker({ queues: [{ name: "过期快照" }], warnings: [] });
       for (let i = 0; i < 20; i++) event("task_queue.changed", {});
       await until(() => requests(queuePath).length >= 2 && row.textContent.includes("0%"), "事件触发主快照补读");
       check(requests(queuePath).length === 2 && requests(brokerPath).length === 1 && page().includes("新快照") && !page().includes("过期快照"), "250ms 合并补读，WS 快照使旧 Broker 请求失效");
+      check(page().includes("待领取 9 · 最久 6 天 14 小时 · 有效租约 1 · 已尝试 20 次") && page().includes("未观测到 Worker"), "健康摘要区分积压、已尝试次数、租约和观测");
       const releaseQueue = hold(queuePath);
       timers.get(5000)(); progress(62); flush();
       queue.settings.active_downloads = 2;
@@ -218,11 +220,22 @@
       click("生成恢复凭据", card); await until(() => page().includes("fixture-only"), "恢复配对");
       check(last(`${renderPath}/enrollments`).body.ttl_minutes === 30 && page().includes("fixture-only"), "恢复配对凭据仅在当前页面展示");
       document.documentElement.classList.add("dark");
+      const local = hold("/fixture/system/overview"); timers.get(5000)();
+      local({ local_render: { online: false, accepting: true, capacity: 5, admitted: 0 } });
+      await until(() => page().includes("本机离线"), "离线采样");
+      check(page().includes("配置 5 槽，当前不接收新任务") && !page().includes("当前由本机处理"), "离线优先于旧准入值");
       await layout("渲染节点（暗色）");
 
       await go("/operations", ".ops-alert");
       check(timers.size === 1 && timers.has(30000) && socket.readyState === 3 && page().includes("未配置价格"), "运维轮询和未知成本；离开节点注销实时连接");
-      const editor = $(".ops textarea"); editor.closest("details").open = true;
+      click("查看 HTTP 状态");
+      check(page().includes("2 / 22") && $(".ops details[open]").textContent.includes("传输失败"), "时间窗失败指标直达传输状态");
+      const editor = $(".ops textarea"); click("配置模型价格");
+      check(editor.closest("details").open, "未计价可直接展开价格配置");
+      const range = $(".ops select"); range.value = "1"; range.dispatchEvent(new Event("change"));
+      await until(() => page().includes("上次成功快照 · 近 24 小时"), "用量范围失败");
+      range.value = "24"; range.dispatchEvent(new Event("change"));
+      await until(() => !page().includes("模拟故障"), "用量恢复");
       const releasePrice = hold(pricePath);
       failAlerts = true; timers.get(30000)();
       const draft = '{"demo":{"input_per_million_usd":1,"output_per_million_usd":2}}';
@@ -233,7 +246,7 @@
       click("确认", $(".ops-alert")); await until(() => !button("立即扫描").disabled, "告警确认");
       click("立即扫描"); await until(() => button("立即扫描"), "手动扫描");
       check(last("/fixture/operations/alerts/alert/ack").method === "POST" && !last("/fixture/operations/alerts/scan").body, "确认和扫描使用无请求体 POST");
-      const range = $(".ops select"); range.value = "168"; range.dispatchEvent(new Event("change"));
+      range.value = "168"; range.dispatchEvent(new Event("change"));
       await until(() => page().includes("最近 168 小时"), "按周查询");
       check(!!last("/fixture/operations/ai-usage?hours=168&recent_limit=25"), "更改窗口重新读取对应范围");
       await layout("运维（暗色）");

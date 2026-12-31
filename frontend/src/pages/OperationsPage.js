@@ -35,15 +35,27 @@ function alertCard(id, change) {
   return { node, update, disable(value) { ack.disabled = resolve.disabled = value; } };
 }
 
-function usagePanel() {
+function reveal(panel) {
+  panel.open = true;
+  panel.querySelector("summary").focus({ preventScroll: true });
+  panel.scrollIntoView({ block: "center" });
+}
+
+function usagePanel(showPricing) {
   const counts = el("div", { className: "ops-metrics" }), body = el("tbody"), codes = actions(), period = caption();
   const details = TechnicalDetails({ summary: "HTTP / 传输状态", hidden: true, children: codes });
   const node = Section({ className: "vr-stack", children: [SectionHeader({ title: "AI 模型用量", actions: period }),
     DataTable({ children: [header("模型服务 / 模型", "请求", "失败", "输入 Token", "输出 Token", "成本"), body] }), details] });
   function update(data, hours) {
-    const values = [["AI 请求", data?.requests], ["失败", data?.failures], ["输入 Token", tokens(data?.input_tokens)],
-      ["输出 Token", tokens(data?.output_tokens)], ["估算成本", data && cost(data.estimated_cost_usd)]];
-    counts.replaceChildren(...values.map(([label, value]) => Section({ children: Metric({ label, value: value ?? "—" }) })));
+    const range = data ? `近 ${data.hours ?? hours} 小时` : "";
+    const unpriced = data && (!Number.isFinite(data.estimated_cost_usd) || (data.requests > 0 && data.priced_requests === 0));
+    const values = [{ label: `${range} AI 请求`, value: data?.requests ?? "—" },
+      { label: `${range}失败 / 请求`, value: data ? `${data.failures ?? "—"} / ${data.requests ?? "—"}` : "—", tone: data?.failures > 0 ? "danger" : "neutral",
+        detail: data?.by_status?.length ? Button({ size: "xs", children: "查看 HTTP 状态", onClick: () => reveal(details) }) : null },
+      { label: "输入 Token", value: tokens(data?.input_tokens) }, { label: "输出 Token", value: tokens(data?.output_tokens) },
+      { label: "估算成本", value: !data ? "—" : unpriced ? "未配置价格" : cost(data.estimated_cost_usd),
+        detail: unpriced && Button({ size: "xs", children: "配置模型价格", onClick: showPricing }) }];
+    counts.replaceChildren(...values.map(item => Section({ children: Metric(item) })));
     text(period, data ? `最近 ${data.hours ?? hours} 小时 · 已计价 ${data.priced_requests ?? "—"} 次` : "");
     const rows = data?.by_model ?? [];
     body.replaceChildren(...rows.map(m => el("tr", {}, el("td", {}, el("strong", {}, m.model || "—"), caption(m.provider)),
@@ -65,7 +77,9 @@ export default function OperationsPage({ root, signal, feedback }) {
     .map(([value, label]) => el("option", { value }, `最近 ${label}`)) });
   const scan = Button({ children: "立即扫描", onClick: () => write("scan", "/alerts/scan", "已请求扫描告警") });
   const refresh = Button({ children: "刷新", onClick: reload });
-  const issue = el("div", { hidden: true }), usage = usagePanel();
+  const issue = el("div", { hidden: true }), usage = usagePanel(() => reveal(pricing));
+  const stale = caption();
+  let lastHours;
   const count = caption(), empty = caption("当前告警尚未就绪。"), alerts = el("div", { className: "vr-stack" });
   const list = keyedList(alerts, item => alertCard(item.id, change));
   const editor = Textarea({ "aria-label": "模型价格 JSON", rows: 9, disabled: true, spellcheck: "false", onInput: updateDirty,
@@ -73,12 +87,12 @@ export default function OperationsPage({ root, signal, feedback }) {
   const save = Button({ children: "保存价格", tone: "primary", size: "xs", disabled: true, onClick: savePricing });
   const discard = Button({ children: "放弃修改", size: "xs", disabled: true, onClick: () => { editor.value = serverPricing; controls(); } });
   const history = el("div"), resolved = Section({ className: "vr-stack", hidden: true, children: [SectionHeader({ title: "最近已解决告警" }), history] });
+  const pricing = TechnicalDetails({ summary: "高级：模型价格配置", children: el("div", { className: "vr-stack" },
+    el("div", { className: "vr-between" }, caption("单位为 USD / 1M tokens。键可以写 model 或 provider:model；只影响成本估算，不影响模型调用。"), actions(discard, save)), editor) });
   root.append(PageHeader({ title: "运维", description: "处理系统告警并查看 AI 用量。工作流、HTTP 状态和原始运行数据集中在高级诊断中。",
-    actions: [ButtonLink({ to: "/workflow", children: "工作流诊断" }), hours, scan, refresh] }), issue, usage.counts,
+    actions: [ButtonLink({ to: "/workflow", children: "工作流诊断" }), hours, scan, refresh] }), issue, stale, usage.counts,
   Section({ className: "vr-stack", children: [SectionHeader({ title: "当前告警", actions: count,
-    description: "磁盘、AI、渲染节点、账号和生产流程异常会汇总到这里；后台每 60 秒自动扫描。" }), empty, alerts] }), usage.node,
-  TechnicalDetails({ summary: "高级：模型价格配置", children: el("div", { className: "vr-stack" },
-    el("div", { className: "vr-between" }, caption("单位为 USD / 1M tokens。键可以写 model 或 provider:model；只影响成本估算，不影响模型调用。"), actions(discard, save)), editor) }), resolved);
+    description: "仅列当前未解决的告警，不随上方用量时间窗变化。单次请求失败不一定触发告警。后台每 60 秒自动扫描。" }), empty, alerts] }), usage.node, pricing, resolved);
 
   function updateDirty() {
     dirty = serverPricing != null && editor.value !== serverPricing;
@@ -103,8 +117,15 @@ export default function OperationsPage({ root, signal, feedback }) {
     if (!result || signal.aborted) return;
     const { core, optional } = result.data;
     const errors = [];
-    if (core.ok && core.value) usage.update(core.value, range);
-    else errors.push(`AI 用量：${core.error?.message ?? "无效快照"}`);
+    stale.hidden = true;
+    if (core.ok && core.value) {
+      lastHours = core.value.hours ?? range;
+      usage.update(core.value, range);
+    } else {
+      errors.push(`AI 用量：${core.error?.message ?? "无效快照"}`);
+      stale.hidden = !lastHours;
+      if (lastHours) text(stale, `下方用量为上次成功快照 · 近 ${lastHours} 小时`);
+    }
     if (optional.active.ok && Array.isArray(optional.active.value)) {
       const items = optional.active.value.filter(a => a.status !== "resolved");
       list.sync(items);

@@ -5,23 +5,26 @@ import { createUnsavedChangesGuard } from "../lib/unsavedChanges.js";
 import { beforeLeave } from "../router.js";
 import { caption, keyedList, text, warning } from "./render-tools/dom.js";
 import { executionPanel } from "./render-tools/executions.js";
-import { localNode } from "./render-tools/localNode.js";
+import { admission, localNode } from "./render-tools/localNode.js";
 import { activeStates, available } from "./render-tools/telemetry.js";
 import { enrollmentPanel, workerCard } from "./render-tools/workers.js";
 
-function metrics({ local_render: local } = {}, workers = [], executions = []) {
-  const online = workers.filter(w => w.enabled && !w.stale);
-  const active = executions.filter(e => activeStates.has(e.state)).length + (local?.admitted ?? 0);
+function metrics({ local_render: local } = {}, workers, executions) {
+  const online = workers?.filter(w => w.enabled && !w.stale) ?? [];
+  const active = executions && local?.admitted != null ? executions.filter(e => activeStates.has(e.state)).length + local.admitted : null;
   const cutoff = Date.now() - 3600_000;
-  const failures = executions.filter(e => ["failed", "lost"].includes(e.state) && Date.parse(e.finished_at ?? e.heartbeat_at ?? e.started_at) >= cutoff).length + (local?.failures_1h ?? 0);
+  const failures = executions && local?.failures_1h != null ? executions.filter(e => ["failed", "lost"].includes(e.state) && Date.parse(e.finished_at ?? e.heartbeat_at ?? e.started_at) >= cutoff).length + local.failures_1h : null;
   const schedulable = online.filter(w => !w.draining);
-  const capacity = schedulable.reduce((n, w) => n + w.max_concurrency, local?.accepting ? local.capacity : 0);
-  const free = schedulable.reduce((n, w) => n + available(w), local?.accepting ? Math.max(0, local.capacity - local.admitted) : 0);
+  const { state } = admission(local);
+  const capacity = schedulable.reduce((n, w) => n + w.max_concurrency, state === "online" ? local.capacity : 0);
+  const free = schedulable.reduce((n, w) => n + available(w), state === "online" ? Math.max(0, local.capacity - local.admitted) : 0);
+  const known = workers && state !== "unknown" && Number.isFinite(free) && Number.isFinite(capacity);
   const count = online.length + Number(local?.online === true);
-  return [Metric({ label: "在线节点", value: local?.online == null ? `${count} / ${workers.length}（本机未知）` : `${count} / ${workers.length + 1}`, tone: count ? "success" : "warning" }),
-    Metric({ label: "已领取任务", value: active, detail: "含等待硬件的任务", tone: active ? "info" : "neutral" }),
-    Metric({ label: "可用并发", value: `${free} / ${capacity}`, detail: "仅统计可接收新任务的节点" }),
-    Metric({ label: "近 1 小时异常", value: failures, tone: failures ? "danger" : "success", detail: "远端仅统计最近读取的执行记录" })];
+  return [Metric({ label: "在线节点", value: !workers || local?.online == null ? "未知" : `${count} / ${workers.length + 1}`, tone: count ? "success" : "warning" }),
+    Metric({ label: "已领取任务", value: active ?? "—", detail: "含等待硬件的任务", tone: active ? "info" : "neutral" }),
+    Metric({ label: "空闲 / 可调度并发", value: known ? `${free} / ${capacity}` : "未知", tone: known && !capacity ? "warning" : "neutral",
+      detail: known ? capacity ? "仅统计可接收新任务的节点" : "暂无可调度容量" : "节点或准入采样不完整" }),
+    Metric({ label: "近 1 小时异常", value: failures ?? "—", tone: failures == null ? "neutral" : failures ? "danger" : "success", detail: "远端仅统计最近读取的执行记录" })];
 }
 
 export default function RenderManagementPage({ root, signal, feedback, realtime }) {
@@ -49,7 +52,10 @@ export default function RenderManagementPage({ root, signal, feedback, realtime 
   remoteIssue, counts, Section({ className: "vr-stack", children: [SectionHeader({ title: "节点", description: "“停止接收新任务”不会中断当前渲染；关闭节点会阻止它领取后续任务。" }),
     localIssue, host.node, empty, grid] }), executions.node, options.pair.node);
 
-  function showCounts() { counts.replaceChildren(...metrics(overview, workers, records)); }
+  function showCounts() {
+    counts.replaceChildren(...metrics(overview, workers, records));
+    text(empty, workers ? `暂无远程渲染节点。${admission(overview?.local_render).label}。可通过下方配对功能添加节点。` : "远程节点尚未就绪。");
+  }
   function showRemote() {
     const byWorker = new Map();
     for (const item of records ?? []) {
@@ -59,7 +65,6 @@ export default function RenderManagementPage({ root, signal, feedback, realtime 
     }
     cards.sync((workers ?? []).map(item => ({ item, executions: byWorker.get(item.id) ?? [] })), row => row.item.id);
     empty.hidden = !!workers?.length;
-    text(empty, workers ? "暂无远程渲染节点。当前由本机处理；可通过下方配对功能添加节点。" : "远程节点尚未就绪。");
     executions.update(records);
     options.pair.update(connection);
     showCounts();

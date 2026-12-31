@@ -1,7 +1,10 @@
 .rq .rq-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--vr-space-4); }
 .rq .rq-dubbing { grid-column: span 2; text-align: left; color: inherit; background: var(--vr-panel); border: 1px solid var(--vr-border); border-radius: var(--vr-radius); padding: var(--vr-space-3); }
 .rq .rq-dubbing:hover, .rq .rq-dubbing[aria-pressed=true] { border-color: var(--vr-info); background: var(--vr-info-bg); }
-.rq .vr-section > .vr-actions { align-items: flex-end; border-top: 1px solid var(--vr-border); padding-top: var(--vr-space-4); }
+.rq .rq-metrics > .vr-actions { grid-column: span 2; align-items: flex-end; align-content: center; }
+.rq .rq-observation { color: var(--vr-warning); }
+.rq .rq-backlog { display: flex; flex-wrap: wrap; gap: var(--vr-space-2); align-items: center; }
+.rq .rq-backlog:empty { display: none; }
 .rq input { max-width: 8rem; }
 .rq .rq-current { scroll-margin-top: 5rem; }
 .rq .rq-broker { white-space: nowrap; }

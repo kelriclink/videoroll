@@ -8,7 +8,7 @@ const card = (...children) => el("div", { className: "rm-card vr-stack" }, child
 
 function meter(label, value, detail) {
   const n = percent(value);
-  return el("div", {}, el("div", { className: "vr-caption vr-between" }, label, n == null ? "未知" : `${n.toFixed(1)}%`),
+  return el("div", {}, el("div", { className: "vr-caption vr-between" }, el("span", {}, label), el("span", {}, n == null ? "未知" : `${n.toFixed(1)}%`)),
     el("progress", { max: 100, value: n, hidden: n == null, "aria-label": label }), detail && caption(detail));
 }
 
@@ -25,23 +25,34 @@ function localJob(job) {
   return { node, update };
 }
 
+export function admission(worker) {
+  if (worker?.online === false) return { state: "offline", label: "本机离线，不计入可用容量" };
+  if (worker?.online !== true) return { state: "unknown", label: "本机在线状态未知" };
+  if (worker.accepting === false) return { state: "draining", label: "本机在线，已停止准入" };
+  if (worker.accepting !== true) return { state: "unknown", label: "本机在线，准入未知" };
+  return { state: "online", label: "本机在线，接收新任务" };
+}
+
 export function localNode(options) {
   const profiles = LocalDeviceProfiles(options);
+  const badge = el("span", { className: "vr-chip" });
   const summary = caption(), slots = el("div", { className: "rm-metrics" }), devices = el("div", { className: "rm-grid" });
   const active = el("div", { className: "rm-grid" }), pending = el("div", { className: "rm-grid" });
   const running = keyedList(active, localJob), queued = keyedList(pending, localJob);
   const toggle = el("span"), empty = caption("任务采样尚未就绪。");
   const details = TechnicalDetails({ summary: toggle, children: pending, hidden: true });
   const node = el("div", { className: "rm-local vr-stack" },
-    SectionHeader({ title: ["本机渲染节点 ", el("span", { className: "vr-chip" }, "Rust Worker")], description: summary,
+    SectionHeader({ title: ["本机渲染节点 · Rust Worker ", badge], description: summary,
       actions: Link({ to: "/queue/render", children: "查看处理队列 →" }) }), slots, devices, profiles, el("h3", {}, "当前任务"), empty, active, details);
   let worker;
   function update(overview) {
     worker = overview?.local_render;
-    const online = worker?.online === true ? "服务在线" : worker?.online === false ? "服务离线" : "服务状态未知";
-    const admission = worker?.accepting === true ? "接收新任务" : worker?.accepting === false ? "停止准入" : "准入未知";
-    text(summary, `${online} · ${admission} · 采样 ${date(overview?.sampled_at)}`);
-    slots.replaceChildren(card(Metric({ label: "已准入 / 上限", value: worker ? `${worker.admitted} / ${worker.capacity}` : "—" }),
+    const { state, label } = admission(worker);
+    badge.dataset.state = state;
+    text(badge, label);
+    const reason = ["offline", "draining"].includes(state) ? "，当前不接收新任务" : "";
+    text(summary, `配置 ${worker?.capacity ?? "—"} 槽${reason} · 采样 ${date(overview?.sampled_at)}`);
+    slots.replaceChildren(card(Metric({ label: "已准入 / 配置上限", value: `${worker?.admitted ?? "—"} / ${worker?.capacity ?? "—"}` }),
       meter("槽位占用", worker?.capacity > 0 ? worker.admitted / worker.capacity * 100 : null)),
     card(Metric({ label: "编码或封装遥测", value: worker?.encoding ?? "—", detail: "非硬件等待的活动作业" })),
     card(Metric({ label: "等待硬件", value: worker?.hardware_waiting ?? "—", detail: "已领取但等待设备" })),
