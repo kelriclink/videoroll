@@ -1,6 +1,6 @@
 # 字幕、翻译、配音与渲染
 
-**先确认由哪个 Worker 领取任务。** 下文的推理、调度和回退行为以 Rust 媒体管线为准。
+**先确认由哪个 Worker 领取任务。** 下文先列出 C 端的排查方法，第 1–5 节的具体选择和回退规则以 Rust 媒体管线为准。
 使用 [C 媒体消费者](../deploy/workers/README.md) 时，同一队列不能同时运行 Rust 消费者。
 该部署方案要求本地执行，不含 Index-Echo；配音默认只处理明确无需配音的作业。
 真实 YouDub 还需独立运行环境和显式 `VIDEOROLL_V2_C_DUBBING_SKIP_ONLY=false`，不能只看进程存活。
@@ -21,6 +21,16 @@
 环境变量从[原生部署样例](../deploy/rust-native/videoroll.env.example)起步；样例值并非全部是代码默认值。
 实际任务还会读取工作流配置、`subtitle.auto_profile`、`subtitle.asr` 和 `subtitle.translate`。
 排查已有任务时，优先核对该次运行的选择和已固定的输入，不能只看当前设置页。
+
+## C 字幕 Worker：排查顺序
+
+1. **入口与运行时**：按 [C 部署预检](../deploy/c/README.md)确认 `videoroll-c-inference`、模型目录和设备映射，使用实际服务用户验证。不要把下文 Rust 的推理程序路径直接填给 C。区分平台字幕命中、实际 ASR、无语音与检查点复用。
+2. **阶段与进度**：工作台读取 `subtitle_progress` 和 `translation_progress`。重新领取时进度可能回到 5%；翻译批次完成或断点通过验证后才更新计数。`completed/batches` 是批数，`translated/rows` 是句数，`reused` 是复用批数。进度不是调用费用或字幕质量证明。
+3. **供应商暂不可用**：普通翻译路径遇到 `429` 时按端点和模型冷却；`502/503/504` 等按端点冷却，多个 Worker 共用。冷却按 `Retry-After` 限制在 60 秒至 24 小时，作业延期，不能据此判定全局暂停。Index 的瞬时错误有独立策略。先看下次可领取时间，不要反复手动重试。
+4. **请求与译文质量**：普通翻译的重试预算优先取 `translate_max_retries`，再取 `default_max_retries`，均未设置时兼容供应商的总尝试次数。`0` 表示不额外重试；上下文过长等问题仍可能拆批，拆分不重置重试预算。对照用量记录中的 `transport_success`、`response_valid` 和 `translation_valid`，HTTP 成功不等于译文合格。
+5. **恢复与验收**：按[单条恢复流程](../deploy/workers/README.md)核对作业 ID、源文件摘要、字幕快照和检查点指纹。不能仅凭目录里存在旧断点就判断已复用。最终检查字幕资产登记、语言、原译文对齐和后续渲染入队。
+
+实现与回归：[翻译预算](../backend/c/src/services/subtitle_worker_translate.c)、[供应商冷却](../backend/c/src/services/subtitle_external_whisper.c)、[隔离回归](../backend/c/tests/subtitle_retry_isolated.py)。
 
 ## 1. 选择字幕来源
 

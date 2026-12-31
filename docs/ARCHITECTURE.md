@@ -1,460 +1,91 @@
-# VideoRoll 架构指南
+# 系统架构与故障定位
 
-当前基线：2026-09-20。
+排查一条任务时，先回答三个问题：**哪个入口受理了它？哪个进程负责下一步？哪条记录能证明结果已生效？** API 响应、工作流完成、文件可用和平台收稿分别有自己的证据。
 
-VideoRoll 是一个以 Orchestrator 为中心、以 PostgreSQL 为最终状态源、以 Redis/Celery 为异步执行层的视频处理系统。核心目标是把高风险外部访问、浏览器自动化、ASR/Embedding 重依赖和业务编排分开，同时保证任务可以恢复、外部副作用尽量幂等。
-
-## 1. 系统边界
+## 1. 进程分工
 
 ```text
-┌──────────────────────────── Browser ────────────────────────────┐
-│                                                                 │
-│  React SPA                                                      │
-│     │                                                           │
-│     ▼                                                           │
-│  web / nginx                                                    │
-│     ├── /api/* ──────────────► orchestrator                     │
-│     ├── /api/ws/* ───────────► realtime websocket               │
-│     ├── /playout/* ──────────► ffplayout                        │
-│     ├── /social-login/* ─────► social-publisher-api noVNC      │
-│     └── /social-publish/* ───► social-publisher-worker noVNC   │
-└─────────────────────────────────────────────────────────────────┘
-                                  │
-                                  ▼
-                         internal service mesh
+React 工作台 / 浏览器扩展 / 脚本
+              │ HTTPS、WebSocket
+              ▼
+          同源网关 ───────────────→ ffplayout（播控）
+              │
+              ▼
+        API 与内部 HTTP 服务
+              │ 创建任务、写入操作、读取快照
+              ▼
+        PostgreSQL ←───────────┐
+              │ 领取与续租     │ 事件、产物登记、回执
+              ▼                │
+        各阶段 Worker ─────────┘
+              ├── 媒体存储、下载器、FFmpeg
+              ├── 推理进程、翻译服务、配音引擎
+              └── 平台接口、浏览器执行器
 ```
 
-生产默认只有 Web 映射宿主机端口。
+[C 程序入口](../backend/c/src/main.c)与 [Rust 后端](../rust/README.md)实现了不同范围的 API 和执行角色，使用兼容的 PostgreSQL 状态。库中 `runtime_owner='rust'`、`runtime_engine='rust-v2'` 等历史标识不能证明当前由 Rust 二进制执行。排查时核对实际启动命令、版本、配置、数据库与存储根目录。
 
-## 2. 生产服务
+| C 角色 | 职责 | 不代表什么 |
+| --- | --- | --- |
+| `videoroll-c api` | 浏览器和远程入口、查询、控制、实时连接 | 启动 API 不会自动启动阶段消费者 |
+| `videoroll-c service NAME` | `youtube-ingest`、`subtitle-service`、`bilibili-publisher`、`social-publisher`、`egress-gateway` 等独立 HTTP 入口 | HTTP 服务不等于同名任务的执行器 |
+| `download-worker`、`subtitle-worker`、`render-worker` | 下载、字幕处理、本地渲染或按配置派发 | 已派发不等于远程产物已回传或登记 |
+| `dubbing-worker`、`publish-worker` | 分别处理配音与发布阶段 | [单机模板](../deploy/systemd/)默认只处理应跳过的配音和发布，不代表真实执行已启用 |
+| 回执与投递角色 | 按事件类型处理远程渲染回执、发布批次与后续投递 | 五个基础单元不覆盖所有 outbox、清理和平台后续操作 |
 
-| 服务 | 职责 | 关键依赖 |
-|---|---|---|
-| `web` | React 静态站点、Nginx 同源网关 | orchestrator, social publisher |
-| `orchestrator` | 管理员 API、任务编排、设置、资产、发布、运维 | PostgreSQL, Redis, internal APIs |
-| `subtitle-service` | 字幕/ASR/RAG/Embedding API | PostgreSQL, Redis, egress |
-| `subtitle-worker` | 重型字幕流水线 Celery worker | models, storage, Redis |
-| `subtitle-control-worker` | 队列/控制类 Celery worker | Redis |
-| `youtube-ingest` | YouTube source、scan、ingest | platform egress |
-| `bilibili-publisher` | Bilibili auth/publish API | PostgreSQL, platform egress |
-| `publish-worker` | Bilibili 异步投稿 | Redis, storage |
-| `social-publisher-api` | 社交账号、网页登录会话、SAU API | Redis, Chromium |
-| `social-publisher-worker` | 抖音/小红书/快手浏览器投稿 | Redis, Chromium |
-| `social-publisher-scheduler` | 社交发布定时调度 | Redis |
-| `outbox-dispatcher` | durable outbox → Celery | PostgreSQL, Redis |
-| `egress-gateway` | 受控 HTTP 外网出口 | internet |
-| `redis` | Celery、实时事件、速率/并发辅助状态 | volume |
-| `ffplayout` | 播控、playlist、player、media | playout storage |
+同一队列只由指定的一套消费者负责。切换时先暂停接入，核清在途操作、租约和历史回执，再移交；不能靠同时启动新旧实现来补齐能力。具体顺序见 [C 切换](../deploy/c/README.md)或 [Rust 部署](../deploy/rust-native/README.md)。
 
-## 3. 网络模型
+## 2. 请求如何到达后端
 
-`docker-compose.yml` 定义：
+以[原生 Nginx 模板](../deploy/rust-native/nginx.conf)为例，Web 监听回环 `13001`，应用上游为 `18080`。这些端口是配置示例，不是客户端应写死的外部地址。
 
-- `internal`：`internal: true`，服务间主网络；
-- `egress`：egress gateway 的外网；
-- `subtitle-egress`：字幕服务所需外网；
-- `platform-egress`：YouTube/Bilibili/social 平台访问；
-- `playout-egress`：ffplayout 输出链路；
-- `infrastructure-egress`：outbox 等基础设施路径；
-- `web-ingress`：Web 对外入口。
+| 浏览器路径 | 转发规则 |
+| --- | --- |
+| `/api/tasks` 等普通业务请求 | 映射到 `/api/v1/tasks` 等 V1 路由。已经带 `/api/v1/` 的路径保留原样。 |
+| `/api/ws/events` | 升级 WebSocket，后端路径为 `/api/v1/ws/events`。保留浏览器可见的 Host 和端口。 |
+| `/render-workers/v1/`、`/api/render-workers/v1/` | 使用专用协议路径，不再拼接 V1 前缀。 |
+| `/playout/` 与指定播控资源 | 使用 ffplayout 上游；不要把所有 `/api/` 路径无条件转给业务 API。 |
+| `/api/v2/` | 模板不向公网开放实验接口。 |
 
-设计原则：
+管理页面使用管理员会话；[远程提交](REMOTE_API.md)使用专用 Bearer Token 和幂等键。内部服务、渲染节点和远程桌面授权各有独立边界，不能互换凭据。外层 TLS 代理应覆盖不可信的转发头，不直接对外开放内部端口、数据库、推理进程或浏览器桌面。
 
-1. 浏览器不直连 subtitle/youtube/publisher；
-2. Orchestrator 只代理允许的内部 API；
-3. Agent 网页抓取通过受控 egress 路径；
-4. 浏览器自动化隔离在 social-publisher 镜像；
-5. PostgreSQL 在生产 Compose 外部提供。
+## 3. 工作流、租约与副作用
 
-## 4. Web 网关
+以一条新视频为例：API 保存任务和本次运行，在当前阶段登记待执行操作。Worker 领取后持续续租，完成媒体处理，并在确认仍持有该操作时登记结果、写事件、安排后续阶段。一次任务可能有多次运行，**按任务 ID 取最新文件**不足以判断某次执行是否成功。
 
-`src/web/nginx.conf` 同时承担：
+| 需要核实 | PostgreSQL 中的依据 |
+| --- | --- |
+| 业务对象与当前运行 | `tasks` 保存业务状态；`pipeline_runs` 保存工作流及代次。`vr2_workflows` 是兼容视图。 |
+| 谁能执行、何时再试 | `operation_inbox` 保存操作键、状态、可领取时间、尝试次数与租约；`vr2_jobs` 是兼容视图。 |
+| 发生过哪些状态变化 | `workflow_events` 中关联当前运行的事件；字幕另核对 `subtitle_jobs` 及其检查点。 |
+| 使用了哪份媒体 | `assets`、`storage_objects` 和 `storage_object_refs` 记录业务资产、存储对象和使用关系。 |
+| 是否真正发布 | `publish_batches` 和 `publish_jobs` 记录批次及各目标；`outbox_events` 记录后续投递。另需核对平台回执。 |
 
-- SPA fallback；
-- `/api/` → Orchestrator；
-- `/api/ws/` → WebSocket；
-- `/playout/` → ffplayout；
-- ffplayout 必须使用的部分 root API namespace；
-- `/social-login/` → 登录桌面；
-- `/social-publish/` → 发布桌面。
+- **幂等有范围。** 接入幂等键用于重放同一请求，视频 ID 用于识别已有来源，`operation_key` 标识具体操作。换键不等于重跑，也不解除平台侧的不确定性。
+- **旧结果不能覆盖新任务。** `generation` 区分代次；`lease_token` 和 `lease_until` 限制写入者及有效期。长任务依赖心跳；远程执行还要比对本次执行标识。租约过期并不能证明旧进程已经停止，更不能证明它没有上传过文件。
+- **完成要按层判断。** `rendered` 只说明成片阶段，`succeeded` 可能包含按策略跳过的操作。事件已投递也不代表平台已收稿。发布处于 `unknown` 时，保留原批次，先按账号、时间、内容摘要及稿件标识对账。
+- **文件和数据库需要一起恢复。** 工作目录的分窗结果、翻译断点和混音文件是中间状态。恢复前核对源摘要、模型与配置、代次、文件内容和引用。不要把仍在使用的媒体当作临时缓存，也不要只恢复数据库就开放消费。见[数据库恢复](../migrations/README.md)。
 
-ffplayout upstream 使用 Docker DNS runtime resolver，因此 ffplayout 暂时不可用时 Web 本身仍可启动。
+## 4. 页面为何会刷新或停住
 
-## 5. 管理员身份
+客户端先读 REST 快照，再建立经过身份和 Origin 校验的 WebSocket。收到 `ready` 后发送当前需要的完整主题集合，例如：
 
-管理员认证存储在 `app_settings` 的 `admin.auth` 中。
-
-密码：
-
-- PBKDF2-HMAC-SHA256；
-- 200,000 iterations；
-- 随机 salt。
-
-管理员登录后使用 `videoroll_admin_device` trusted-device cookie。Cookie 签名 key 同时派生自内部 secret 和当前管理员密码 hash，因此修改密码会使旧 trusted-device cookie 失效。
-
-WebSocket 同样要求有效管理员 device cookie，并执行 Origin 校验。
-
-## 6. 内部服务身份
-
-内部服务请求使用：
-
-```text
-X-Videoroll-Internal-Token
+```json
+{"op":"set_subscriptions","topics":["tasks","queue"]}
 ```
 
-内部 token 从部署 secret 派生，用于阻止外部请求绕过 Orchestrator 直接模拟内部服务身份。
+支持 `tasks`、`queue`、`resources`、`agents`、`publishing` 和 `task:<uuid>`，单连接最多 32 个主题。C 实现通过 PostgreSQL `LISTEN videoroll_ui_commit_v1` 接收变化通知。心跳只能证明连接仍在；通知不是可回放的业务日志。重连后恢复订阅并重新拉取快照，收到 `resync_required` 时刷新对应主题的数据。
 
-这不是 mTLS；因此：
+调试顺序：先比较 REST 数据与页面，再查网关升级、Host 端口、管理员会话和订阅，最后检查[数据库监听](../backend/c/src/http/realtime.c)、[事件协议](../backend/c/src/services/realtime_contract.c)与[前端连接管理](../src/web/src/lib/RealtimeProvider.tsx)。如果 REST 本身没有变化，转查消费者，不要持续刷新页面。
 
-- `INTERNAL_API_SECRET` 必须保密；
-- 内部 API 不应额外暴露宿主机端口；
-- service network 仍应保持最小可达。
+## 5. 从健康检查到业务验收
 
-## 7. 任务领域模型
+1. C `/health` 反映连接池状况；`/ready` 还检查业务表及关键字段。配置 `VIDEOROLL_C_WORKER_PID_ROOT=/run` 后，额外核对本机推理依赖及五个角色的 PID 和命令行。跨主机部署不能靠它判断远端进程。
+2. 检查全局暂停、阶段消费者、到期时间、重试预算与资源等待。[任务详情](../backend/c/src/services/task_read.c)提供 `scheduling` 和经过过滤的 `render_metrics`。暂停限制后续处理，不会撤回已发向平台的请求。
+3. 对照领取、心跳、完成事件和资产引用，再实际播放样片。按[隔离测试指南](../backend/c/tests/README.md)验证恢复和重复回执。切换或处理未知发布前使用 [Worker 运维手册](../deploy/workers/README.md)。
 
-主要实体：
+## 6. 依赖边界
 
-- `Task`
-- `Asset`
-- `Subtitle`
-- `SubtitleJob`
-- `RenderJob`
-- `PublishBatch`
-- `PublishJob`
-- `YouTubeSource`
-- `AppSetting`
-
-可靠性/运维实体包括：
-
-- `OutboxEvent`
-- `OperationInbox`
-- `RemoteAPIRequest`
-- `AIUsageEvent`
-- `AlertEvent`
-- `DesktopAccessGrant`
-- `SecurityAuditEvent`
-- `PlayoutAssetLink`
-
-### Task 状态
-
-```text
-CREATED
-  ↓
-INGESTED
-  ↓
-DOWNLOADED
-  ↓
-AUDIO_EXTRACTED
-  ↓
-ASR_DONE
-  ↓
-TRANSLATED
-  ↓
-SUBTITLE_READY
-  ↓
-RENDERED
-  ↓
-READY_FOR_REVIEW
-  ↓
-APPROVED
-  ↓
-PUBLISHING
-  ↓
-PUBLISHED
-```
-
-异常/控制状态：
-
-- `FAILED`；
-- `CANCELED`。
-
-停止任务时使用 `CANCELED`，同时保存 `stopped_status`，以便恢复到正确工作阶段。
-
-Task 还包含：
-
-- `priority`；
-- `queue_position`；
-- retry/error；
-- lease/lock；
-- publish batch compatibility pointer。
-
-## 8. 资产契约
-
-当前 `AssetKind`：
-
-- `video_raw`
-- `metadata_json`
-- `audio_wav`
-- `segments_json`
-- `subtitle_srt`
-- `subtitle_ass`
-- `video_final`
-- `cover_image`
-- `log`
-- `publish_result`
-
-数据库保存 storage key、sha256、大小和时长；实体文件由共享 `FileStore` 管理。
-
-## 9. 字幕流水线
-
-```text
-source video
-   │
-   ▼
-audio extraction
-   │
-   ▼
-ASR
-   │
-   ▼
-segments.json
-   │
-   ▼
-translation stage
-   │
-   ├── checkpoint resume
-   ├── RAG context
-   ├── Agent research
-   ├── Translation Memory recall
-   ├── Translation Plan
-   ├── batch translation
-   ├── validation
-   └── targeted repair
-   │
-   ▼
-SRT / ASS
-   │
-   ├── subtitle only
-   ├── soft subtitle mux
-   └── burn-in render
-```
-
-### ASR
-
-当前支持：
-
-- faster-whisper；
-- OpenVINO GenAI；
-- External Whisper-compatible；
-- Groq Whisper；
-- Cloudflare Workers AI。
-
-Intel/OpenVINO 运行状态可通过：
-
-```text
-GET /subtitle/hardware/intel
-```
-
-读取 DRM 信息和 `ov.Core().available_devices`。
-
-## 10. RAG Agent
-
-RAG 不是把搜索结果整段附加给翻译模型。
-
-当前流程：
-
-1. 从字幕上下文发现候选术语；
-2. Gate 判断是否值得研究；
-3. 查询本地 Dictionary / Knowledge Base；
-4. 必要时调用 Wikipedia / SearXNG / fetch URL；
-5. 子 Agent 通过受控 Tool Registry 执行；
-6. Verifier 结构化校验研究结果；
-7. 构建可应用到具体 block 的 Translation Plan；
-8. 将 Plan、TM 示例和上下文交给翻译阶段。
-
-Agent Runtime 管理：
-
-- timeout；
-- LLM call budget；
-- tool call budget；
-- external request budget；
-- input/output/total token；
-- cost；
-- cancellation；
-- provider rate limit；
-- lease；
-- checkpoint；
-- append-only trace。
-
-Tool 不能绕过 `AgentRuntime` 直接执行。
-
-## 11. Agent Skills
-
-Skill 是**提示/工具策略包**，不是任意代码插件。
-
-来源：
-
-- built-in：`src/videoroll/apps/subtitle_service/skills/`；
-- user：`data/agent_skills/`；
-- override：`VIDEOROLL_AGENT_SKILLS_DIR`。
-
-详细格式见 [AGENT_SKILLS.md](AGENT_SKILLS.md)。
-
-## 12. Translation Plan / Memory / Validation
-
-### Translation Plan
-
-研究 term cards 与用户 glossary 会转成结构化约束：
-
-- `hard`；
-- `preferred`；
-- `contextual`。
-
-每条约束可以指定适用 block、aliases 和 confidence。
-
-### Translation Memory
-
-`translation_memory_entries` 保存 source/target pair。
-
-当前信任边界：
-
-- 同一 Task 内允许召回机器翻译 memory；
-- 跨 Task 只召回 `approved` memory。
-
-### Validator
-
-当前至少检查：
-
-- 空译文；
-- 数字变化/丢失；
-- hard term 缺失；
-- preferred term 未使用。
-
-阻断问题只修复失败 block，不重翻整个 batch。
-
-## 13. Embedding 与 pgvector
-
-知识库允许不同历史模型/维度共存。
-
-查询明确过滤：
-
-- target language；
-- embedding model；
-- `vector_dims(embedding)`；
-- domain/status。
-
-因此数据库列不必等同于“当前设置维度”的固定 `vector(N)`。
-
-运行状态：
-
-```text
-GET /subtitle/embedding/runtime
-```
-
-会报告：
-
-- provider/model/device；
-- configured dimensions；
-- pgvector version；
-- column type；
-- vector buckets；
-- HNSW index/usable status；
-- actual search mode。
-
-没有可用 ANN 时，查询回退为 exact cosine scan。
-
-## 14. Durable Outbox / Inbox
-
-异步副作用采用 transactional outbox：
-
-```text
-business transaction
-  ├── domain state
-  └── outbox event
-          │
-          ▼
-   outbox-dispatcher
-          │
-          ▼
-       Celery
-          │
-          ▼
-   operation inbox
-```
-
-`operation_key` 是最终幂等边界之一。
-
-Dispatcher 支持：
-
-- lease claim；
-- PostgreSQL `SKIP LOCKED`；
-- failed retry；
-- stale lease recovery。
-
-Worker inbox 防止 broker 重复投递造成重复副作用。
-
-## 15. 实时事件
-
-数据库提交后发布 best-effort Redis Pub/Sub 通知。
-
-Redis event 丢失不会破坏状态正确性。客户端：
-
-1. REST 读取 snapshot；
-2. WebSocket 接收增量；
-3. 断线或 queue overflow 时重新 REST resync。
-
-详见 [realtime-events.md](realtime-events.md)。
-
-## 16. 投稿架构
-
-### Bilibili
-
-独立服务：
-
-- `bilibili-publisher`；
-- `publish-worker`。
-
-Bilibili Cookie 加密存储；默认投稿模板带版本冲突处理。
-
-### Social
-
-独立：
-
-- API；
-- worker；
-- scheduler；
-- SAU submodule；
-- Chromium/Patchright；
-- noVNC 临时桌面。
-
-详见 [social-publisher.md](social-publisher.md)。
-
-## 17. ffplayout
-
-只有 `video_final` 可以加入播控。
-
-服务端将成品映射到：
-
-```text
-/storage/playout-media/VideoRoll/<task-id>/
-```
-
-传输优先：
-
-1. hardlink；
-2. copy fallback。
-
-删除 VideoRoll Asset mapping 不会自动删除 ffplayout media 文件，以避免已存在 playlist 引用失效。
-
-## 18. 数据库迁移
-
-Orchestrator 启动时调用 `initialize_database()`，通过 Alembic upgrade 到 head；migration 失败时服务不会继续启动。
-
-当前 migration head：
-
-```text
-0010_remove_legacy_task_queue
-```
-
-生产发布仍建议在滚动切换前显式运行 migration，把 schema 变化和容器重建拆成两个可观测步骤。
-
-## 19. 设计原则
-
-- PostgreSQL 是最终状态源；
-- Redis 不承担不可恢复的业务事实；
-- 外部副作用必须尽量幂等；
-- 浏览器只访问 Web；
-- 重依赖和浏览器自动化隔离；
-- 网络出口按角色拆分；
-- 设置值与运行事实分开显示；
-- 失败优先可恢复，而不是自动重复外部投稿。
+- [数据库迁移](../rust/migrations/)供 Rust 和 C 的版本核对使用。向量检索可能需要 pgvector。不要把旧 Python 阶段的 Redis、Celery 或 Hatchet 当作当前队列恢复来源。
+- [媒体桥接](../scripts/native/)连接独立模型环境；[YouDub 源码](../vendor/youdub_webui/)随仓库维护。模型、运行库和设备权限需单独准备，见[媒体指南](MEDIA.md)。
+- `social-auto-upload` 是 [Git 子模块](../.gitmodules)，需要该浏览器引擎时用 `git submodule update --init --recursive -- social-auto-upload` 获取固定版本。[ffplayout](../services/ffplayout/UPSTREAM.md)在独立目录集成。升级这些组件时分别核对接口、配置、许可证和运行权限。

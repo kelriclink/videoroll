@@ -4,7 +4,7 @@
   "references": [
     {
       "file": "src/web/src/App.tsx",
-      "line": 205,
+      "line": 202,
       "path_pattern": "/auth/logout`, { method: \"POST\" });"
     },
     {
@@ -64,107 +64,127 @@
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 34,
+      "line": 63,
+      "path_pattern": "/system/overview"
+    },
+    {
+      "file": "src/web/src/api/renderManagement.ts",
+      "line": 64,
+      "path_pattern": "/system/resources"
+    },
+    {
+      "file": "src/web/src/api/renderManagement.ts",
+      "line": 67,
+      "path_pattern": "/render-management/local-device-profiles"
+    },
+    {
+      "file": "src/web/src/api/renderManagement.ts",
+      "line": 68,
+      "path_pattern": "/render-management/local-device-profiles"
+    },
+    {
+      "file": "src/web/src/api/renderManagement.ts",
+      "line": 69,
       "path_pattern": "/render-management/connection"
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 35,
+      "line": 70,
       "path_pattern": "/render-management/connection"
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 36,
+      "line": 71,
       "path_pattern": "/render-management/enrollments"
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 38,
+      "line": 73,
       "path_pattern": "/render-management/enrollments"
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 40,
+      "line": 75,
       "path_pattern": "/render-management/enrollments/{}"
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 41,
+      "line": 76,
       "path_pattern": "/render-management/workers"
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 48,
+      "line": 83,
       "path_pattern": "/render-management/executions"
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 51,
+      "line": 86,
       "path_pattern": "/render-management/workers/{}"
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 53,
+      "line": 88,
       "path_pattern": "/render-management/workers/{}/devices/{}"
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 55,
+      "line": 90,
       "path_pattern": "/render-management/workers/{}/revoke-credential"
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 57,
+      "line": 92,
       "path_pattern": "/render-management/executions/{}/cancel"
     },
     {
       "file": "src/web/src/api/renderManagement.ts",
-      "line": 59,
+      "line": 94,
       "path_pattern": "/render-management/executions/{}/requeue"
     },
     {
       "file": "src/web/src/api/subtitle.ts",
-      "line": 131,
+      "line": 132,
       "path_pattern": "/subtitle/models"
     },
     {
       "file": "src/web/src/api/subtitle.ts",
-      "line": 135,
+      "line": 136,
       "path_pattern": "/subtitle/auto/profile"
     },
     {
       "file": "src/web/src/api/subtitle.ts",
-      "line": 139,
+      "line": 140,
       "path_pattern": "/subtitle/translate/settings"
     },
     {
       "file": "src/web/src/api/subtitle.ts",
-      "line": 143,
+      "line": 144,
       "path_pattern": "/subtitle/tasks/{}/quality"
     },
     {
       "file": "src/web/src/api/subtitle.ts",
-      "line": 147,
+      "line": 148,
       "path_pattern": "/subtitle/tasks/{}/translation-context"
     },
     {
       "file": "src/web/src/api/subtitle.ts",
-      "line": 154,
+      "line": 155,
       "path_pattern": "/subtitle/tasks/{}/translation-context"
     },
     {
       "file": "src/web/src/api/subtitle.ts",
-      "line": 162,
+      "line": 163,
       "path_pattern": "/tasks/{}/actions/subtitle_retranslate"
     },
     {
       "file": "src/web/src/api/subtitle.ts",
-      "line": 170,
+      "line": 171,
       "path_pattern": "/tasks/{}/actions/subtitle"
     },
     {
       "file": "src/web/src/api/subtitle.ts",
-      "line": 178,
+      "line": 179,
       "path_pattern": "/tasks/{}/actions/subtitle_resume"
     },
     {
@@ -309,68 +329,78 @@
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 150,
+      "line": 160,
       "path_pattern": "/subtitle/translate/model-providers"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 155,
+      "line": 165,
       "path_pattern": "/subtitle/translate/model-providers"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 161,
+      "line": 171,
       "path_pattern": "/subtitle/translate/model-providers/"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 169,
+      "line": 179,
       "path_pattern": "/subtitle/translate/model-providers/"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 174,
+      "line": 184,
       "path_pattern": "/subtitle/translate/settings"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 178,
+      "line": 188,
       "path_pattern": "/subtitle/translate/settings"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 186,
+      "line": 196,
       "path_pattern": "/subtitle/embedding/models/list"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 194,
+      "line": 204,
       "path_pattern": "/subtitle/agent/skills"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 198,
+      "line": 208,
       "path_pattern": "/subtitle/embedding/runtime"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 202,
+      "line": 212,
       "path_pattern": "/subtitle/knowledge/rebuild-embeddings"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 210,
+      "line": 220,
       "path_pattern": "/subtitle/embedding/models/download"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 228,
+      "line": 238,
       "path_pattern": "/subtitle/embedding/test"
     },
     {
       "file": "src/web/src/api/translate.ts",
-      "line": 236,
+      "line": 246,
       "path_pattern": "/subtitle/translate/test"
+    },
+    {
+      "file": "src/web/src/components/AgentMonitorPanel.tsx",
+      "line": 86,
+      "path_pattern": "/subtitle/agents/videos"
+    },
+    {
+      "file": "src/web/src/components/AgentMonitorPanel.tsx",
+      "line": 121,
+      "path_pattern": "/subtitle/agents/runs/"
     },
     {
       "file": "src/web/src/components/AuthGate.tsx",
@@ -409,32 +439,22 @@
     },
     {
       "file": "src/web/src/features/task-detail/components/TaskDetailYouDub.tsx",
-      "line": 67,
+      "line": 80,
       "path_pattern": "/settings/dubbing"
     },
     {
       "file": "src/web/src/pages/DashboardPage.tsx",
-      "line": 163,
-      "path_pattern": "/tasks"
-    },
-    {
-      "file": "src/web/src/pages/DashboardPage.tsx",
-      "line": 164,
+      "line": 136,
       "path_pattern": "/videos/converted"
     },
     {
       "file": "src/web/src/pages/DashboardPage.tsx",
-      "line": 165,
+      "line": 137,
       "path_pattern": "/operations/alerts"
     },
     {
       "file": "src/web/src/pages/DashboardPage.tsx",
-      "line": 166,
-      "path_pattern": "/system/resources`),"
-    },
-    {
-      "file": "src/web/src/pages/DashboardPage.tsx",
-      "line": 318,
+      "line": 293,
       "path_pattern": "/tasks/{}/assets/{}/download`}"
     },
     {
@@ -549,77 +569,82 @@
     },
     {
       "file": "src/web/src/pages/RenderQueuePage.tsx",
-      "line": 100,
+      "line": 159,
       "path_pattern": "/subtitle/task_queue/broker`);"
     },
     {
       "file": "src/web/src/pages/RenderQueuePage.tsx",
-      "line": 111,
+      "line": 172,
       "path_pattern": "/subtitle/task_queue"
     },
     {
       "file": "src/web/src/pages/RenderQueuePage.tsx",
-      "line": 130,
+      "line": 188,
+      "path_pattern": "/subtitle/task_queue/pause`, {"
+    },
+    {
+      "file": "src/web/src/pages/RenderQueuePage.tsx",
+      "line": 210,
       "path_pattern": "/subtitle/task_queue/settings`, {"
     },
     {
       "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 200,
+      "line": 235,
+      "path_pattern": "/subtitle/asr/runtime`);"
+    },
+    {
+      "file": "src/web/src/pages/SettingsASRPage.tsx",
+      "line": 263,
       "path_pattern": "/subtitle/settings`),"
     },
     {
       "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 201,
+      "line": 264,
       "path_pattern": "/subtitle/models`),"
     },
     {
       "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 202,
+      "line": 265,
       "path_pattern": "/subtitle/asr/settings`),"
     },
     {
       "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 203,
-      "path_pattern": "/subtitle/hardware/intel`).catch(() => null),"
-    },
-    {
-      "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 292,
+      "line": 389,
       "path_pattern": "/subtitle/asr/settings`, {"
     },
     {
       "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 603,
+      "line": 761,
       "path_pattern": "/subtitle/asr/e"
     },
     {
       "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 684,
+      "line": 842,
       "path_pattern": "/subtitle/asr/cloudflare/test`, {"
     },
     {
       "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 739,
+      "line": 897,
       "path_pattern": "/subtitle/asr/groq/test`, {"
     },
     {
       "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 849,
+      "line": 1024,
       "path_pattern": "/subtitle/models/pro"
     },
     {
       "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 924,
+      "line": 1099,
       "path_pattern": "/subtitle/models/{}`, { method: \"DELETE\" });"
     },
     {
       "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 999,
+      "line": 1173,
       "path_pattern": "/subtitle/models/download`, {"
     },
     {
       "file": "src/web/src/pages/SettingsASRPage.tsx",
-      "line": 1051,
+      "line": 1225,
       "path_pattern": "/subtitle/models/upload"
     },
     {
@@ -639,107 +664,107 @@
     },
     {
       "file": "src/web/src/pages/SettingsAutoPage.tsx",
-      "line": 167,
+      "line": 145,
       "path_pattern": "/subtitle/auto/profile`),"
     },
     {
       "file": "src/web/src/pages/SettingsAutoPage.tsx",
-      "line": 168,
+      "line": 146,
       "path_pattern": "/subtitle/models`).catch(() => null),"
     },
     {
       "file": "src/web/src/pages/SettingsAutoPage.tsx",
-      "line": 169,
+      "line": 147,
       "path_pattern": "/settings/publish/platforms`).catch(() => null),"
     },
     {
       "file": "src/web/src/pages/SettingsAutoPage.tsx",
-      "line": 302,
+      "line": 292,
       "path_pattern": "/subtitle/auto/profile`, {"
-    },
-    {
-      "file": "src/web/src/pages/SettingsAutoPage.tsx",
-      "line": 392,
-      "path_pattern": "/subtitle/hardware/intel`);"
-    },
-    {
-      "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 104,
-      "path_pattern": "/bilibili/publish/settings`),"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
       "line": 105,
+      "path_pattern": "/settings/publish/social/accounts`).then("
+    },
+    {
+      "file": "src/web/src/pages/SettingsPublishPage.tsx",
+      "line": 113,
+      "path_pattern": "/bilibili/publish/settings`),"
+    },
+    {
+      "file": "src/web/src/pages/SettingsPublishPage.tsx",
+      "line": 114,
       "path_pattern": "/bilibili/auth/settings`),"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 106,
-      "path_pattern": "/settings/publish/social/accounts`),"
-    },
-    {
-      "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 107,
+      "line": 116,
       "path_pattern": "/settings/publish/platforms`),"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 165,
+      "line": 175,
       "path_pattern": "/settings/publish/social/accounts/{}`, { method: \"POST\", body: form });"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 175,
+      "line": 185,
       "path_pattern": "/settings/publish/platforms/{}`,"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 212,
+      "line": 222,
       "path_pattern": "/bilibili/publish/settings`, {"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 229,
+      "line": 239,
       "path_pattern": "/bilibili/publish/settings`, {"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 246,
+      "line": 256,
+      "path_pattern": "/bilibili/publish/settings`, {"
+    },
+    {
+      "file": "src/web/src/pages/SettingsPublishPage.tsx",
+      "line": 273,
       "path_pattern": "/desktop/grants`, {"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 325,
+      "line": 357,
       "path_pattern": "/settings/publish/social/login-sessions/{}`,"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 398,
+      "line": 430,
       "path_pattern": "/settings/publish/social/login-sessions/{}`,"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 431,
+      "line": 467,
       "path_pattern": "/settings/publish/social/accounts/{}/check`, { method: \"POST\" });"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 456,
+      "line": 492,
       "path_pattern": "/settings/publish/social/accounts/{}`, { method: \"DELETE\" });"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 530,
+      "line": 573,
       "path_pattern": "/bilibili/auth/settings`, {"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 561,
+      "line": 604,
       "path_pattern": "/bilibili/auth/settings`, {"
     },
     {
       "file": "src/web/src/pages/SettingsPublishPage.tsx",
-      "line": 584,
+      "line": 627,
       "path_pattern": "/bilibili/auth/me`);"
     },
     {
@@ -759,32 +784,37 @@
     },
     {
       "file": "src/web/src/pages/SettingsStoragePage.tsx",
-      "line": 35,
-      "path_pattern": "/settings/storage`);"
+      "line": 46,
+      "path_pattern": "/maintenance/storage/cleanup-terminal`);"
     },
     {
       "file": "src/web/src/pages/SettingsStoragePage.tsx",
-      "line": 54,
+      "line": 60,
+      "path_pattern": "/settings/storage"
+    },
+    {
+      "file": "src/web/src/pages/SettingsStoragePage.tsx",
+      "line": 82,
       "path_pattern": "/settings/storage`, {"
     },
     {
       "file": "src/web/src/pages/SettingsStoragePage.tsx",
-      "line": 139,
+      "line": 178,
       "path_pattern": "/maintenance/storage/cleanup-terminal`, {"
     },
     {
       "file": "src/web/src/pages/SettingsYouDubPage.tsx",
-      "line": 20,
+      "line": 36,
       "path_pattern": "/settings/dubbing"
     },
     {
       "file": "src/web/src/pages/SettingsYouDubPage.tsx",
-      "line": 33,
-      "path_pattern": "/settings/dubbing/native"
+      "line": 61,
+      "path_pattern": "/settings/dubbing/provider"
     },
     {
       "file": "src/web/src/pages/SettingsYouDubPage.tsx",
-      "line": 48,
+      "line": 78,
       "path_pattern": "/settings/dubbing/native"
     },
     {
@@ -859,42 +889,42 @@
     },
     {
       "file": "src/web/src/pages/TasksPage.tsx",
-      "line": 108,
+      "line": 113,
       "path_pattern": "/tasks"
     },
     {
       "file": "src/web/src/pages/TasksPage.tsx",
-      "line": 153,
+      "line": 149,
       "path_pattern": "/tasks/{}/actions/subtitle_resume`, {"
     },
     {
       "file": "src/web/src/pages/TasksPage.tsx",
-      "line": 175,
+      "line": 171,
       "path_pattern": "/tasks/{}/actions/youtube_download`, { method: \"POST\" });"
     },
     {
       "file": "src/web/src/pages/TasksPage.tsx",
-      "line": 195,
+      "line": 191,
       "path_pattern": "/tasks/{}/actions/auto_youtube_start`, {"
     },
     {
       "file": "src/web/src/pages/TasksPage.tsx",
-      "line": 218,
+      "line": 214,
       "path_pattern": "/tasks/actions/resume_failed_recent`, {"
     },
     {
       "file": "src/web/src/pages/TasksPage.tsx",
-      "line": 241,
+      "line": 237,
       "path_pattern": "/tasks/{}/actions/stop`, { method: \"POST\" });"
     },
     {
       "file": "src/web/src/pages/TasksPage.tsx",
-      "line": 261,
+      "line": 257,
       "path_pattern": "/tasks/{}/actions/resume`, { method: \"POST\" });"
     },
     {
       "file": "src/web/src/pages/TasksPage.tsx",
-      "line": 286,
+      "line": 282,
       "path_pattern": "/tasks/actions/{}`, { method: \"POST\" });"
     },
     {
@@ -939,32 +969,32 @@
     },
     {
       "file": "src/web/src/pages/YouTubeSourcesPage.tsx",
-      "line": 52,
+      "line": 82,
       "path_pattern": "/youtube/sources`);"
     },
     {
       "file": "src/web/src/pages/YouTubeSourcesPage.tsx",
-      "line": 69,
+      "line": 99,
       "path_pattern": "/youtube/sources`)"
     },
     {
       "file": "src/web/src/pages/YouTubeSourcesPage.tsx",
-      "line": 105,
+      "line": 135,
       "path_pattern": "/youtube/sources`, {"
     },
     {
       "file": "src/web/src/pages/YouTubeSourcesPage.tsx",
-      "line": 147,
+      "line": 177,
       "path_pattern": "/youtube/sources/{}`, {"
     },
     {
       "file": "src/web/src/pages/YouTubeSourcesPage.tsx",
-      "line": 170,
+      "line": 200,
       "path_pattern": "/youtube/sources/{}/scan/start`, {"
     },
     {
       "file": "src/web/src/pages/YouTubeSourcesPage.tsx",
-      "line": 202,
+      "line": 232,
       "path_pattern": "/youtube/sources/{}`, {"
     }
   ]

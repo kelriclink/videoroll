@@ -7,10 +7,18 @@ __pycache__/
 .codex
 .codex/
 .venv/
+.venv-migrations/
 venv/
 
 .env
 *.log
+*.orig
+*.rej
+
+# Local test output and packaged releases, not source fixtures.
+/tmp/
+/deploy/artifacts/*.tar.gz
+/deploy/artifacts/*.tar.gz.sha256
 
 dist/
 build/
@@ -36,5 +44,4 @@ docker_exports/
 
 # Rust v2 local toolchain and compilation output
 .toolchains/
-rust/target/
 rust/target

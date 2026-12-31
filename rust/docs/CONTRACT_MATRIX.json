@@ -4,7 +4,7 @@
   "legacy_declarations": 217,
   "native_v1_partial": 217,
   "fully_verified": 0,
-  "frontend_reference_text_occurrences": 193,
+  "frontend_reference_text_occurrences": 199,
   "checks_needed": [
     "HTTP schema/status codes",
     "auth/session",

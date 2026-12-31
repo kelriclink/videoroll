@@ -4,7 +4,7 @@
 
 ## 1. 构建并组装候选版本
 
-使用干净提交，核对 `git submodule status --recursive`，确保 YouDub 子模块完整。准备 Node 22、npm、支持 Rust 2024 的工具链、OpenSSL 3 开发库（Debian：`libssl-dev`）、Nginx 和匹配的 MIME 表。在仓库根目录执行，按主机调整 Nginx 路径：
+使用干净提交，确认 `vendor/youdub_webui` 随源码检出。启用社交投稿时另用 `git submodule status --recursive` 核对 `social-auto-upload` 子模块。准备 Node 22、npm、支持 Rust 2024 的工具链、OpenSSL 3 开发库（Debian：`libssl-dev`）、Nginx 和匹配的 MIME 表。在仓库根目录执行，按主机调整 Nginx 路径：
 
 ```bash
 set -eu

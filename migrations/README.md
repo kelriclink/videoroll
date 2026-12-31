@@ -4,6 +4,8 @@
 
 ## 选择迁移路径
 
+下表针对空库初始化和 Rust 的迁移流程。已有 PostgreSQL 18、SQLx 43 条基线且要部署 C 后端时，按 [C 发布手册](../deploy/c/README.md)核对增量和校验值。不要在同一变更窗口并发运行两套迁移工具。
+
 | 目标 | 执行顺序 |
 |---|---|
 | 新空库 | 安装 pgvector，在目标库由有权限的用户执行 `CREATE EXTENSION IF NOT EXISTS vector;`。先做步骤 1，再做步骤 2、3。 |

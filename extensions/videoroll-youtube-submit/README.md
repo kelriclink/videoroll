@@ -6,7 +6,7 @@
 
 1. **拿到 ZIP**：解压到固定目录。**使用源码**：可直接加载 `extensions/videoroll-youtube-submit/`；如需分发，在仓库根目录运行 `./scripts/build_browser_extension.sh`（需要 `zip`），生成 `dist/videoroll-youtube-submit.zip`。
 2. 打开 `chrome://extensions/` 或 `edge://extensions/`，启用“开发者模式”，点击“加载已解压的扩展程序”，选择包含 `manifest.json` 的目录。
-3. 在 VideoRoll 的“设置 → 远程 API”保存远程调用 Token，妥善保管原值，页面不会回显。复制页面显示的完整接口地址。
+3. 在 VideoRoll 的“设置 → 接口”保存远程调用 Token，妥善保管原值，页面不会回显。复制页面显示的完整接口地址。
 4. 点击扩展图标，填写地址和同一个 Token，选择授权类型与自动投稿方式，点击“保存并授权访问”。核对浏览器提示的主机后再允许访问。保存成功不代表 Token 已通过服务端验证。
 
 默认部署可填 `https://video.example.org` 或 `https://video.example.org/api`，扩展会补全为 `https://video.example.org/api/remote/auto/youtube`。使用其他前缀时请填完整接口地址。

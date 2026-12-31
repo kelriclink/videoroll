@@ -1,37 +1,40 @@
 # VideoRoll 文档索引
 
-当前主线基线：**2026-12-02，main `ccfd926`**。新的功能手册与优化记录以 Rust 主线代码及 Git 历史为依据，区分已实现、条件启用、待实机验收和历史方案。
+从[项目首页](../README.md)了解系统和本地构建。下表按操作目标列出维护入口；除非另有说明，命令的起始目录都是仓库根目录。
 
-## 当前文档
+## 使用与接入
 
-| 文档 | 用途 |
-|---|---|
-| [项目 README](../README.md) | 项目定位、现行架构、流程与快速开始 |
-| [功能手册](FEATURES.md) | 全部主要业务子系统、用户操作、配置及功能边界 |
-| [优化记录](OPTIMIZATIONS.md) | Rust 迁移、可靠性、吞吐、媒体质量与近期变更的代码证据 |
-| [Rust 转 C 评估](C_PORTING_ANALYSIS.md) | 当前 Rust 规模、兼容性约束、C 库边界与分阶段迁移建议 |
-| [C 后端工程](../backend/c/README.md) | C 工程构建、兼容边界与当前逐路由迁移进度 |
-| [Rust 原生部署](../deploy/rust-native/README.md) | Rust systemd 角色、环境、组装和切换 |
-| [YouDub 阶段调度](youdub-phase-scheduling.md) | 长短视频、GPU/CPU 阶段隔离；后续 CPU 扩展见优化记录 |
-| [Remote API](REMOTE_API.md) | 外部接入协议参考 |
-| [实时事件](realtime-events.md) | WebSocket 事件协议参考 |
-| [Agent Skills](AGENT_SKILLS.md) | Skill 和工具边界 |
-| [参考项目](REFERENCES.md) | 第三方依赖与上游 |
+| 任务 | 指南 |
+| --- | --- |
+| 创建任务、验收成片、审核投稿、处理失败 | [操作手册](FEATURES.md) |
+| 选择 ASR、排查翻译与断点、配置 RAG、制作 P1/P2 | [媒体与模型](MEDIA.md) |
+| 通过脚本接入，处理鉴权、幂等和重试 | [远程 API](REMOTE_API.md) |
+| 从浏览器或外部 Agent 提交 | [Chrome / Edge 扩展](../extensions/videoroll-youtube-submit/README.md) · [VideoRoll 技能](../skills/videoroll/SKILL.md) |
 
-## 历史与专项资料
+## 开发与运维
 
-以下文档包含旧 Python/Celery/Hatchet/Compose 架构或阶段性方案，仍可用于接口、数据契约及历史实现对照；部署前必须核对 Rust 当前代码，不得据此直接启动旧服务。
+| 任务 | 指南 |
+| --- | --- |
+| 跟踪一次请求、理解队列和租约、调试实时刷新 | [系统架构](ARCHITECTURE.md) |
+| 构建 C 程序、验证接口或复现队列问题 | [开发与构建](../backend/c/README.md) · [测试与隔离](../backend/c/tests/README.md) |
+| 新建数据库、升级历史库或恢复备份 | [数据库手册](../migrations/README.md) |
+| 在已有 SQLx 基线上部署 C | [发布、预检与回滚](../deploy/c/README.md) |
+| 排查任务无人领取、字幕中断、投稿结果未知 | [Worker 审计与恢复](../deploy/workers/README.md) |
+| 维护 Rust 服务、本地推理或旧部署 | [Rust 开发与推理](../rust/README.md) · [独立部署与回滚](../deploy/rust-native/README.md) |
 
-- [原产品规格](PROJECT_SPEC.md)、[原架构](ARCHITECTURE.md)、[原部署](DEPLOYMENT.md)、[Python 原生部署](NATIVE_DEPLOYMENT.md)、[原开发指南](DEVELOPER_GUIDE.md)
-- [Rust 迁移历史](../rust/README.md) 与 [逐接口契约矩阵](../rust/docs/CONTRACT_MATRIX.md)
-- [B 站活动 AI](BILIBILI_ACTIVITY_AI.md)、[B 站发现](BILIBILI_DISCOVERY.md)、[SAU 社交投稿](social-publisher.md)
-- [P2 架构](P2_DUBBING_ARCHITECTURE.md)、[统一 P2 渲染](YOUDUB_UNIFIED_P2_RENDER.md)、[配音架构评审](DUBBING_ARCHITECTURE_REVIEW.md)
-- [无语音 ASR 与手动 P1/P2](NO_SPEECH_ASR_AND_MANUAL_P1P2.md)、[Index-Translate](INDEX_TRANSLATE_PROVIDER.md)
-- [ASS/VFR 渲染](RENDER_ASS_EVENT_VFR_OVERLAY.md)、[渲染上传恢复](RENDER_OUTPUT_UPLOAD_RESUME.md)、[传输并发](TRANSFER_CONCURRENCY.md)
-- [工作流状态对账](PIPELINE_STATUS_RECONCILIATION.md)、[兼容告警](COMPATIBILITY_ALERTS.md)、[安全审计](SECURITY_AUDIT.md)、[Redis AOF 历史恢复](redis-aof-recovery.md)、[YouDub SQLite 历史锁问题](YOUDUB_SQLITE_STATUS_LOCK_20261017.md)
+## 文档归属与历史
 
-## 维护原则
+- 用户能看到的行为写进操作手册；组件间约定写进架构；参数、命令、风险与回退步骤只在对应专项指南维护，其他页面用相对链接引用。新增配置同时更新对应样例，样例只放占位值。
+- 不为单次测试、迁移批次或修复另开长期文档。把可重复步骤并入测试指南，把运行结果留在提交、评审或受控的测试产物里。标明验证范围，区分静态检查、隔离测试和真实环境验收。
+- [Rust 路由审计](../rust/docs/PARITY_AUDIT.md)和[契约矩阵](../rust/docs/CONTRACT_MATRIX.md)由代码生成，[历史探测报告](../rust/docs/CONTRACT_PARITY_64_20261122.md)保留兼容性附录。它们不是部署手册。不要手改生成的计数、删除配套 JSON，或把原有路由登记数当成验收数。
+- [内置技能资源](../rust/resources/agent-skills/)、第三方组件内的说明和许可证由相应模块使用或维护。不要对全仓库按 Markdown 后缀批量删除。
 
-优先核对实际 Rust 路由、调度/执行器、SQL migration、前端调用、部署模板及测试；历史 Python 代码只作为契约对照。静态实现、隔离测试、生产配置和真实端到端验收应分别记录。任何运行参数、真实账号、硬件吞吐、模型效果均不得仅凭源码默认值宣称生产实测。
+查找整合前的资料可从 Git 历史读取，无需回退工作树。例如：
 
-修改功能、API、队列语义、资源路径、安全边界或部署方式时，同步更新功能手册及相关专项文档；优化记录应记录问题、实施方式、证据、限制及仍需验证的指标。
+```sh
+git ls-tree -r --name-only d27f04cf -- docs backend/c/docs rust/docs
+git show d27f04cf:docs/realtime-events.md
+git log --oneline -- docs/ARCHITECTURE.md
+```
+
+历史资料可能包含已移除的服务、机器路径和旧权限假设。复现旧问题时匹配当时的代码版本，不在当前环境直接运行旧部署命令。

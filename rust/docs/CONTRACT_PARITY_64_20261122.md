@@ -211,6 +211,8 @@
 
 ## 2026-11-24：Remote YouTube 公网 Bearer 接口
 
+> 以下附录记录当时的验证范围，不代表当前能力。现行接入方式见[远程 API](../../docs/REMOTE_API.md)，部署与授权边界见[系统架构](../../docs/ARCHITECTURE.md)。原始专项报告可从 `d27f04cf` 的 `rust/docs/` 查询。
+
 - GET /remote/auto/youtube 公开返回 Python 原 410；POST 必须独立的
   PBKDF2 Bearer Token 和 Idempotency-Key，不接受普通管理 Token。
 - 读取原 remote.api 配置、原 remote_api_requests 幂等账本，跨 Python/Rust
@@ -218,7 +220,7 @@
 - 旧 pending/failed 禁止重试派发，历史 completed 按原响应回放；不同幂等键
   用原 ingested_videos 唯一约束防重复视频。
 - 隔离测试涵盖原 PBKDF2、Python 同表已完成结果、并发抢占、重放、Token
-  轮换、限流和无权用户无 JSON 时先拒绝，详见 REMOTE_AUTO_YOUTUBE_V1.md。
+  轮换、限流和无权用户无 JSON 时先拒绝。
 - 不具备独立 IP 维度 Redis 限流和实际平台生产等价；接口仅算部分适配。
 
 
@@ -230,15 +232,14 @@
   重新检查、拒绝私网/IMDS/二进制响应及请求头敏感字段。
 - 非默认 Cargo 测试模式模拟 127.0.0.1:18098；正式普通构建即便
   设置相同环境变量仍拒绝私网/本机 URL。
-- Gateway 两条接口作为独立服务登记，不进入主 API 的 189 条隔离探测。
-  具体测试与未验收边界见 EGRESS_GATEWAY_NATIVE_V1.md。
+- Gateway 两条接口作为独立服务登记，不进入主 API 的隔离探测。
 
 ## 2026-11-24：B站公开工作台排行榜与活动
 
 - 原 GET /bilibili/discovery 已由 Rust 原生访问固定 B站公开 HTTPS API，
   保留排行榜热门回退、活动两页合并、过滤/去重、缓存节流及过期降级。
 - 原 Python parse_ranking/parse_activities 已用隔离 HTTP 模拟数据差分比较，
-  真实平台未验收，详情见 BILIBILI_DISCOVERY_NATIVE_V1.md。
+  真实平台未验收。
 - 公开目录 ID 不会被当作投稿所需的 topic_id/mission_id，
   也不推断账号已报名。
 
@@ -248,8 +249,7 @@
   trusted-device Cookie 验证，保留原 desktop_access_grants 数据字段，
   Nginx 内部 GET /desktop/authorize 直接返回 204。
 - 原 Token SHA256 存储、同设备指纹、五分钟 TTL、八次重连以及
-  SELECT FOR UPDATE 原子行锁，与 Python V1 跨进程交叉验证，
-  参见 DESKTOP_GRANTS_NATIVE_V1.md。
+  SELECT FOR UPDATE 原子行锁，与 Python V1 跨进程交叉验证。
 - 不依赖管理员 API Token；生产 Nginx / SAU 真实 noVNC 尚未签收。
 
 ## 2026-11-24：独立 Rust SAU 原生账号服务
@@ -259,6 +259,6 @@
 - 复用 original accounts/publish_jobs，Python HMAC 认证、
   ORM SocialAccountRead 字段和 busy 提交行锁交叉验收。
 - 保留 unknown 投稿收据、重启时仍能读取撤销状态，不允许通用
-  管理 API Token 读取/撤销社交账号。详见 SAU_ACCOUNTS_NATIVE_V1.md。
+  管理 API Token 读取/撤销社交账号。
 - Cookie 导入、真实账号校验、浏览器登录与 SAU 投稿仍未映射；
   在这些业务迁移完成之前不得将原 SAU 全部切换至此二进制。

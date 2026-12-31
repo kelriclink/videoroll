@@ -6,7 +6,7 @@
 
 ## 发送请求
 
-在 Web 的“设置 → 远程 API”保存远程调用 Token，复制页面显示的完整地址。默认 Web 入口为 `POST /api/remote/auto/youtube`；代理前缀不同时以页面为准。旧 GET 接口返回 `410 Gone`。
+在 Web 的“设置 → 接口”保存远程调用 Token，复制页面显示的完整地址。默认 Web 入口为 `POST /api/remote/auto/youtube`；代理前缀不同时以页面为准。旧 GET 接口返回 `410 Gone`。
 
 建议用随机、无空格的 ASCII Token（设置允许 8–512 个字符，Bearer 上限 512 字节）。服务端不回显明文。只通过 HTTPS 的 `Authorization: Bearer <token>` 发送；管理员 Cookie、内部令牌和查询参数不能替代它。不要把 Token 放入网址、日志或截图。泄露时在设置页更换或清空，清空后将停用远程调用。
 
