@@ -91,6 +91,16 @@ export function createTaskController({ root, params: { taskId: id }, signal: pag
       value = value.filter(row => row && typeof row === "object" && (row.task_id == null || row.task_id === id));
       if (["subtitles", "dub", "jobs", "batches", "assets"].includes(key)) {
         value = value.filter(row => row.id && (key !== "assets" || typeof row.storage_key === "string"));
+        if (key === "subtitles") {
+          // Mirrors of a retried job share its id. Count a job at most once;
+          // distinct ids can legitimately be queued and running in parallel.
+          const latest = new Map();
+          for (const job of value) {
+            const previous = latest.get(job.id);
+            if (!previous || older(previous, job)) latest.set(job.id, job);
+          }
+          value = [...latest.values()];
+        }
         value.sort(byDate);
       }
     } else if (value?.task_id != null && value.task_id !== id) throw new Error("返回数据不属于此任务");

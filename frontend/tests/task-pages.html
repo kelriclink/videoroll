@@ -126,13 +126,21 @@ try {
   check(overviewText().includes("等待领取 · 2 小时 20 分") && !overviewText().includes("运行中") && find('#td-overview a[href="#/queue/render"]'), "仅排队时不会报运行，诊断保留队列入口");
   const started = { ...pending, status: "running", updated_at: "2026-01-01T02:00Z" };
   frameFor("subtitle_job.updated", started); frameFor("subtitle_job.updated", pending); await tick();
-  check(overviewText().includes("不一致") && overviewText().includes("字幕排队 0 · 运行 1") && !overviewText().includes("阶段等待已达"), "旧帧及调度差异不把正在运行的作业判作超时");
+  check(overviewText().includes("不一致") && overviewText().includes("字幕排队 0 · 运行 1") && !overviewText().includes("阶段等待已满"), "旧帧及调度差异不把正在运行的作业判作超时");
   frameFor("task.updated", { id: "a", scheduling: { ...scheduling, state: "running" } }); await tick();
   check(!overviewText().includes("等待领取") && !overviewText().includes("2 小时") && overviewText().includes("1 个运行中"), "运行阶段不展示等待时长");
   frameFor("subtitle_job.updated", { ...pending, id: "second" }); await tick();
   check(overviewText().includes("字幕排队 1 · 运行 1") && ["first", "second", "GMT"].every(text => overviewText().includes(text)), "并存作业逐条列出 ID、状态及本地时间");
+  subtitles = [pending, started, done]; await resync();
+  check(overviewText().includes("字幕排队 0 · 运行 1"), "回读的同 ID 多条状态只取较新记录");
+  subtitles = [pending, done]; await resync();
+  check(overviewText().includes("字幕排队 0 · 运行 1"), "旧回读不能覆盖同一 ID 的较新状态");
+  const retry = { ...pending, updated_at: "2026-01-01T03:00Z" };
+  frameFor("subtitle_job.updated", retry); await tick();
+  check(overviewText().includes("字幕排队 1 · 运行 0"), "同 ID 重新排队以最新状态为准");
+  subtitles = [done];
   frameFor("task.updated", { id: "a", status: "PUBLISHED" }); await tick();
-  check(overviewText().includes("流程已完成") && !overviewText().includes("运行中"), "终态优先于迟到的活动记录");
+  check(overviewText().includes("流程已完成") && !overviewText().includes("运行中") && !overviewText().includes("排队中"), "终态优先于迟到的活动记录");
   for (const id of ["first", "second"]) frameFor("subtitle_job.deleted", { id });
   for (const [consumer, label] of [["publish_skip", "跳过发布"], ["cleanup", "保留成片"]]) {
     frameFor("task.updated", { id: "a", status: "RENDERED", scheduling: { ...scheduling, current_stage: consumer === "cleanup" ? consumer : "publish", consumer } }); await tick();

@@ -4,12 +4,16 @@ import { consumers, currentWork, stateLabel } from "./work.js";
 import { telemetry, activeStates, duration, fps, speed, renderMetrics } from "../../pages/render-tools/telemetry.js";
 import { action, actions, button, caption, card, date, details, external, grid, pct, progress, section, stack } from "./ui.js";
 
-function scheduling({ s, conflict, waiting, diagnosis, blocked }) {
+const queueLink = () => ButtonLink({ to: "/queue/render", size: "xs", children: "查看处理队列" });
+
+function scheduling({ s, conflict, waiting, diagnosis, blocked, execution }, task) {
   const overdue = waiting && !conflict && s.wait_seconds >= 600;
   return InlineNotice({ tone: blocked || overdue || conflict ? "warning" : "info", title: "调度诊断", children: [
-    el("div", {}, `工作流阶段：${diagnosis}`),
+    actions(`工作流阶段：${diagnosis}`, (waiting || blocked || conflict) && queueLink()),
     conflict && el("strong", {}, "阶段与作业记录不一致，无法关联到同一次执行。请刷新核对。"),
-    s.blocking_reason ? `阻塞原因：${s.blocking_reason}` : overdue && "阶段等待已达 10 分钟，请检查消费者运行模式与队列积压。",
+    conflict && caption(`任务更新 ${date(task.updated_at)} · 调度快照未提供采样时间`),
+    conflict && execution && caption(`渲染执行 ${execution.id} · 心跳 ${date(execution.heartbeat_at)}`),
+    s.blocking_reason ? `阻塞原因：${s.blocking_reason}` : overdue && "阶段等待已满 10 分钟，请检查消费者运行模式与队列积压。",
     s.consumer && caption(`预期消费者：${consumers.get(s.consumer) ?? s.consumer} · 可用 ${s.available_consumers ?? "未监测"} · ${s.consumer === "youdub" ? "按近 15 秒推理心跳" : "按本机角色进程"}统计，不代表已通过准入`),
     details(s, "调度详情（阶段代码与原始秒数）"),
   ] });
@@ -27,7 +31,7 @@ export function overview(c, panel) {
     const { s, active, running, queued } = work;
     const open = schedule.querySelector("details")?.open;
     schedule.hidden = !s && !active.length;
-    schedule.replaceChildren(...(s ? [scheduling(work)] : []),
+    schedule.replaceChildren(...(s ? [scheduling(work, d.task)] : []),
       ...active.map(job => caption("字幕作业 ", el("code", {}, job.id), ` · ${stateLabel(job.status)} · 更新 ${date(job.updated_at)}`)));
     if (s && open) schedule.querySelector("details").open = true;
     const failures = d.subtitles.filter(item => item.status === "failed").length;
@@ -74,10 +78,18 @@ export function overview(c, panel) {
     const rejected = d.review?.enabled && d.review.checked && d.review.ok === false;
     function step(label, done, active, error, text, key) {
       const current = key && key === stage;
-      const state = current && (conflict || blocked) ? "需处理" : key === "subtitle" && queued && running ? "并行" : (current && waiting) || (key === "subtitle" && queued) ? "排队中"
-        : done ? "完成" : error ? "需处理" : !terminal && (active || (current && s.state === "running")) ? "进行中" : "等待";
+      let state = "等待";
+      if (current && (conflict || blocked)) state = "需处理";
+      else if (key === "subtitle" && queued && running) state = "并行";
+      else if ((current && waiting) || (key === "subtitle" && queued) || (key === "dubbing" && dub?.status === "queued")) state = "排队中";
+      else if (current && s.state === "running") state = "进行中";
+      else if (done) state = "完成";
+      else if (error) state = "需处理";
+      else if (!terminal && active) state = "进行中";
       if (current && (waiting || blocked || conflict)) text = key === "subtitle" ? subtitle : stateLabel(s.state);
-      return el("div", { "data-state": state }, el("strong", {}, label), caption(state, " · ", text));
+      if (current && s.state === "running" && !active) text = stateLabel(s.state);
+      const detail = key === "subtitle" && counts && !conflict && !blocked ? counts : `${state} · ${text}`;
+      return el("div", { "data-state": state }, el("strong", {}, label), caption(detail));
     }
     const steps = [step("入库", true, false, false, date(t.created_at)),
       step("获取视频", raw, d.download?.status === "running", failed && !raw, raw ? `${raw} 个原视频` : c.youtube() ? "等待下载" : "等待上传", "download"),
@@ -96,8 +108,9 @@ export function overview(c, panel) {
     const show = (title, text, primary, secondary = go("logs", "查看日志")) => next.replaceChildren(section(title, caption(text), [primary, secondary]));
     if (t.status === "CANCELED") show("任务已停止", "恢复后将从停止前的阶段继续处理。", action(c, "恢复任务", () => c.control(true)));
     else if (published) show("流程已完成", "可下载成品或核对平台回执。", go("media", "查看成品", true), go("publish", "投稿记录"));
-    else if (conflict || blocked || waiting || queued) show(heading, conflict ? "请先刷新状态，不要重复提交。" : blocked ? "请核对调度诊断和处理队列。" : "可在处理队列查看积压与领取情况，无需重复提交。",
-      ButtonLink({ to: "/queue/render", children: "查看处理队列" }), button("刷新状态", () => c.reload()));
+    else if (conflict || blocked || waiting || queued) show(conflict ? "刷新核对状态" : blocked ? "检查调度阻塞" : "查看领取进度",
+      conflict ? "请先刷新状态，不要重复提交。" : blocked ? "请核对调度诊断和处理队列。" : "可在处理队列查看积压与领取情况，无需重复提交。",
+      waiting || blocked || conflict ? go("logs", "查看日志") : queueLink(), button("刷新状态", () => c.reload()));
     else if (!failed && dub && dub.status !== "succeeded") show(dubFailed ? "自动配音需要处理" : `配音 · ${jobStatusLabel(dub.status)}`, dub.error_message || "P2 就绪后将与 P1 一起投稿。", go("subtitle", "查看配音详情", true));
     else if (!failed && (running || submitting || execution || s?.state === "running" || s?.state === "awaiting")) show(heading || "等待处理结果", submitting ? "正在提交稿件，请勿重复投稿。" : "可查看日志了解进度，无需重复提交。", go("logs", "查看日志", true), button("刷新状态", () => c.refresh()));
     else if (errors && failed) show("投稿需要处理", "请先核对平台回执。", go("publish", "投稿记录", true));
