@@ -149,9 +149,9 @@ bool vr_subtitle_mirror_start(vr_subtitle_execution *s,vr_error *error){
     if(!begin(s,&tx,false,error))return false;
     bool ready=command(s,tx,"INSERT INTO subtitle_jobs(id,task_id,status,progress,request_json,logs_key,"
         " operation_key,created_at,lease_owner,lease_until,heartbeat_at)"
-        " SELECT j.id,j.task_id,'running',0,$3::jsonb,$4,j.operation_key,j.created_at,j.lease_token::text,j.lease_until,now()"
+        " SELECT j.id,j.task_id,'running',5,$3::jsonb,$4,j.operation_key,j.created_at,j.lease_token::text,j.lease_until,now()"
         " FROM vr2_jobs j WHERE j.id=$1::uuid AND j.lease_token=$2::uuid AND j.lease_until>clock_timestamp()"
-        " ON CONFLICT(id) DO UPDATE SET status='running',error_message=NULL,lease_owner=EXCLUDED.lease_owner,"
+        " ON CONFLICT(id) DO UPDATE SET status='running',progress=EXCLUDED.progress,error_message=NULL,lease_owner=EXCLUDED.lease_owner,"
         " request_json=subtitle_jobs.request_json|| (EXCLUDED.request_json-'artifacts'),"
         " lease_until=EXCLUDED.lease_until,heartbeat_at=now(),updated_at=now()"
         " WHERE subtitle_jobs.task_id=EXCLUDED.task_id AND subtitle_jobs.operation_key=EXCLUDED.operation_key"
