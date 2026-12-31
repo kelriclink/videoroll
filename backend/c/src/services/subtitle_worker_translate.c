@@ -67,7 +67,7 @@ bool vr_subtitle_translation_chat(vr_subtitle_execution *s,const vr_model_provid
             if(!vr_subtitle_check(s,true,e))break;
             char *raw=yyjson_mut_write(d,0,NULL);
             if(!raw)goto oom;
-            ok=vr_subtitle_chat_request(s->db,s->lease.task_id,model,operation,raw,vr_subtitle_guard,s,result,e);
+            ok=vr_subtitle_chat_request(s->db,&s->lease,model,operation,raw,vr_subtitle_guard,s,result,e);
             free(raw);
             if(ok||i||!model->enable_thinking||cerebras||result->outcome!=VR_MODEL_HTTP_ERROR||
                 result->status!=400||result->rejection!=VR_MODEL_REJECT_THINKING)break;

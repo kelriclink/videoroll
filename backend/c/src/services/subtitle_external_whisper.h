@@ -2,6 +2,7 @@
 #define VR_SUBTITLE_EXTERNAL_WHISPER_H
 
 #include "videoroll/config.h"
+#include "videoroll/native_subtitle_lease.h"
 #include "videoroll/db.h"
 #include "videoroll/storage.h"
 #include <yyjson.h>
@@ -28,7 +29,7 @@ bool vr_external_whisper_request(const vr_config *config,vr_db_pool *db,const ch
     const vr_external_whisper *provider,int wav,uint64_t bytes,vr_storage_digest_guard guard,
     void *context,yyjson_doc **response,vr_error *error);
 
-bool vr_subtitle_chat_request(vr_db_pool *db,const char *task,const vr_model_provider *provider,
+bool vr_subtitle_chat_request(vr_db_pool *db,const vr_native_subtitle_lease *lease,const vr_model_provider *provider,
     const char *operation,const char *payload,vr_storage_digest_guard guard,void *ctx,
     vr_model_result *result,vr_error *e);
 #endif

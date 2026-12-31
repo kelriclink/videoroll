@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "subtitle_external_whisper.h"
+#include "subtitle_translation_trace.h"
 #include "videoroll/curl_runtime.h"
 #include "videoroll/model_usage.h"
 
@@ -64,6 +65,9 @@ typedef struct {
     const char *json;
     const vr_model_provider *chat;
     size_t body_limit;
+    vr_translation_trace *trace;
+    CURL *easy;
+    size_t line_start;
 } transfer;
 
 static size_t response_header(char *line,size_t size,size_t count,void *ctx){
@@ -136,6 +140,16 @@ static size_t write_body(char *data,size_t size,size_t count,void *ctx) {
         t->body=body;t->capacity=cap;
     }
     if(n)memcpy(t->body+t->used,data,n);
+    if(t->trace&&t->sse){
+        long status=0;
+        (void)curl_easy_getinfo(t->easy,CURLINFO_RESPONSE_CODE,&status);
+        if(status>=200&&status<300){
+            for(size_t i=t->used;i<t->used+n;i++)if(t->body[i]=='\n'){
+                vr_translation_trace_line(t->trace,t->body+t->line_start,i-t->line_start);
+                t->line_start=i+1;
+            }
+        }
+    }
     t->used+=n;
     return n;
 }
@@ -277,6 +291,7 @@ static CURLcode request_once(const vr_external_whisper *p,transfer *t,bool exten
     struct curl_slist *headers=NULL;
     if(!multi||!form)goto done;
     if(t->chat){
+        t->easy=easy;
         headers=curl_slist_append(NULL,"Content-Type: application/json");
         if(!headers)goto done;
         if(t->chat->enable_thinking){
@@ -426,7 +441,7 @@ bool vr_external_whisper_request(const vr_config *config,vr_db_pool *db,const ch
     }
     PQfinish(conn);free(t.body);return okay;
 }
-bool vr_subtitle_chat_request(vr_db_pool *db,const char *task,const vr_model_provider *provider,
+bool vr_subtitle_chat_request(vr_db_pool *db,const vr_native_subtitle_lease *lease,const vr_model_provider *provider,
     const char *operation,const char *payload,vr_storage_digest_guard guard,void *ctx,
     vr_model_result *result,vr_error *e){
     *result=(vr_model_result){.outcome=VR_MODEL_LOCAL_ERROR};
@@ -434,9 +449,15 @@ bool vr_subtitle_chat_request(vr_db_pool *db,const char *task,const vr_model_pro
     bool index=!strcmp(provider->api_type,"index_translate");
     transfer t={.fd=-1,.json=payload,.chat=provider,.body_limit=index?8U*1024U*1024U:0};
     vr_external_whisper endpoint={.endpoint=provider->endpoint,.secret=provider->api_key};
+    if(provider->enable_thinking)t.trace=vr_translation_trace_start(db,lease,provider->model,operation);
     bool canceled=false;long status=0;int64_t start=milliseconds();
     CURLcode code=request_once(&endpoint,&t,false,NULL,guard,ctx,&canceled,&status,e);
-    if(canceled||!guard(ctx,e)){free(t.body);result->outcome=VR_MODEL_CANCELED;return false;}
+    if(canceled||!guard(ctx,e)){
+        vr_translation_trace_finish(t.trace,false);
+        free(t.body);result->outcome=VR_MODEL_CANCELED;return false;
+    }
+    if(t.trace&&t.sse&&code==CURLE_OK&&status>=200&&status<300&&t.line_start<t.used)
+        vr_translation_trace_line(t.trace,t.body+t.line_start,t.used-t.line_start);
     result->status=status;
     result->elapsed_ms=(uint64_t)(milliseconds()-start);
     if(status&&(status<200||status>=300)){
@@ -459,7 +480,8 @@ bool vr_subtitle_chat_request(vr_db_pool *db,const char *task,const vr_model_pro
     free(t.body);
     vr_error ignored={0};
     if(code!=CURLE_FAILED_INIT)(void)vr_model_usage_record(db,provider->endpoint,provider->model,
-        operation,task,result,&ignored);
+        operation,lease->task_id,result,&ignored);
+    vr_translation_trace_finish(t.trace,result->outcome==VR_MODEL_SUCCESS);
     if(result->outcome==VR_MODEL_HTTP_ERROR)
         vr_error_set(e,VR_ERROR_UNAVAILABLE,"subtitle translation provider HTTP %ld",status);
     else if(result->outcome!=VR_MODEL_SUCCESS)
