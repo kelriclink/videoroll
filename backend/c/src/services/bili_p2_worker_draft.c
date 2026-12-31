@@ -62,7 +62,7 @@ static const char *v(vr_db_result *r,size_t i){return vr_db_result_value(r,0,i,N
 static bool q(vr_db_transaction *tx,const char *sql,int n,const char *const args[],vr_db_result **r,vr_error *e){vr_db_result_free(*r);*r=NULL;return vr_db_transaction_query(tx,sql,n,args,r,e);}
 static bool begin(vr_db_pool *db,vr_db_transaction **tx,vr_db_result **r,vr_error *e){return vr_db_transaction_begin(db,tx,e)&&q(*tx,"SET LOCAL statement_timeout='3s'",0,NULL,r,e);}
 static bool commit(vr_db_transaction **tx,vr_error *e){vr_db_transaction *t=*tx;*tx=NULL;return vr_db_transaction_commit(t,e);}
-static vr_bili_p2_claim_view view(vr_bili_p2_worker *p){return (vr_bili_p2_claim_view){p->publish,p->task,p->dub,p->key,p->title,p->state,p->claimed,p->updated,*p->filename?p->filename:NULL,p->operator_evidence,p->aid,p->cid,p->attempt,p->historical};}
+static vr_bili_p2_claim_view view(vr_bili_p2_worker *p){return (vr_bili_p2_claim_view){p->publish,p->task,p->dub,p->key,p->title,p->state,p->claimed,p->updated,*p->filename?p->filename:NULL,p->operator_evidence,p->aid,p->cid,p->attempt,p->historical,NULL};}
 /* Never infer local media from a legacy recovery receipt or latest asset. */
 static bool local_source(vr_bili_p2_worker *p,vr_error *e){
     static const char sql[]=
@@ -162,7 +162,7 @@ static bool captured(vr_bili_p2_worker *p,vr_db_result *r){
     return !p->historical||capture_source(p,v(r,14));
 }
 /* Exact original task/dub/aid/key/title/receipt/attempt/clock and state.
- * Claim clock is refreshed only by the owned admission transaction. */
+ * Only owned admission or native upload progress may refresh the clock. */
 static bool current(vr_bili_p2_worker *p,vr_db_transaction *tx,vr_db_result **r,vr_error *e){
     char aid[24],cid[24];snprintf(aid,sizeof(aid),"%" PRId64,p->aid);snprintf(cid,sizeof(cid),"%" PRId64,p->cid);
     return q(tx,"SELECT 1 FROM operation_inbox WHERE id=$1::uuid AND task_id=$2::uuid AND p2_dubbing_job_id=$3::uuid AND p2_aid=$4::bigint"
@@ -184,6 +184,23 @@ static bool set_clock(vr_bili_p2_worker *p,vr_db_result *r,bool terminal){
     if(terminal)return finished&&!strcmp(finished,p->updated)&&copy(p->finished,sizeof(p->finished),finished);
     return *p->finished?(finished&&!strcmp(finished,p->finished)):finished==NULL;
 }
+#ifdef VR_BILI_PRODUCTION_WORKER
+bool vr_bili_p2_renew_upload(vr_bili_p2_worker *p,vr_db_transaction **tx,const atomic_bool *cancel,vr_error *e){
+    if(!tx||!*tx||!own(p,cancel,e)||p->historical||!p->upload_armed||!p->upload_seen||strcmp(p->state,"uploading"))return false;
+    /* current() locks the exact original claim, including both clocks,
+     * attempt, inputs and any receipt. Recheck expiry after the lock wait. */
+    vr_db_result *r=NULL;
+    bool ok=q(*tx,"SET LOCAL statement_timeout='3s'",0,NULL,&r,e)&&current(p,*tx,&r,e)&&
+        q(*tx,"UPDATE operation_inbox SET p2_claimed_at=statement_timestamp(),updated_at=statement_timestamp()"
+              " WHERE id=$1::uuid AND p2_state='uploading' AND p2_claimed_at>clock_timestamp()-interval '30 minutes'"
+              " RETURNING p2_claimed_at::text,updated_at::text,p2_finished_at::text",
+          1,(const char *const[]){p->publish},&r,e)&&vr_db_result_rows(r)==1&&own(p,cancel,e)&&
+        commit(tx,e)&&set_clock(p,r,false);
+    vr_db_result_free(r);
+    if(!ok)p->poisoned=true; /* A lost or ambiguous lease must not authorize more effects. */
+    return ok;
+}
+#endif
 static vr_bili_p2_worker_result claim(bool historical_only,vr_db_pool *db,const char *marker,const vr_bili_p2_worker_operator *op,const atomic_bool *c,vr_bili_p2_worker **out,vr_error *e){
     if(!out||*out||!db||!active(c)||!scope(marker,op,e)||!op->prepare||!op->current_source||!op->observe_owner||!op->observe_upload||!op->observe_edit)return VR_P2_WORKER_HELD;
     vr_bili_p2_worker *p=calloc(1,sizeof(*p));if(!p)return VR_P2_WORKER_HELD;p->db=db;p->op=*op;memcpy(p->marker,marker,37);p->gate_started[0]=p->gate_started[1]=-1;
@@ -335,7 +352,10 @@ vr_bili_p2_worker_result vr_bili_p2_worker_upload_receipt_draft(vr_bili_p2_worke
         if(!fresh(p,c,e)||!current_source(p,e)){close(fd);return poison(p);}
         observed=p->op.observe_local_upload(p->op.context,&w,fd,size,&o,e);
         close(fd);
-    }else observed=p->op.observe_upload(p->op.context,&w,&o,e);
+    }else{
+        if(!p->historical)w.upload_owner=p;
+        observed=p->op.observe_upload(p->op.context,&w,&o,e);
+    }
     if((!observed&&!p->historical)||!fresh(p,c,e)||!current_source(p,e))return poison(p);
     /* A broken response is not proof that the upload had no effect. */
     if(!observed)o.result=VR_BILI_P2_WIRE_UNCERTAIN;

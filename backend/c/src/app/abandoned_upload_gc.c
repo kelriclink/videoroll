@@ -105,15 +105,6 @@ static int open_directory(struct directory *dir, int parent, const char *name) {
     return owned(&dir->id) ? 0 : EPERM;
 }
 
-static bool still_named(const struct directory *dir) {
-    struct stat st;
-    int fd = open_path(dir->parent, dir->name, O_PATH | O_DIRECTORY);
-    if (fd < 0) return false;
-    bool okay = fstat(fd, &st) == 0 && owned(&st) && same_inode(&dir->id, &st);
-    (void)close(fd);
-    return okay;
-}
-
 struct sweep {
     struct directory root, v2, artifacts;
     struct timespec cutoff;
@@ -125,22 +116,37 @@ static void defer(struct sweep *s, int error) {
     if (!s->error && error != ENOENT) s->error = error;
 }
 
+static bool still_named(struct sweep *s, const struct directory *dir) {
+    struct stat st;
+    int fd = open_path(dir->parent, dir->name, O_PATH | O_DIRECTORY);
+    if (fd < 0) { defer(s, errno); return false; }
+    bool okay = fstat(fd, &st) == 0;
+    if (!okay) defer(s, errno);
+    (void)close(fd);
+    return okay && owned(&st) && same_inode(&dir->id, &st);
+}
+
+static bool inspect_partial(struct sweep *s, int parent, const char *name, struct stat *st) {
+    if (fstatat(parent, name, st, AT_SYMLINK_NOFOLLOW) == 0) return eligible(st, s->cutoff);
+    defer(s, errno);
+    return false;
+}
+
 static void collect_partial(struct sweep *s, const struct directory *task, const char *name) {
     struct stat before, actual, current;
-    if (fstatat(task->fd, name, &before, AT_SYMLINK_NOFOLLOW) != 0 ||
-        !eligible(&before, s->cutoff)) return;
+    if (!inspect_partial(s, task->fd, name, &before)) return;
     int fd = open_path(task->fd, name, O_RDWR | O_NONBLOCK);
-    if (fd < 0) return;
+    if (fd < 0) { defer(s, errno); return; }
     /* Both Rust and C writers use BSD flock, not POSIX record locks. */
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         if (errno != EWOULDBLOCK && errno != EAGAIN) defer(s, errno);
     } else if (fstat(fd, &actual) != 0) {
         defer(s, errno);
     } else if (same_inode(&before, &actual) && eligible(&actual, s->cutoff) &&
-               still_named(&s->root) && still_named(&s->v2) &&
-               still_named(&s->artifacts) && still_named(task) &&
-               fstatat(task->fd, name, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
-               same_inode(&actual, &current) && eligible(&current, s->cutoff) && !stopping) {
+               still_named(s, &s->root) && still_named(s, &s->v2) &&
+               still_named(s, &s->artifacts) && still_named(s, task) &&
+               inspect_partial(s, task->fd, name, &current) &&
+               same_inode(&actual, &current) && !stopping) {
         /* Requires a trusted namespace: unlinkat is not an inode CAS. */
         if (unlinkat(task->fd, name, 0) == 0) ++s->removed;
         else defer(s, errno);

@@ -20,6 +20,7 @@ typedef struct {
     char *payload;
     const vr_bili_p2_claim_view *claim;
     const struct stat *file;
+    time_t next_hash_renewal;
 } actor;
 
 bool vr_bili_p2_current_actor(void *ctx,const char *marker,vr_error *e){
@@ -30,7 +31,8 @@ bool vr_bili_p2_current_actor(void *ctx,const char *marker,vr_error *e){
 
 /* Use the admission proof again, and bind the live object and claim clock
  * throughout upload. No pool checkout survives a credential or HTTP call. */
-static bool source(actor *a,const vr_bili_p2_claim_view *v,bool initial,vr_error *e){
+typedef enum { SOURCE_CAPTURE, SOURCE_CHECK, SOURCE_RENEW } source_action;
+static bool source(actor *a,const vr_bili_p2_claim_view *v,source_action action,vr_error *e){
     static const char sql[]=
         "SELECT j.result_json->>'bvid',o.checksum_sha256,o.size_bytes::text,j.result_json#>>'{publication_binding,credential_sha256}'"
         " FROM operation_inbox j JOIN storage_object_refs f ON f.owner_id=j.id AND f.owner_type='native_bilibili_p2'"
@@ -51,20 +53,21 @@ static bool source(actor *a,const vr_bili_p2_claim_view *v,bool initial,vr_error
     const char *bv=vr_db_result_value(r,0,0,NULL),*sha=vr_db_result_value(r,0,1,NULL),
         *size=vr_db_result_value(r,0,2,NULL),*binding=vr_db_result_value(r,0,3,NULL);
     if(!bv||strlen(bv)>32||!sha||!size||!binding||strlen(binding)!=64)goto done;
-    if(initial){
+    if(action==SOURCE_CAPTURE){
         strcpy(a->bvid,bv);strcpy(a->sha,sha);strcpy(a->binding,binding);a->size=strtoull(size,NULL,10);
     }
     ok=!strcmp(a->bvid,bv)&&!strcmp(a->sha,sha)&&!strcmp(a->binding,binding)&&a->size==strtoull(size,NULL,10);
+    if(ok&&action==SOURCE_RENEW)ok=vr_bili_p2_renew_upload(v->upload_owner,&tx,a->cancel,e);
 done:
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 }
 static bool prepare(void *ctx,const vr_bili_p2_claim_view *v,vr_bili_p2_source_proof *p,vr_error *e){
     actor *a=ctx;
-    if(!source(a,v,true,e))return false;
+    if(!source(a,v,SOURCE_CAPTURE,e))return false;
     p->aid=v->aid;strcpy(p->bvid,a->bvid);return true;
 }
 static bool current(void *ctx,const vr_bili_p2_claim_view *v,const vr_bili_p2_source_proof *p,vr_error *e){
-    return p->aid==v->aid&&source(ctx,v,false,e);
+    return p->aid==v->aid&&source(ctx,v,SOURCE_CHECK,e);
 }
 typedef struct {char *cookie,*csrf;size_t n,m;const char *binding;} sink;
 static bool consume(void *ctx,const char *cookie,size_t n,const char *csrf,size_t m,const char binding[65],vr_error *e){
@@ -82,11 +85,22 @@ static bool authorize(void *ctx,vr_bili_wire_stage stage,const struct stat *file
     if(stage==VR_BILI_WIRE_EDIT){
         if(strcmp(v->state,"submitting")||!a->payload||doc!=a->payload||strlen(doc)!=n)return false;
     }else if(stage!=VR_BILI_WIRE_OWNER&&(stage>VR_BILI_WIRE_COMPLETE||!file||file!=a->file||strcmp(v->state,"uploading")))return false;
-    return source(a,v,false,e);
+    return source(a,v,SOURCE_CHECK,e);
 }
 static bool progress(void *ctx,uint64_t completed,bool active,const atomic_bool *cancel,vr_error *e){
     actor *a=ctx;
-    return active&&completed<=a->size&&(!cancel||!atomic_load(cancel))&&source(a,a->claim,false,e);
+    /* Wire progress runs on the owner thread after joining the part workers.
+     * Never change the borrowed clocks from a concurrent authorize call. */
+    return active&&completed<=a->size&&(!cancel||!atomic_load(cancel))&&source(a,a->claim,SOURCE_RENEW,e);
+}
+static bool hash_progress(void *ctx,vr_error *e){
+    actor *a=ctx;
+    struct timespec now;
+    if((a->cancel&&atomic_load(a->cancel))||clock_gettime(CLOCK_MONOTONIC,&now))return false;
+    if(now.tv_sec<a->next_hash_renewal)return true;
+    if(!progress(a,0,true,a->cancel,e))return false;
+    a->next_hash_renewal=now.tv_sec+60;
+    return true;
 }
 static vr_bili_wire_operator wire(actor *a,const vr_bili_p2_claim_view *v){
     a->claim=v;return (vr_bili_wire_operator){authorize,credential,progress,a};
@@ -115,7 +129,7 @@ static bool upload(void *ctx,const vr_bili_p2_claim_view *v,vr_bili_p2_upload_ob
     int fd=vr_storage_open_file(a->cfg->storage_root,v->key,&size,e);
     out->result=VR_BILI_P2_WIRE_NO_EFFECT;
     if(fd<0)return true;
-    if(leaf&&size==a->size&&!fstat(fd,&st)&&vr_storage_fd_sha256(fd,sha,&hashed,e)&&hashed==size&&!strcmp(sha,a->sha)){
+    if(leaf&&size==a->size&&!fstat(fd,&st)&&vr_storage_fd_sha256_controlled(fd,sha,&hashed,hash_progress,a,e)&&hashed==size&&!strcmp(sha,a->sha)){
         a->file=&st;
         vr_bili_wire_outcome result=vr_bili_wire_upload_draft(&op,fd,&st,leaf+1,4,a->cancel,&u,e);
         a->file=NULL;

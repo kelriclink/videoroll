@@ -7141,7 +7141,7 @@ struct completion_job {
     char id[37], authorization[VR_HTTP_HEADER_CAPACITY];
     char *body, *response;
     size_t length;
-    bool writes;
+    bool writes, claim;
     int code;
 };
 static void clear_completion(struct completion_job *job) {
@@ -7155,7 +7155,7 @@ static void clear_completion(struct completion_job *job) {
 }
 static void *run_completion(void *arg) {
     struct completion_job *job = arg;
-    job->code = vr_worker_wire(job->context->database, "complete", job->id, job->authorization,
+    job->code = vr_worker_wire(job->context->database, job->claim ? "claim" : "complete", job->id, job->authorization,
         job->context->config->storage_root, job->body, job->length, job->writes, &job->response);
     return NULL;
 }
@@ -7167,12 +7167,13 @@ static void finish_completion(void *arg, bool cancelled) {
     lws_set_timer_usecs(job->wsi, 1);
 }
 static int submit_completion(struct lws *wsi, vr_http_session *session,
-                             const vr_http_context *ctx, const char *id, const char *auth) {
+                             const vr_http_context *ctx, const char *id, const char *auth, bool claim) {
     struct completion_job *job = calloc(1, sizeof(*job));
     if (job) {
         job->wsi = wsi;
         job->session = session;
         job->context = ctx;
+        job->claim = claim;
         job->writes = render_management_writes_enabled(false);
         strcpy(job->id, id);
         strcpy(job->authorization, auth);
@@ -7180,11 +7181,13 @@ static int submit_completion(struct lws *wsi, vr_http_session *session,
         job->length = session->request_body_length;
         session->request_body = NULL;
         session->request_body_length = 0;
-        session->ticket = vr_executor_submit(ctx->executor, VR_EXEC_FILE, run_completion, job, finish_completion);
+        session->ticket = vr_executor_submit(ctx->executor, claim ? VR_EXEC_DB : VR_EXEC_FILE,
+                                             run_completion, job, finish_completion);
         if (session->ticket) return 0;
         clear_completion(job);
     }
-    return queue_response(wsi, session, 503U, "{\"detail\":\"file capacity exhausted\"}");
+    return queue_response(wsi, session, 503U, claim ? "{\"detail\":\"database capacity exhausted\"}" :
+                                                      "{\"detail\":\"file capacity exhausted\"}");
 }
 
 static int dispatch_request(struct lws *wsi, vr_http_session *session,
@@ -7690,8 +7693,9 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
                                                strlen(secret)))
                 return queue_render_management_detail(wsi, session, 401, "not authorized");
         }
-        if (!strcmp(route->handler, "complete")) {
-            int queued = submit_completion(wsi, session, context, id, authorization);
+        bool claim = !strcmp(route->handler, "claim");
+        if (claim || !strcmp(route->handler, "complete")) {
+            int queued = submit_completion(wsi, session, context, id, authorization, claim);
             vr_crypto_clear(authorization, sizeof(authorization));
             return queued;
         }
