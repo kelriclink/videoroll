@@ -91,8 +91,9 @@ int vr_media_worker_main(vr_media_role worker) {
         bool connecting = !database;
         bool okay = database || vr_db_pool_open(config.database_url, 1U, 10U, &database, &error);
         if (observe && connecting && okay) vr_dubbing_observe(database,"running",NULL,0);
-        if (okay && !stopping && worker != VR_MEDIA_SUBTITLE && !dubbing_skip) {
-            okay = (dubbing ? vr_worker_reconcile_exhausted_youdub :
+        if (okay && !stopping && !dubbing_skip) {
+            okay = (worker == VR_MEDIA_SUBTITLE ? vr_worker_reconcile_exhausted_subtitles :
+                    dubbing ? vr_worker_reconcile_exhausted_youdub :
                     render ? vr_worker_reconcile_exhausted_renders : vr_worker_reconcile_exhausted_downloads)
                 (database, &exhausted, &error);
             /* Maintenance has released its transaction. A canceled statement

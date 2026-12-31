@@ -27,13 +27,16 @@ runuser -u videoroll -- env SUBTITLE_WHISPER_MODEL_DIR=/DATA/videoroll/data/mode
 在测试机准备 Docker、本地 `pgvector/pgvector:pg18` 镜像、可用 GPU 和支持 `flite`、`libx264` 的 FFmpeg。保持 Python 断言启用。以下测试会写入各自的临时库，禁止使用生产库、凭据或存储。
 
 ```sh
+python3 -B backend/c/tests/deploy_reliability_isolated.py "$bin/videoroll-c"
 python3 -B deploy/c/smoke.py "$bin/videoroll-c"
 VIDEOROLL_C_TEST_BINARY="$bin/videoroll-c" \
 VIDEOROLL_C_TEST_OPENVINO_MODEL=/DATA/videoroll/data/models/whisper/whisper-large-v3-int8-ov \
 VIDEOROLL_C_TEST_OPENVINO_DEVICE=GPU.0 python3 backend/c/tests/subtitle_openvino_worker.py
 ```
 
-[冒烟测试](smoke.py)模拟已有状态索引，连续应用两次迁移，验证任务读写、缺表缺列、消费者缺失/存活/退出与离线下载结算。[真实识别测试](../../backend/c/tests/subtitle_openvino_worker.py)检查语音识别、SRT/ASS、检查点及渲染入队。
+[部署回归](../../backend/c/tests/deploy_reliability_isolated.py)需要 `unshare -n` 权限、`ip` 和本机 Docker socket；它用私有 PG18、回环 ASR 替身和五个常驻角色，验证任务控制持锁时 `/health` 可用、断连、队列满、停机，以及字幕末次执行中断后的耗尽收敛。无需 GPU，不替代真实识别。
+
+[冒烟测试](smoke.py)模拟已有状态索引，连续应用两次迁移，验证任务读写、缺表缺列与离线下载结算。它检查配音和发布缺少开关时退出 2，按默认 skip 配置启动五个消费者，确认持续轮询数据库后才检查 `/ready`；逐一停止须退出 0、就绪变为 503，重启并稳定轮询后恢复 200。[真实识别测试](../../backend/c/tests/subtitle_openvino_worker.py)检查语音识别、SRT/ASS、检查点及渲染入队。
 
 核实目标容器、库和应用角色后，在获准盘点的环境定义以下函数。`check` 只读检查 PG 主版本、基线字段、历史及已登记增量的 SHA-384，拒绝未知、失败或被改写的迁移。另按 [Worker 手册](../workers/README.md)审计队列与排序规则。
 

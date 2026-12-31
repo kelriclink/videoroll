@@ -225,6 +225,8 @@ typedef struct {
     vr_http_queue_job *queue_job;
     vr_exec_ticket *ticket;
     struct task_read_job *completed_read;
+    struct task_control_job *completed_control;
+    bool control_pending;
     struct completion_job *completed_worker;
     bool storage_include_capabilities, storage_ttl_changed;
     int64_t storage_ttl_days;
@@ -1133,10 +1135,12 @@ static void release_upload_reservation(vr_http_session *session) {
 }
 
 static void clear_task_read(struct task_read_job *job);
+static void clear_task_control(struct task_control_job *job);
 static void clear_completion(struct completion_job *job);
 static void reset_session(vr_http_session *session) {
     vr_executor_cancel(session->ticket);
     clear_task_read(session->completed_read);
+    clear_task_control(session->completed_control);
     clear_completion(session->completed_worker);
     release_upload_reservation(session);
     vr_dictionary_http_stream_cancel(&session->dictionary_stream);
@@ -1842,74 +1846,106 @@ static int get_task_pipeline(struct lws *wsi, vr_http_session *session,
     return submit_task_read(wsi, session, context, TASK_PIPELINE, id, limit > 100 ? 100 : limit, NULL, NULL);
 }
 
-static int control_task(struct lws *wsi, vr_http_session *session,
-                        const vr_http_context *context, const char *path,
-                        const char *handler) {
+struct task_control_job {
+    /* Only the executor's owner callback may touch the HTTP connection. */
+    struct lws *wsi;
+    vr_http_session *session;
+    vr_db_pool *database;
     char task_id[37];
-    const bool stop = strcmp(handler, "stop_task") == 0;
+    bool stop;
+    size_t matched, changed;
+    int status;
     vr_error error;
-    vr_json_payload payload = {0};
     vr_task_read_status read_status;
-    char invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
-    if (!read_task_uuid_from_path(path, stop ? "/actions/stop" : "/actions/resume",
-                                  task_id, invalid_uuid)) {
-        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
-                                        "text/plain; charset=utf-8", NULL, NULL);
-    }
-    const int status = vr_task_control(context->database, task_id, stop, &error);
-    if (status != HTTP_STATUS_OK) {
-        char detail[384];
-        const char *prefix = status == HTTP_STATUS_BAD_REQUEST ? "invalid input: " :
-                             status == HTTP_STATUS_NOT_FOUND ? "resource not found: " :
-                             status == 409U ? "conflict: " : "";
-        const char *message = status == HTTP_STATUS_INTERNAL_SERVER_ERROR
-            ? "internal server error" : error.message;
-        const int length = snprintf(detail, sizeof(detail), "%s%s", prefix,
-                                    message == NULL ? "internal server error" : message);
-        if (length < 0 || (size_t)length >= sizeof(detail))
-            return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                                  "{\"detail\":\"internal server error\"}");
-        return queue_render_management_detail(wsi, session, (unsigned int)status,
-                                              detail);
-    }
-    read_status = vr_task_get_visible_json(context->database, task_id,
-                                           &payload, &error);
-    return respond_task_read(wsi, session, read_status, &payload);
+    vr_json_payload payload;
+};
+
+static void clear_task_control(struct task_control_job *job) {
+    if (!job) return;
+    vr_json_payload_clear(&job->payload);
+    free(job);
 }
 
-static int control_tasks_bulk(struct lws *wsi, vr_http_session *session,
-                              const vr_http_context *context,
-                              const char *handler) {
-    const bool stop = strcmp(handler, "stop_all_tasks") == 0;
-    size_t matched_count = 0U;
-    size_t changed_count = 0U;
-    vr_error error;
-    const int status = vr_task_control_bulk(context->database, stop,
-                                            &matched_count, &changed_count,
-                                            &error);
+static void *run_task_control(void *arg) {
+    struct task_control_job *job = arg;
+    if (!job->task_id[0]) {
+        job->status = vr_task_control_bulk(job->database, job->stop, &job->matched,
+                                           &job->changed, &job->error);
+    } else {
+        job->status = vr_task_control(job->database, job->task_id, job->stop, &job->error);
+        if (job->status == HTTP_STATUS_OK)
+            job->read_status = vr_task_get_visible_json(job->database, job->task_id,
+                                                        &job->payload, &job->error);
+    }
+    return NULL;
+}
+
+static void finish_task_control(void *arg, bool cancelled) {
+    struct task_control_job *job = arg;
+    if (cancelled) { clear_task_control(job); return; }
+    job->session->ticket = NULL;
+    job->session->control_pending = false;
+    job->session->completed_control = job;
+    lws_set_timer_usecs(job->wsi, 1);
+}
+
+static int respond_task_control(struct lws *wsi, vr_http_session *session,
+                                struct task_control_job *job) {
+    const int status = job->status;
     if (status != HTTP_STATUS_OK) {
         char detail[384];
         const char *prefix = status == HTTP_STATUS_BAD_REQUEST ? "invalid input: " :
                              status == HTTP_STATUS_NOT_FOUND ? "resource not found: " :
                              status == 409U ? "conflict: " : "";
         const char *message = status == HTTP_STATUS_INTERNAL_SERVER_ERROR
-            ? "internal server error" : error.message;
-        const int length = snprintf(detail, sizeof(detail), "%s%s", prefix,
-                                    message == NULL ? "internal server error" : message);
+            ? "internal server error" : job->error.message;
+        const int length = snprintf(detail, sizeof(detail), "%s%s", prefix, message);
         if (length < 0 || (size_t)length >= sizeof(detail))
             return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                                   "{\"detail\":\"internal server error\"}");
         return queue_render_management_detail(wsi, session, (unsigned int)status,
                                               detail);
     }
+    if (job->task_id[0])
+        return respond_task_read(wsi, session, job->read_status, &job->payload);
     char response[128];
     const int length = snprintf(response, sizeof(response),
         "{\"matched_count\":%zu,\"changed_count\":%zu}",
-        matched_count, changed_count);
+        job->matched, job->changed);
     if (length < 0 || (size_t)length >= sizeof(response))
         return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
                               "{\"detail\":\"internal server error\"}");
     return queue_response(wsi, session, HTTP_STATUS_OK, response);
+}
+
+static int submit_task_control(struct lws *wsi, vr_http_session *session,
+                               const vr_http_context *context, const char *path,
+                               const char *handler) {
+    const bool stop = !strcmp(handler, "stop_task") || !strcmp(handler, "stop_all_tasks");
+    char task_id[37] = {0}, invalid_uuid[VR_HTTP_PATH_CAPACITY + 256U];
+    if (path && !read_task_uuid_from_path(path, stop ? "/actions/stop" : "/actions/resume",
+                                          task_id, invalid_uuid)) {
+        return queue_response_with_type(wsi, session, HTTP_STATUS_BAD_REQUEST, invalid_uuid,
+                                        "text/plain; charset=utf-8", NULL, NULL);
+    }
+    struct task_control_job *job = calloc(1, sizeof(*job));
+    if (job) {
+        job->wsi = wsi;
+        job->session = session;
+        job->database = context->database;
+        job->stop = stop;
+        memcpy(job->task_id, task_id, sizeof(task_id));
+        session->ticket = vr_executor_submit(context->executor, VR_EXEC_DB, run_task_control,
+                                             job, finish_task_control);
+    }
+    if (!job || !session->ticket) {
+        free(job);
+        return queue_response(wsi, session, 503U, "{\"detail\":\"task control capacity exhausted\"}");
+    }
+    session->control_pending = true;
+    /* Include queue time. Bulk control can atomically update up to 1000 tasks. */
+    lws_set_timer_usecs(wsi, path ? 5000000U : 30000000U);
+    return 0;
 }
 
 static int create_task(struct lws *wsi, vr_http_session *session,
@@ -8327,12 +8363,12 @@ static int dispatch_request(struct lws *wsi, vr_http_session *session,
     if (strcmp(session->method, "POST") == 0 &&
         (strcmp(route->handler, "stop_task") == 0 ||
          strcmp(route->handler, "resume_stopped_task") == 0)) {
-        return control_task(wsi, session, context, path, route->handler);
+        return submit_task_control(wsi, session, context, path, route->handler);
     }
     if (strcmp(session->method, "POST") == 0 &&
         (strcmp(route->handler, "stop_all_tasks") == 0 ||
          strcmp(route->handler, "resume_all_stopped_tasks") == 0)) {
-        return control_tasks_bulk(wsi, session, context, route->handler);
+        return submit_task_control(wsi, session, context, NULL, route->handler);
     }
     if (strcmp(session->method, "POST") == 0 &&
         strcmp(route->handler, "resume_recent_failed_tasks") == 0) {
@@ -8881,7 +8917,21 @@ static int vr_lws_callback(struct lws *wsi, enum lws_callback_reasons reason,
         if (session->ticket) {
             vr_executor_cancel(session->ticket);
             session->ticket = NULL;
+            if (session->control_pending) {
+                session->control_pending = false;
+                /* Cancellation skips queued work, but a COMMIT may precede
+                 * cancellation of the readback. Never replay the mutation. */
+                return queue_response(wsi, session, 504U,
+                    "{\"detail\":\"task control deadline exceeded; check task state before retrying\"}");
+            }
             return queue_response(wsi, session, 504U, "{\"detail\":\"read deadline exceeded\"}");
+        }
+        if (session->completed_control) {
+            struct task_control_job *job = session->completed_control;
+            session->completed_control = NULL;
+            int rc = respond_task_control(wsi, session, job);
+            clear_task_control(job);
+            return rc;
         }
         if (session->completed_worker) {
             struct completion_job *job = session->completed_worker;
