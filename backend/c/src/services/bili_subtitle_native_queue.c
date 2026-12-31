@@ -25,6 +25,24 @@ static const char recover_sql[]=
     " last_error=CASE WHEN state='submitting' THEN 'subtitle preSave expired; verify before retry' ELSE 'subtitle preparation expired' END"
     " WHERE state IN ('running','submitting') AND lease_until<now() AND EXISTS(SELECT 1 FROM vr2_workflows w"
     " WHERE w.id=s.workflow_id AND w.configuration ? 'bilibili_direct_v1')";
+/* Recover across a crash between confirmed P2 and the next subtitle tick.
+ * Keep P1 ACKs and reacquire both live pins before exposing the new track. */
+static const char reopen_sql[]=
+    "WITH ready AS (SELECT j.id,s.storage_key src,t.storage_key timeline FROM operation_inbox j"
+    " JOIN vr2_workflows w ON w.id=j.workflow_id AND w.configuration ? 'bilibili_direct_v1'"
+    " JOIN vr2_dubbing_runs d ON d.job_id=j.p2_dubbing_job_id AND d.task_id=j.task_id AND d.source_srt_key=j.bili_sync_source_key"
+    " JOIN storage_objects s ON s.storage_key=j.bili_sync_source_key AND s.state='live'"
+    " JOIN storage_objects t ON t.storage_key=regexp_replace(s.storage_key,'/subtitle[.]srt$','/segments.json') AND t.state='live'"
+    " WHERE j.runtime_engine='rust-v2' AND j.stage='publish' AND j.status='succeeded' AND j.p2_state='published'"
+    " AND j.bili_sync_parts=1 AND j.bili_sync_state IN ('submitted','pending','retry') AND s.storage_key<>t.storage_key"
+    " AND j.result_json @> '{\"native_bilibili\":true,\"confirmed\":true,\"parts\":1}'::jsonb"
+    " AND EXISTS(SELECT 1 FROM assets a WHERE a.task_id=j.task_id AND a.kind='segments_json' AND a.storage_key=t.storage_key)"
+    " ORDER BY j.id LIMIT 1 FOR UPDATE OF s,t,j SKIP LOCKED),"
+    " reopened AS (UPDATE operation_inbox j SET bili_sync_parts=2,bili_sync_attempts=0,bili_sync_next_attempt_at=now(),"
+    " bili_sync_state='pending',bili_sync_reference_deadline=now()+interval '7 days',updated_at=now()"
+    " FROM ready r WHERE j.id=r.id RETURNING j.id,r.src,r.timeline)"
+    " INSERT INTO storage_object_refs(storage_key,owner_type,owner_id,role)"
+    " SELECT unnest(ARRAY[src,timeline]),'bilibili_subtitle',id,'native_srt' FROM reopened ON CONFLICT DO NOTHING";
 static const char claim_sql[]=
     "WITH candidate AS (SELECT s.publish_job_id FROM vr2_bilibili_subtitle_syncs s"
     " JOIN vr2_jobs j ON j.id=s.publish_job_id JOIN vr2_workflows w ON w.id=s.workflow_id AND j.workflow_id=w.id"
@@ -63,7 +81,7 @@ bool vr_bili_subtitle_native_tick(vr_db_pool *db,const vr_config *cfg,const atom
     if(cancel&&atomic_load(cancel))return true;
     bool ok=false;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;
     if(!vr_db_transaction_begin(db,&tx,e))goto done;
-    const char *sql[]={"SET LOCAL statement_timeout='5s'","SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",recover_sql,claim_sql};
+    const char *sql[]={"SET LOCAL statement_timeout='5s'","SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))",recover_sql,reopen_sql,claim_sql};
     for(size_t i=0;i<sizeof(sql)/sizeof(*sql);i++){
         vr_db_result_free(r);r=NULL;
         if(!vr_db_transaction_query(tx,sql[i],0,NULL,&r,e))goto done;

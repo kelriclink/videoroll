@@ -234,6 +234,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/bili_subtitle_continuation_draft.c
         src/services/bili_subtitle_wire_adapter_draft.c
         src/services/bili_subtitle_native_queue.c
+        src/services/bili_p2_native_queue.c
+        src/services/bili_p2_worker_draft.c
+        src/services/bili_p2_edit_core.c
         src/services/bilibili_direct_prepare.c
         src/services/bilibili_direct_enqueue.c
         src/services/manual_publish_guard.c

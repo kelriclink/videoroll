@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/bili_p2_admission.h"
 #include "bili_p2_owner.h"
+#include "bili_p2_native_private.h"
 #include "bili_p2_stale.h"
 #include "videoroll/agent_verification.h"
 #include "videoroll/management.h"
@@ -122,6 +123,10 @@ static int dubbing_key(vr_db_transaction *tx,const char *task,const char *dub,bo
     else if(n>1024U||scope(key,n,task)==KEY_INVALID)status=fail(err,409,"conflict: P2 asset does not belong to task");
     else{memcpy(out,key,n);out[n]=0;status=200;}
     vr_db_result_free(r);return status;
+}
+bool vr_bili_p2_current_dubbing(vr_db_transaction *tx,const vr_bili_p2_claim_view *v,vr_error *e){
+    char key[1025];
+    return dubbing_key(tx,v->task,v->dubbing,false,key,e)==200&&!strcmp(key,v->key);
 }
 /* The legacy original-layout branch is the original verify_original_read
  * with pin=true. Native keys never read bytes here; their exact DB ownership

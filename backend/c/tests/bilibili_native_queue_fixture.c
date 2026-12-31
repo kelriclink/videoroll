@@ -51,7 +51,9 @@ int main(int argc,char **argv){
     vr_error error={0};vr_db_pool *db=NULL;bool worked=false;
     assert(vr_db_pool_open(argv[1],1,3,&db,&error));
     vr_config cfg={.native_bilibili_allowed=true,.native_bilibili_subtitles=true,.storage_root=argv[2],.ffprobe_binary="/usr/bin/ffprobe"};
-    bool ok=argc==4?vr_bilibili_native_tick(db,&cfg,NULL,&worked,&error):vr_bili_subtitle_native_tick(db,&cfg,NULL,&worked,&error);
+    assert(argc==4||!strcmp(argv[4],"subtitles")||!strcmp(argv[4],"p2"));
+    bool ok=argc==4?vr_bilibili_native_tick(db,&cfg,NULL,&worked,&error):
+        !strcmp(argv[4],"p2")?vr_bili_p2_native_tick(db,&cfg,NULL,&worked,&error):vr_bili_subtitle_native_tick(db,&cfg,NULL,&worked,&error);
     printf("%d\n",worked);
     if(!ok)fprintf(stderr,"%s\n",error.message);
     vr_db_pool_close(db);return ok?0:1;

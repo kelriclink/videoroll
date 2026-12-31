@@ -362,7 +362,17 @@ static bool actual_cids(vr_bili_subtitle_wire_adapter *a,const vr_bili_subtitle_
     vr_crypto_clear(s,sizeof(*s));if(!credential(a,v,&fresh,s,e))goto done;
     if(!call(OWNER_VIEW,s,query,1,NULL,0,NULL,NULL,cancel,&r,&status,e))goto done;
     doc=read_response(&r,status,&code);ok=doc&&code==0&&cids(v,doc,true,out);
-done:if(s){vr_crypto_clear(s,sizeof(*s));free(s);}yyjson_doc_free(doc);clear(&r.body);return ok;
+done:
+    if(s){vr_crypto_clear(s,sizeof(*s));free(s);}yyjson_doc_free(doc);clear(&r.body);
+    if(ok&&v->expected_parts==2){
+        char cid[32];(void)snprintf(cid,sizeof(cid),"%" PRId64,out[1]);
+        vr_db_result *row=NULL;
+        ok=vr_db_query_params(a->db,"SELECT 1 FROM operation_inbox WHERE id=$1::uuid AND (p2_state IS NULL"
+            " OR (p2_state='published' AND p2_uploaded_cid=$2::bigint))",2,(const char *[]){v->publish_stage,cid},&row,e)
+            &&vr_db_result_rows(row)==1U;
+        vr_db_result_free(row);
+    }
+    return ok;
 }
 
 static bool same_track(const vr_bili_subtitle_track *a,const vr_bili_subtitle_track *b){
