@@ -22,7 +22,10 @@ from uuid import uuid4
 
 
 IMAGE = "pgvector/pgvector:pg18"
-COOKIE = {"Cookie": "videoroll_admin=fixture-not-a-valid-cookie"}
+# cookie_value() extracts the cookie named "videoroll_admin_device"; with that
+# name present the auth path reaches the database (password-hash lookup). With
+# any other name it short-circuits to 401 without touching the database.
+COOKIE = {"Cookie": "videoroll_admin_device=fixture-not-a-valid-cookie"}
 ENDPOINT = "/api/v1/settings/storage"
 
 
@@ -70,6 +73,19 @@ def run(binary, root, container):
                               timeout=10).returncode == 0
 
     wait_for(pg_ready, "PG18 startup")
+
+    def sql(statement):
+        return docker("exec", container, "psql", "-h", "/var/run/postgresql",
+                      "-U", "postgres", "-d", "vr_auth", "-XAt",
+                      "-v", "ON_ERROR_STOP=1", "-c", statement)
+
+    # The cookie auth path reads the admin password hash from app_settings.
+    # Create the minimal schema so the query succeeds (zero rows for an
+    # unconfigured admin -> 401) while the database is up, and fails cleanly
+    # (-> 503) once it is stopped.
+    sql("CREATE TABLE IF NOT EXISTS app_settings "
+        "(key text primary key, value_json jsonb NOT NULL)")
+
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -97,10 +113,6 @@ def run(binary, root, container):
             # Database down: the credential could not be checked. This must be
             # reported as 503, never as a misleading 401.
             docker("stop", "--time", "5", container)
-            time.sleep(6)  # let the container fully stop before probing
-            diag = request(port, ENDPOINT, COOKIE)
-            print(f"DIAGNOSTIC db-down first response: status={diag[0]} body={diag[1]}",
-                  flush=True)
             status, body = wait_for(
                 lambda: (lambda r: r if r[0] == 503 else None)(
                     request(port, ENDPOINT, COOKIE)),
