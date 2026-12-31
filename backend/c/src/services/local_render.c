@@ -196,7 +196,7 @@ bool vr_extract_subtitle_wav(const vr_config *config,int input,int output,
 
 typedef struct {
     const char *encoder,*decode_mode,*pipeline,*fallback,*rate_control,*device,*overlay;
-    bool gpu_requested,gpu_auto,rate_fallback;
+    bool gpu_requested,gpu_auto,rate_fallback,cuda;
     unsigned quantizer;
     uint64_t bitrate;
     double wait,estimate,preflight;
@@ -208,10 +208,10 @@ typedef struct {
 } encode_metrics;
 
 typedef struct {
-    const char *software_encoder,*vaapi_encoder,*preset,*rate;
+    const char *software_encoder,*vaapi_encoder,*nvenc_encoder,*preset,*rate;
     uint64_t bitrate;
     unsigned quantizer;
-    bool av1,explicit_quality,intel;
+    bool av1,explicit_quality,intel,nvenc;
 } encode_profile;
 
 static long numeric_preset(const char *value,long fallback) {
@@ -229,15 +229,16 @@ static bool read_encode_profile(const char *json,vr_json_document **doc,encode_p
     if (!vr_json_parse(json,strlen(json),4U*1024U*1024U,doc,error)) return false;
     if (!vr_json_object_string(*doc,"video_codec",&codec,&n)||strlen(codec)!=n) goto unsupported;
     if (!strcmp(codec,"av1")) {
-        *p=(encode_profile){.software_encoder="libsvtav1",.vaapi_encoder="av1_vaapi",.av1=true};
+        *p=(encode_profile){.software_encoder="libsvtav1",.vaapi_encoder="av1_vaapi",.nvenc_encoder="av1_nvenc",.av1=true};
     } else if (!strcmp(codec,"hevc")||!strcmp(codec,"h265")) {
-        *p=(encode_profile){.software_encoder="libx265",.vaapi_encoder="hevc_vaapi"};
+        *p=(encode_profile){.software_encoder="libx265",.vaapi_encoder="hevc_vaapi",.nvenc_encoder="hevc_nvenc"};
     } else if (!strcmp(codec,"h264")||!strcmp(codec,"avc")) {
-        *p=(encode_profile){.software_encoder="libx264",.vaapi_encoder="h264_vaapi"};
+        *p=(encode_profile){.software_encoder="libx264",.vaapi_encoder="h264_vaapi",.nvenc_encoder="h264_nvenc"};
     } else goto unsupported;
     if (!vr_json_object_string(*doc,"video_preset",&p->preset,&n)||strlen(p->preset)!=n) p->preset=NULL;
     if (!vr_json_object_string(*doc,"rate_control",&p->rate,&n)||strlen(p->rate)!=n) p->rate=NULL;
     (void)vr_json_object_bool(*doc,"use_intel_gpu",&p->intel);
+    (void)vr_json_object_bool(*doc,"use_nvenc",&p->nvenc);
     vr_json_value root=vr_json_root_value(*doc);
     uint64_t quality;
     p->explicit_quality=vr_json_value_u64(*doc,vr_json_object_get_value(*doc,root,"video_crf"),&quality);
@@ -547,46 +548,70 @@ static bool overlay_prepare(const vr_config *config,int sub,const vr_video_probe
     return !guard||guard(context,error);
 }
 
-static bool vaapi_encode(const vr_config *config,int raw,int subtitle,int output,int drm,
+static bool gpu_encode(const vr_config *config,int raw,int subtitle,int output,int drm,
     const vr_video_probe *media,const encode_profile *p,bool ten_bit,bool hw_decode,
     const subtitle_overlay *overlay,bool cached,uint64_t adaptive,
     vr_storage_digest_guard guard,vr_local_render_report report,void *context,encode_metrics *metrics,vr_error *error) {
-    const char *fmt=ten_bit?"p010le":"nv12";
+    /* VAAPI uses the pinned DRM fd; CUDA uses FFmpeg's named device 0. */
+    bool cuda=drm<0;
+    const char *api=cuda?"cuda":"vaapi",*name=cuda?"nv":"va";
+    const char *fmt=ten_bit?"p010le":cuda?"yuv420p":"nv12";
     char filter[320],canvas[104],qp[12],quality[12],rate[24],maxrate[24],buffer[24];
     if (overlay) {
         char main[48];
-        if (hw_decode) snprintf(main,sizeof(main),"scale_vaapi=format=%s",ten_bit?"p010":"nv12");
+        if (hw_decode&&cuda) snprintf(main,sizeof(main),"scale_cuda=format=yuv420p");
+        else if (hw_decode) snprintf(main,sizeof(main),"scale_vaapi=format=%s",ten_bit?"p010":"nv12");
         else snprintf(main,sizeof(main),"format=%s,hwupload",fmt);
         snprintf(canvas,sizeof(canvas),"color=c=black@0.0:s=%ux%u:r=%s,format=yuva420p",
             media->width,overlay->height,media->frame_rate_rational);
-        snprintf(filter,sizeof(filter),"[0:v]%s[main];[1:v]%sformat=bgra,hwupload[sub];"
-            "[main][sub]overlay_vaapi=x=0:y=%u:%s[out]",main,
+        snprintf(filter,sizeof(filter),"[0:v]%s[main];[1:v]%sformat=%s,hwupload[sub];"
+            "[main][sub]%s=x=0:y=%u:%s[out]",main,
             cached?"":overlay->band_fd>=0?"ass=/proc/self/fd/4:alpha=1,":"subtitles=/proc/self/fd/4:alpha=1,",
-            media->height-overlay->height,cached?"shortest=0:repeatlast=1:eof_action=repeat":"shortest=1");
+            cuda?"yuva420p":"bgra",cuda?"overlay_cuda":"overlay_vaapi",media->height-overlay->height,
+            cached?"shortest=0:repeatlast=1:eof_action=repeat":"shortest=1");
     } else if (hw_decode) snprintf(filter,sizeof(filter),
         "scale_vaapi=format=%s,hwdownload,format=%s,subtitles=/proc/self/fd/4,format=%s,hwupload",
         ten_bit?"p010":"nv12",fmt,fmt);
     else snprintf(filter,sizeof(filter),"subtitles=/proc/self/fd/4,format=%s,hwupload",fmt);
+    /* FFmpeg 7 overlay_cuda exposes 32-aligned CUDA pool dimensions to
+     * NVENC. Signal the visible region in the bitstream; resizing the padded
+     * picture instead would shift and distort both video and subtitles. */
+    bool unaligned=cuda&&hw_decode&&(media->width%32U||media->height%32U);
+    char crop[80];
     const char *args[96];
     size_t count=0;
 #define ARG(value) (args[count++]=(value))
     ARG(config->ffmpeg_binary);ARG("-progress");ARG("pipe:1");ARG("-nostats");ARG("-stats_period");ARG("10");
     ARG("-hide_banner");ARG("-nostdin");ARG("-y");ARG("-v");ARG("warning");
-    ARG("-init_hw_device");ARG(VAAPI_DEVICE);ARG("-filter_hw_device");ARG("va");
+    ARG("-init_hw_device");ARG(cuda?"cuda=nv:0":VAAPI_DEVICE);ARG("-filter_hw_device");ARG(name);
     if (hw_decode) {
-        ARG("-hwaccel");ARG("vaapi");ARG("-hwaccel_device");ARG("va");ARG("-hwaccel_output_format");ARG("vaapi");
+        ARG("-hwaccel");ARG(api);ARG("-hwaccel_device");ARG(name);ARG("-hwaccel_output_format");ARG(api);
     }
     ARG("-protocol_whitelist");ARG("file");ARG("-format_whitelist");ARG(INPUT_FORMATS);ARG("-i");ARG("/proc/self/fd/3");
     if (cached) {
         ARG("-protocol_whitelist");ARG("file");ARG("-format_whitelist");ARG("concat,png_pipe");
         ARG("-f");ARG("concat");ARG("-safe");ARG("0");ARG("-i");ARG("/proc/self/fd/7/overlay.ffconcat");
     } else if (overlay) {ARG("-f");ARG("lavfi");ARG("-i");ARG(canvas);}
-    ARG(overlay?"-filter_complex":"-vf");ARG(filter);ARG("-c:v");ARG(p->vaapi_encoder);ARG("-rc_mode");
+    ARG(overlay?"-filter_complex":"-vf");ARG(filter);ARG("-c:v");ARG(cuda?p->nvenc_encoder:p->vaapi_encoder);
     bool cbr=p->bitrate&&p->rate&&!strcmp(p->rate,"cbr");
     bool vbr=p->bitrate&&p->rate&&!strcmp(p->rate,"vbr");
     uint64_t target=cbr||vbr?p->bitrate:adaptive;
     const char *mode=target?(cbr?"CBR":"VBR"):"CQP";
-    ARG(mode);
+    if (cuda) {
+        const char *preset=p->preset;
+        if (!preset||strlen(preset)!=2||preset[0]!='p'||preset[1]<'1'||preset[1]>'7') preset="p5";
+        ARG("-gpu");ARG("0");ARG("-preset");ARG(preset);
+        if (!strcmp(p->nvenc_encoder,"hevc_nvenc")) {
+            ARG("-profile:v");ARG(ten_bit?"main10":"main");ARG("-bf");ARG("0");
+        }
+        if (unaligned&&!p->av1) {
+            snprintf(crop,sizeof(crop),"%s_metadata=crop_right=%u:crop_bottom=%u",
+                !strcmp(p->nvenc_encoder,"hevc_nvenc")?"hevc":"h264",
+                (32U-media->width%32U)%32U,(32U-media->height%32U)%32U);
+            ARG("-bsf:v");ARG(crop);
+        }
+        ARG("-rc");ARG(target?(cbr?"cbr":"vbr"):"constqp");
+    } else {ARG("-rc_mode");ARG(mode);}
     if (target) {
         snprintf(rate,sizeof(rate),"%" PRIu64,target);
         snprintf(maxrate,sizeof(maxrate),"%" PRIu64,target*(cbr?1U:2U));
@@ -594,22 +619,34 @@ static bool vaapi_encode(const vr_config *config,int raw,int subtitle,int output
         ARG("-b:v");ARG(rate);ARG("-maxrate");ARG(maxrate);ARG("-bufsize");ARG(buffer);
     } else {
         snprintf(qp,sizeof(qp),"%u",p->quantizer);
-        ARG(p->av1?"-global_quality":"-qp");ARG(qp);
+        ARG(!cuda&&p->av1?"-global_quality":"-qp");ARG(qp);
     }
     unsigned tune=intel_quality(p->preset);
-    if (tune) {snprintf(quality,sizeof(quality),"%u",tune);ARG("-quality");ARG(quality);}
+    if (!cuda&&tune) {snprintf(quality,sizeof(quality),"%u",tune);ARG("-quality");ARG(quality);}
     ARG("-map");ARG(overlay?"[out]":"0:v:0");ARG("-fps_mode");ARG("passthrough");ARG("-map");ARG("0:a?");ARG("-c:a");ARG("copy");
     ARG("-movflags");ARG("+faststart");ARG("-f");ARG("mp4");ARG("/proc/self/fd/5");ARG(NULL);
 #undef ARG
     vr_local_render_progress progress={.duration=media->duration_seconds,
-        .operation=overlay?"VAAPI subtitle overlay":"VAAPI legacy subtitle render"};
+        .operation=cuda?"NVENC subtitle render":overlay?"VAAPI subtitle overlay":"VAAPI legacy subtitle render"};
     int sub=overlay&&overlay->band_fd>=0?overlay->band_fd:subtitle;
     if (!run_encoder(config->ffmpeg_binary,(char *const *)args,raw,sub,output,drm,cached?overlay->cache_fd:-1,
         &progress,guard,report,context,error)) return false;
-    metrics->encoder=p->vaapi_encoder;
-    metrics->decode_mode=hw_decode?"vaapi":"software-upload";
-    metrics->pipeline=overlay?"vaapi-overlay":"vaapi-legacy";
-    metrics->overlay=cached?"event-vfr":overlay?(overlay->band_fd>=0?"live-band":"live-full-frame"):
+    if (unaligned) {
+        /* Newer FFmpeg versions can have different alignment. Reject an
+         * incorrect crop and retry the original-size software upload. */
+        vr_video_probe actual;
+        if (!vr_probe_video_controlled(config->ffprobe_binary,output,&actual,guard,context,error)) return false;
+        if (actual.width!=media->width||actual.height!=media->height) {
+            vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"CUDA overlay changed visible dimensions");
+            return false;
+        }
+    }
+    metrics->cuda=cuda;
+    metrics->encoder=cuda?p->nvenc_encoder:p->vaapi_encoder;
+    metrics->decode_mode=hw_decode?api:"software-upload";
+    metrics->pipeline=cuda?(overlay?"cuda-overlay":"nvenc-legacy"):overlay?"vaapi-overlay":"vaapi-legacy";
+    if (cuda) metrics->overlay=cached?"event-vfr-cuda":"cpu-libass-nvenc";
+    else metrics->overlay=cached?"event-vfr":overlay?(overlay->band_fd>=0?"live-band":"live-full-frame"):
         "legacy-full-frame-fallback";
     if (overlay) metrics->overlay_height=overlay->height;
     if (cached) {
@@ -660,15 +697,15 @@ static bool try_vaapi(const vr_config *config,int raw,int sub,int output,int drm
     for (;;) {
         if (can_overlay) {
             if (overlay.cached) {
-                if (vaapi_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,&overlay,true,adaptive,
+                if (gpu_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,&overlay,true,adaptive,
                         guard,report,context,metrics,error)) {okay=true;break;}
                 if (!ffmpeg_rejected(error)||!reset_output(output,guard,context,error)) break;
             }
-            if (vaapi_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,&overlay,false,adaptive,
+            if (gpu_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,&overlay,false,adaptive,
                     guard,report,context,metrics,error)) {okay=true;break;}
             if (!ffmpeg_rejected(error)||!reset_output(output,guard,context,error)) break;
         }
-        if (vaapi_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,NULL,false,adaptive,
+        if (gpu_encode(config,raw,sub,output,drm,media,p,ten_bit,hw,NULL,false,adaptive,
                 guard,report,context,metrics,error)) {okay=true;break;}
         if (!ffmpeg_rejected(error)||!vr_local_render_retry(&hw,&adaptive,original)) break;
         if (!reset_output(output,guard,context,error)) break;
@@ -678,6 +715,40 @@ static bool try_vaapi(const vr_config *config,int raw,int sub,int output,int drm
     if (okay&&!metrics->cache_states)
         metrics->subtitle_fallback=!can_overlay?"overlay unavailable":overlay.cached?"event overlay failed":
             overlay.cache_reason?overlay.cache_reason:"subtitle not eligible for event cache";
+    overlay_close(&overlay);
+    return okay;
+}
+
+static bool try_nvenc(const vr_config *config,int raw,int sub,int output,const vr_video_probe *media,
+    const encode_profile *p,vr_storage_digest_guard guard,vr_local_render_report report,void *context,
+    encode_metrics *metrics,vr_error *error) {
+    /* Probe the encoder, not just FFmpeg's build-time encoder list: e.g. Volta
+     * can decode H.264 and encode HEVC but cannot encode AV1. */
+    const char *args[]={config->ffmpeg_binary,"-nostdin","-v","error","-f","lavfi","-i",
+        "color=s=256x256:d=1","-frames:v","1","-c:v",p->nvenc_encoder,"-gpu","0","-f","null","-",NULL};
+    vr_local_render_progress progress={.operation="NVENC codec preflight"};
+    double mark=monotonic();
+    if (!run_encoder(config->ffmpeg_binary,(char *const *)args,-1,-1,-1,-1,-1,&progress,guard,NULL,context,error))
+        return false;
+    metrics->preflight=monotonic()-mark;
+    bool ten_bit=media->bit_depth>8U&&strcmp(p->nvenc_encoder,"h264_nvenc");
+    subtitle_overlay overlay={.band_fd=-1,.cache_fd=-1,.height=media->height};
+    bool okay=false;
+    if (!ten_bit&&media->frame_rate_rational[0]&&media->frame_rate<=240.0&&
+        !(media->width%2U)&&!(media->height%2U)&&media->width<=8192U&&media->height<=8192U) {
+        if (!overlay_prepare(config,sub,media,&overlay,guard,context,error)) goto done;
+        if (overlay.cached) {
+            for (int hw=1;hw>=0;--hw) {
+                if (gpu_encode(config,raw,sub,output,-1,media,p,false,hw!=0,&overlay,true,0,
+                        guard,report,context,metrics,error)) {okay=true;goto done;}
+                if (!ffmpeg_rejected(error)||!reset_output(output,guard,context,error)) goto done;
+            }
+        }
+    }
+    /* Preserve complex ASS and high bit depth using source-frame libass. */
+    okay=gpu_encode(config,raw,sub,output,-1,media,p,ten_bit,false,NULL,false,0,
+        guard,report,context,metrics,error);
+ done:
     overlay_close(&overlay);
     return okay;
 }
@@ -710,33 +781,47 @@ static bool encode(const vr_config *config,const vr_native_stage_lease *lease,co
     struct stat meta;
     bool valid=device&&!strncmp(device,prefix,prefix_len)&&device[prefix_len]&&
         strspn(device+prefix_len,"0123456789")==strlen(device+prefix_len)&&stat(device,&meta)==0&&S_ISCHR(meta.st_mode);
-    metrics->gpu_requested=profile.intel||(metrics->gpu_auto&&valid);
-    if (metrics->gpu_requested) {
-        if (valid) drm=open(device,O_RDWR|O_CLOEXEC|O_NONBLOCK);
+    struct stat nv;
+    bool have_nv=stat("/dev/nvidia0",&nv)==0&&S_ISCHR(nv.st_mode);
+    bool want_nv=profile.nvenc||(metrics->gpu_auto&&have_nv);
+    bool want_va=profile.intel||(metrics->gpu_auto&&valid);
+    metrics->gpu_requested=want_va||want_nv;
+    /* A configured Intel node wins when both backends are enabled.
+     * The second attempt preserves the requested codec (notably AV1). */
+    for (unsigned i=0;i<2;++i) {
+        bool cuda=i==1;
+        if (!(cuda?want_nv:want_va)) continue;
         struct stat opened;
-        if (drm<0||fstat(drm,&opened)<0||!S_ISCHR(opened.st_mode)||opened.st_rdev!=meta.st_rdev) {
-            metrics->fallback="INTEL_GPU_RENDER_DEVICE does not name an accessible DRM render node";
+        if (cuda) {
+            if (!have_nv) {metrics->fallback="NVIDIA GPU unavailable";continue;}
+            opened=nv;
         } else {
-            double pixels=(double)media->width*media->height/(1920.0*1080.0);
-            double fps=media->frame_rate/30.0;
-            metrics->estimate=fmin(86400.0,fmax(1.0,media->duration_seconds/2.5*
-                fmin(16.0,fmax(0.25,pixels))*fmin(4.0,fmax(0.5,fps))*(profile.av1?1.0:0.8)));
-            if (report) {
-                vr_local_render_progress waiting={.duration=media->duration_seconds,.operation="waiting_hardware_render"};
-                report(context,&waiting);
+            if (valid) drm=open(device,O_RDWR|O_CLOEXEC|O_NONBLOCK);
+            if (drm<0||fstat(drm,&opened)<0||!S_ISCHR(opened.st_mode)||opened.st_rdev!=meta.st_rdev) {
+                metrics->fallback="INTEL_GPU_RENDER_DEVICE does not name an accessible DRM render node";
+                continue;
             }
-            double mark=monotonic();
-            lane=vr_render_admit_vaapi(config->storage_root,opened.st_rdev,lease->lease_token,metrics->estimate,
-                render_slots(),guard,context,error);
-            metrics->wait=monotonic()-mark;
-            if (lane<0) goto done;
-            okay=try_vaapi(config,raw,subtitle,output,drm,media,&profile,guard,report,context,metrics,error);
-            close(lane);lane=-1;
-            if (okay) {metrics->device=device;goto done;}
-            if (!ffmpeg_rejected(error)) goto done;
-            metrics->fallback="VAAPI render failed; using software encoder";
-            if (!reset_output(output,guard,context,error)) goto done;
         }
+        double pixels=(double)media->width*media->height/(1920.0*1080.0);
+        double fps=media->frame_rate/30.0;
+        metrics->estimate=fmin(86400.0,fmax(1.0,media->duration_seconds/2.5*
+            fmin(16.0,fmax(0.25,pixels))*fmin(4.0,fmax(0.5,fps))*(profile.av1?1.0:0.8)));
+        if (report) {
+            vr_local_render_progress waiting={.duration=media->duration_seconds,.operation="waiting_hardware_render"};
+            report(context,&waiting);
+        }
+        double mark=monotonic();
+        lane=vr_render_admit_vaapi(config->storage_root,opened.st_rdev,lease->lease_token,metrics->estimate,
+            render_slots(),guard,context,error);
+        metrics->wait+=monotonic()-mark;
+        if (lane<0) goto done;
+        okay=cuda?try_nvenc(config,raw,subtitle,output,media,&profile,guard,report,context,metrics,error):
+            try_vaapi(config,raw,subtitle,output,drm,media,&profile,guard,report,context,metrics,error);
+        close(lane);lane=-1;
+        if (okay) {metrics->device=cuda?"cuda:0":device;metrics->fallback=NULL;goto done;}
+        if (!ffmpeg_rejected(error)||!reset_output(output,guard,context,error)) goto done;
+        metrics->rate_fallback=false;
+        metrics->fallback=cuda?"NVENC render failed; using software encoder":"VAAPI render failed; using software encoder";
     }
     okay=software_encode(config,raw,subtitle,output,false,media->duration_seconds,
         &profile,guard,report,context,metrics,error);
@@ -836,11 +921,12 @@ bool vr_local_render_run(const vr_config *config,const vr_native_stage_lease *le
             if (metrics.bitrate) snprintf(target,sizeof(target),"%" PRIu64,metrics.bitrate);
             else snprintf(qp,sizeof(qp),"%u",metrics.quantizer);
             snprintf(timing+used,sizeof(timing)-used,
-                ",\"gpu_device\":\"%s\",\"hardware_queue_policy\":\"bounded_cost_with_aging\","
-                "\"estimated_render_seconds\":%.6f,\"vaapi_preflight_seconds\":%.6f,"
+                ",\"gpu_device\":\"%s\",\"backend\":\"%s\",\"device_id\":\"%s\",\"hardware_queue_policy\":\"bounded_cost_with_aging\","
+                "\"estimated_render_seconds\":%.6f,\"%s_preflight_seconds\":%.6f,"
                 "\"source_bit_depth\":%u,\"output_bit_depth\":%u,\"video_rate_control\":\"%s\","
                 "\"target_video_bitrate\":%s,\"video_quantizer\":%s%s",
-                metrics.device,metrics.estimate,metrics.preflight,source_bit_depth,media.bit_depth,
+                metrics.device,metrics.cuda?"nvidia":"vaapi",metrics.device,metrics.estimate,
+                metrics.cuda?"nvenc":"vaapi",metrics.preflight,source_bit_depth,media.bit_depth,
                 metrics.rate_control,target,qp,metrics.rate_fallback?",\"rate_control_fallback\":\"VBR failed; original CQP\"":"");
         }
         used=strlen(timing);

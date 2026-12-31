@@ -10,7 +10,7 @@ typedef enum { BOOL_FIELD,STRING_FIELD,OPTION_STRING,U8_FIELD,U32_FIELD } field_
 static const struct {const char *key;field_kind kind;} fields[]={
     {"burn_in",BOOL_FIELD},{"soft_sub",BOOL_FIELD},{"video_codec",STRING_FIELD},
     {"use_intel_gpu",BOOL_FIELD},{"video_crf",U8_FIELD},{"video_preset",OPTION_STRING},
-    {"rate_control",OPTION_STRING},{"bitrate_kbps",U32_FIELD},{"ass_style",STRING_FIELD}
+    {"use_nvenc",BOOL_FIELD},{"rate_control",OPTION_STRING},{"bitrate_kbps",U32_FIELD},{"ass_style",STRING_FIELD}
 };
 static const char defaults[]="{\"burn_in\":true,\"soft_sub\":false,\"video_codec\":\"h264\","
     "\"use_intel_gpu\":false,\"video_crf\":null,\"video_preset\":null,\"rate_control\":null,"

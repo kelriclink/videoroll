@@ -429,6 +429,37 @@ def ass_cache(root, env, device):
                     fail, i, expected, actual)
     print("PASS VAAPI production ASS cache deduplication, subtitle timing and positions, copied audio, live and legacy fallbacks")
 
+    if os.environ.get("VIDEOROLL_C_TEST_NVENC") != "1":
+        return
+    for codec, profile, auto, node, encoder in (
+        ("h264", {"use_nvenc": True}, False, device, "h264_nvenc"),
+        ("hevc", {"use_nvenc": True}, False, device, "hevc_nvenc"),
+        ("h264", {}, True, "/dev/dri/renderD999999", "h264_nvenc"),
+        ("h264", {}, True, device, "h264_vaapi"),
+        ("av1", {"use_nvenc": True, "use_intel_gpu": True}, False, device, "av1_vaapi"),
+    ):
+        x = seed(root, env, raw, {"render": {"video_codec": codec, **profile}})
+        c_tick(dict(env, INTEL_GPU_RENDER_DEVICE=node, VIDEOROLL_V2_RENDER_GPU_AUTO=str(auto)), x)
+        result, out = receipt(x, "dubbing")
+        m = result["render_metrics"]
+        print("GPU", encoder, m, flush=True)
+        assert m["encoder"] == encoder and m["gpu_auto_enabled"] == auto, m
+        nv = encoder.endswith("_nvenc")
+        assert m["gpu_device"] == ("cuda:0" if nv else node), m
+        assert m["decode_mode"] == ("cuda" if nv else "vaapi"), m
+        assert m["pipeline"] == ("cuda-overlay" if nv else "vaapi-overlay"), m
+        assert m["subtitle_overlay_mode"] == ("event-vfr-cuda" if nv else "event-vfr"), m
+        assert m["subtitle_overlay_height"] == 150 and m["subtitle_event_cache_states"] == 5, m
+        assert m["subtitle_event_cache_unique_textures"] == 3 and m["subtitle_event_cache_bytes"] > 0, m
+        probe, frames, audio = media(out)
+        assert probe["streams"][0]["codec_name"] == codec and audio == source[2]
+        assert timing(frames) == timing(source[1]), (encoder, probe)
+        for i, (expected, actual) in enumerate(zip(reference, bright_boxes(out))):
+            assert bool(actual) == bool(expected), (encoder, i, expected, actual)
+            if expected:
+                assert max(abs(a - b) for a, b in zip(actual, expected)) <= 1, (encoder, i, expected, actual)
+    print("PASS CUDA event cache, H.264/HEVC NVENC, Intel/CUDA selection and AV1 priority")
+
 
 def run(root, db):
     env = f.env_for(root, db)
