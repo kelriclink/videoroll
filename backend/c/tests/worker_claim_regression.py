@@ -82,6 +82,25 @@ def check_queue(root, port, worker):
     print('PASS claim: missing file, invalid spec and digest mismatch yield to healthy work')
 
 
+def check_transient(root, port, worker):
+    failed, video = seed(root, 130)
+    (root/'eio').symlink_to(video)
+    try:
+        claim(port, worker, 500)
+        good, _ = seed(root, 120)
+        assert claim(port, worker)['execution']['id'] == good
+        assert f.sql(f"SELECT attempt FROM vr2_render_executions WHERE id='{failed}'") == '0'
+        f.sql(f"UPDATE vr2_render_executions SET state='completed', lease_until=NULL WHERE id='{good}'")
+    finally:
+        (root/'eio').unlink()
+    with ThreadPoolExecutor(6) as pool:
+        calls = [pool.submit(claim, port, worker) for _ in range(6)]
+        winners = [answer['id'] for call in calls if (answer := call.result()['execution'])]
+    assert winners == [failed], winners
+    f.sql(f"UPDATE vr2_render_executions SET state='completed', lease_until=NULL WHERE id='{failed}'")
+    print('PASS claim: EIO skipped without charge, exactly one winner after recovery')
+
+
 def slow_read(root):
     # Synchronize with the actual storage read. No time-based assumptions
     # about how quickly the worker enters the hash or finishes it.
@@ -89,6 +108,7 @@ def slow_read(root):
     source.write_text(r'''
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -96,6 +116,11 @@ def slow_read(root):
 ssize_t pread(int fd, void *buf, size_t size, off_t offset) {
     ssize_t (*next)(int,void*,size_t,off_t) = dlsym(RTLD_NEXT, "pread");
     struct stat st, target;
+    if (!offset && !fstat(fd, &st) && !stat(getenv("FAIL_TARGET"), &target) &&
+        st.st_ino == target.st_ino && st.st_dev == target.st_dev) {
+        errno = EIO;
+        return -1;
+    }
     if (!offset && !fstat(fd, &st) && !stat(getenv("SLOW_TARGET"), &target) &&
         st.st_ino == target.st_ino && st.st_dev == target.st_dev) {
         close(open(getenv("SLOW_ENTERED"), O_CREAT|O_WRONLY, 0600));
@@ -106,7 +131,8 @@ ssize_t pread(int fd, void *buf, size_t size, off_t offset) {
 ''')
     so = root / 'slow.so'
     subprocess.run(['cc', '-shared', '-fPIC', source, '-ldl', '-o', so], check=True)
-    return {'LD_PRELOAD': str(so), 'SLOW_TARGET': str(root/'target'), 'SLOW_ENTERED': str(root/'entered')}
+    return {'LD_PRELOAD': str(so), 'SLOW_TARGET': str(root/'target'), 'SLOW_ENTERED': str(root/'entered'),
+            'FAIL_TARGET': str(root/'eio')}
 
 
 def check_slow(root, port, worker):
@@ -149,6 +175,7 @@ def run(root):
         worker = enroll(port, 1)
         check_errors(port, worker)
         check_queue(root, port, worker)
+        check_transient(root, port, worker)
         check_slow(root, port, worker)
     finally:
         f.stop(api)
@@ -161,4 +188,4 @@ if __name__ == '__main__':
             run(Path(tmp))
         finally:
             if f.created:
-                f.sh('docker', 'rm', '-f', f.CONTAINER)
+                f.sh('docker', 'rm', '-f', '-v', f.CONTAINER)
