@@ -443,6 +443,16 @@ static void stop_maintenance(int signal_number) {
     maintenance_stopping = 1;
 }
 
+static bool quarantine_expired_publish(vr_db_pool *database, unsigned long *changed, vr_error *error) {
+    unsigned long deferred = 0UL;
+    bool okay = vr_worker_quarantine_publish_scoped(database, changed, &deferred, error);
+    if (deferred) {
+        (void)fprintf(stderr, "publish quarantine deferred: %lu; verify original receipts and batches before retry\n",
+                      deferred);
+    }
+    return okay;
+}
+
 /* Preserve the Rust order and try independent stages even if one fails. */
 static int run_maintenance_stages(vr_db_pool *database, bool resident) {
     static const struct {
@@ -451,6 +461,7 @@ static int run_maintenance_stages(vr_db_pool *database, bool resident) {
     } stages[] = {
         {"expired subtitle requeue", vr_worker_requeue_expired_subtitles},
         {"paused media reclaim", vr_worker_reclaim_paused_media},
+        {"expired publish quarantine", quarantine_expired_publish},
         {"exhausted job reconcile", vr_worker_reconcile_exhausted},
         {"translation trace reap", vr_worker_reap_translation_traces}
     };

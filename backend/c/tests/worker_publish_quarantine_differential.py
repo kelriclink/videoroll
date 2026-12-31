@@ -27,6 +27,7 @@ def entry(*,mapping=None,response=None,receipt_state="submitting",inbox_owner="r
                 until=EXPIRED,attempts=1,task_state="publishing")
     kwargs.update(opts)
     t,w,j=seed(**kwargs)
+    sql(f"UPDATE operation_inbox SET operation_key='vr2:{w}:publish:1',lease_owner='c-bilibili-v1' WHERE id='{j}'")
     p=None;b=None
     if mapping:
         p=str(uuid4())
@@ -37,9 +38,9 @@ def entry(*,mapping=None,response=None,receipt_state="submitting",inbox_owner="r
             sql(f"INSERT INTO publish_batches(id,task_id,state,expected_targets) VALUES('{b}','{t}','active','[{{\"platform\":\"bilibili\"}}]')")
         response_sql="NULL" if response is None else lit(json.dumps(response))+"::jsonb"
         sql(f"INSERT INTO publish_jobs(id,task_id,batch_id,platform,state,meta_json,response_json,upload_active,"
-            f" upload_progress,lease_owner,lease_until,heartbeat_at,finished_at) VALUES('{p}','{t}',"
+            f" upload_progress,lease_owner,lease_until,heartbeat_at,operation_key) VALUES('{p}','{t}',"
             f"{lit(b) if b else 'NULL'},{lit(platform)},{lit(receipt_state)},'{{\"snapshot\":true}}',{response_sql},true,"
-            f"77,'rust-v2',{LIVE},now(),{EXPIRED})")
+            f"77,'rust-v2',{LIVE},now(),'publish-job:{p}')")
         sql(f"INSERT INTO operation_inbox(id,operation_key,runtime_engine,status,lease_owner,lease_until,result_json)"
             f" VALUES(gen_random_uuid(),'publish-job:{p}','python','processing',{lit(inbox_owner)},{LIVE},'{{\"previous\":1}}')")
     return t,w,j,p,b
@@ -75,7 +76,7 @@ def snapshot(e):
         'job',(SELECT jsonb_build_array(state,attempts,lease_token IS NOT NULL,lease_until,
                     last_error,finished_at IS NOT NULL) FROM vr2_jobs WHERE id='{j}'),
         'receipt',(SELECT jsonb_build_array(state,response_json,upload_active,upload_progress,
-                    lease_owner,lease_until,heartbeat_at IS NOT NULL,finished_at,meta_json,external_id,external_url)
+                    lease_owner,lease_until,heartbeat_at IS NOT NULL,finished_at IS NOT NULL,meta_json,external_id,external_url)
                     FROM publish_jobs WHERE id={lit(p) if p else 'NULL'}::uuid),
         'inbox',(SELECT jsonb_build_array(status,result_json,lease_owner,lease_until,completed_at IS NOT NULL)
                     FROM operation_inbox WHERE operation_key='publish-job:{p}'),
@@ -100,7 +101,7 @@ def verify(cases,initial):
                 receipt=old["receipt"].copy();response=receipt[1]
                 receipt[0]="unknown";receipt[1]=DETAILS if response is None else {
                     **(response if isinstance(response,dict) else {}),"previous_response":response,**DETAILS}
-                receipt[2]=False;receipt[4]=receipt[5]=None;receipt[6]=True
+                receipt[2]=False;receipt[4]=receipt[5]=None;receipt[6]=receipt[7]=True
                 assert now["receipt"]==receipt,(k,now,old)
                 inbox=old["inbox"].copy()
                 if inbox[2]=="rust-v2":
@@ -148,18 +149,25 @@ def main():
         assert (root/".asr-broker-v1").is_file()
         rust_result=verify(rust,initial)
         c=fixture();initial_c={k:snapshot(v[0]) for k,v in c.items()}
+        # Production C must not adopt foreign/paused workflows or mutate an
+        # ambiguous reservation. Rust historically quarantines these too.
+        deferred={"different-inbox-owner","already-published","different-platform"}
+        guarded=deferred|{"paused","python-task-owner"}
+        for key in guarded:
+            c[key]=(c[key][0],False)
         with ThreadPoolExecutor(max_workers=4) as pool:
             counts=list(pool.map(lambda _:run_c(db),range(4)))
-        assert sum(x[0] for x in counts)==n and sum(x[1] for x in counts)==0,counts
-        assert run_c(db)==(0,0)
-        assert verify(c,initial_c)==rust_result
+        assert sum(x[0] for x in counts)==n-len(guarded) and all(x[1]==len(deferred) for x in counts),counts
+        assert run_c(db)==(0,len(deferred))
+        c_result=verify(c,initial_c)
+        assert all(c_result[k]==rust_result[k] for k in c if k not in guarded)
         print("PASS actual scoped Rust/C standalone quarantine, previous receipts and Python inbox, concurrent idempotence",flush=True)
         # Deliberately unsupported batch: full candidate rollback, even
         # when linked original receipt is already published.
         for state in ("submitting","published"):
             q=entry(mapping="direct",batch=True,receipt_state=state,response={"retain":True})
             before=snapshot(q)
-            assert run_c(db)==(0,1 if state=="submitting" else 2)
+            assert run_c(db)==(0,len(deferred)+(1 if state=="submitting" else 2))
             assert snapshot(q)==before
         # Trigger fails final audit insert: rollback task, workflow, Job,
         # original publish receipt and Python operation atomically.
@@ -172,7 +180,7 @@ def main():
         assert subprocess.run([str(BINARY),MODE,db],capture_output=True,timeout=40).returncode==1
         assert snapshot(q)==before
         sql("DROP TRIGGER fail_quarantine_event ON workflow_events; DROP FUNCTION fail_quarantine_event()")
-        assert run_c(db)==(1,2)
+        assert run_c(db)==(1,len(deferred)+2)
         assert snapshot(q)["job"][0]=="unknown"
         assert sql("SELECT count(*) FROM assets")=="0"
         assert sql("SELECT count(*) FROM workflow_events WHERE kind='job.claimed'")=="0"

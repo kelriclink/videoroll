@@ -98,7 +98,8 @@ def main():
         rust_result=verify(rust,prev)
         c=fixture();prev={k:state(v[1]) for k,v in c.items()}
         result=counts(run_c(env))
-        assert result=={"expired subtitle requeue":1,"paused media reclaim":1,"exhausted job reconcile":1,"translation trace reap":wanted},result
+        assert result=={"expired subtitle requeue":1,"paused media reclaim":1,"expired publish quarantine":0,
+                        "exhausted job reconcile":1,"translation trace reap":wanted},result
         assert verify(c,prev)==rust_result
         assert all(v==0 for v in counts(run_c(env)).values())
         print("PASS actual guarded Rust worker vs C explicit maintenance tick, exact trace/history, lease requeue/reclaim/exhaustion, idempotence",flush=True)

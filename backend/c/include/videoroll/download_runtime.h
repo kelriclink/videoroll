@@ -129,7 +129,7 @@ bool vr_worker_recover_after_reboot(vr_db_pool *database,unsigned long *changed,
 bool vr_worker_reap_translation_traces(vr_db_pool *database,unsigned long *changed,vr_error *error);
 bool vr_worker_requeue_expired_subtitles(vr_db_pool *database,unsigned long *changed,vr_error *error);
 bool vr_worker_reclaim_paused_media(vr_db_pool *database,unsigned long *changed,vr_error *error);
-/* No batch reconciliation: eligible batch-linked receipts roll back and count deferred. */
+/* Quarantine expired C claims; only exact native direct batches may settle. */
 bool vr_worker_quarantine_publish_scoped(vr_db_pool *database,unsigned long *changed,
                                          unsigned long *deferred,vr_error *error);
 /* Read the original durable global queue pause gate. */

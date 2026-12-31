@@ -2,6 +2,8 @@
 
 #include "videoroll/render_management.h"
 #include "videoroll/bilibili_worker_observed_draft.h"
+#include "bilibili_native_authority.h"
+#include "publish_batch_reconcile_internal.h"
 #include "render_receipt.h"
 
 #include "videoroll/download_runtime.h"
@@ -1234,98 +1236,121 @@ bool vr_worker_reclaim_paused_media(vr_db_pool *database,unsigned long *changed,
     return worker_requeue_lease(database,query,changed,error);
 }
 
-/* Scoped irreversible-stage quarantine. A batch-linked changed receipt
- * requires the original batch reconciler/outbox/parent transition, not yet
- * available here. Roll back the WHOLE candidate and report deferred. */
+/* The physical owner is not exposed by vr2_jobs. Never adopt another
+ * executor's lease or a native-batch waiter (owned by batch recovery). */
+#define EXPIRED_C_PUBLISH \
+    " FROM operation_inbox j JOIN vr2_workflows w ON w.id=j.workflow_id" \
+    " AND w.task_id=j.task_id AND w.generation=j.generation JOIN tasks t ON t.id=j.task_id" \
+    " WHERE j.runtime_engine='rust-v2' AND j.stage='publish' AND j.lease_owner='" VR_BILI_NATIVE_OWNER "'" \
+    " AND j.operation_key='vr2:'||w.id::text||':publish:'||w.generation::text" \
+    " AND j.attempt_count=1 AND j.max_attempts=1 AND t.runtime_owner='rust' AND t.status='publishing'" \
+    " AND t.stopped_status IS NULL AND w.state='running' AND w.current_stage='publish'" \
+    " AND NOT EXISTS(SELECT FROM vr2_workflows newer WHERE newer.task_id=t.id AND newer.generation>w.generation)" \
+    " AND COALESCE(j.external_ticket,'') NOT LIKE 'native-batch:%'" \
+    " AND ((j.status='running' AND j.lease_token IS NOT NULL AND isfinite(j.lease_until) AND j.lease_until<=now())" \
+    " OR (j.status='awaiting' AND j.lease_token IS NULL AND j.lease_until IS NULL" \
+    " AND j.updated_at<now()-interval '48 hours'))"
+
+/* The original receipt and its Python inbox have 48h reservation leases,
+ * not the stage's 4h05m execution lease. Check their identities, not expiry.
+ * Compare text so a malformed mapping cannot poison the entire scan. */
+#define PUBLISH_ORIGINAL \
+    " SELECT p.id FROM publish_jobs p JOIN operation_inbox i ON i.operation_key=p.operation_key" \
+    " WHERE p.task_id=t.id AND p.id::text=COALESCE(w.configuration#>>'{bilibili_direct_v1,publish_job_id}'," \
+    " w.configuration->>'bilibili_auto_job_id') AND p.operation_key='publish-job:'||p.id::text" \
+    " AND NOT (w.configuration ?& ARRAY['bilibili_direct_v1','bilibili_auto_job_id'])" \
+    " AND p.account_id IS NOT DISTINCT FROM p.bili_account_id" \
+    " AND p.account_id::text IS NOT DISTINCT FROM (w.configuration#>>'{bilibili_direct_v1,account_id}')" \
+    " AND p.platform='bilibili' AND p.state='submitting' AND p.lease_owner='rust-v2'" \
+    " AND p.finished_at IS NULL AND i.runtime_engine='python' AND i.status='processing'" \
+    " AND (i.task_id IS NULL OR i.task_id=t.id) AND i.workflow_id IS NULL" \
+    " AND i.lease_owner='rust-v2' AND i.lease_token IS NULL AND i.completed_at IS NULL AND " VR_BILI_DIRECT_SCOPE
+
+#define PUBLISH_UNMAPPED \
+    " (NOT (w.configuration ?| ARRAY['bilibili_direct_v1','bilibili_auto_job_id'])" \
+    " AND t.active_publish_batch_id IS NULL AND NOT EXISTS(SELECT FROM publish_jobs p WHERE p.task_id=t.id))"
+
 static bool worker_quarantine_publish_one(vr_db_pool *database,const char *id,
-    const char *task,const char *flow,bool *changed,bool *deferred,vr_error *error) {
+    const char *task,const char *flow,const char *lease,const char *batch,const char *receipt,
+    bool *changed,vr_error *error) {
     static const char details[] =
         "{\"recovery\":\"unknown\",\"error\":\"native publish lease expired; confirm external Bilibili archive manually\","
         "\"native_bilibili\":true,\"confirmed\":false,\"verify_platform_before_retry\":true}";
     vr_db_transaction *tx=NULL;
     vr_db_result *row=NULL;
-    char receipt[37];
-    bool okay=false,is_null=false;
-    *changed=false;*deferred=false;
-    if (!vr_db_transaction_begin(database,&tx,error)) goto done;
-    if (!vr_db_transaction_query(tx,"SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE",
-        1,(const char *const[]){task},&row,error)) goto done;
-    if (vr_db_result_rows(row)!=1U) goto missing;
+    bool okay=false;
+    *changed=false;
+    /* Match the native publisher's lock order. The scan is only a hint;
+     * recheck the current binding, original lease and expiry under lock. */
+    if (!vr_db_transaction_begin(database,&tx,error) || !worker_exhausted_limits(tx,error)) goto done;
+    if (!vr_db_transaction_query(tx,"SELECT id FROM tasks WHERE id=$1::uuid"
+        " AND active_publish_batch_id IS NOT DISTINCT FROM $2::uuid FOR UPDATE SKIP LOCKED",
+        2,(const char *const[]){task,batch},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {okay=true;goto done;}
     vr_db_result_free(row);row=NULL;
-    if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_workflows WHERE id=$1::uuid FOR UPDATE",
-        1,(const char *const[]){flow},&row,error)) goto done;
-    if (vr_db_result_rows(row)!=1U) goto missing;
-    vr_db_result_free(row);row=NULL;
-    if (!vr_db_transaction_query(tx,
-        "UPDATE vr2_jobs SET state='unknown',lease_token=NULL,lease_until=NULL,"
-        " last_error='publish ownership expired; external outcome must be verified',updated_at=now()"
-        " WHERE id=$1::uuid AND stage='publish' AND ((state='running' AND lease_until<now())"
-        " OR (state='awaiting' AND COALESCE(external_ticket,'') NOT LIKE 'native-batch:%'"
-        " AND updated_at<now()-interval '48 hours')) RETURNING id",
-        1,(const char *const[]){id},&row,error)) goto done;
-    if (vr_db_result_rows(row)==0U) {okay=true;goto done;}
-    vr_db_result_free(row);row=NULL;
-    /* Exact optional UUID cast (including precedence and malformed ID
-     * error). Fence the original mapped receipt after the Job. Defer any
-     * batch link, even a receipt that currently needs no update. */
-    if (!vr_db_transaction_query(tx,
-        "SELECT batch_id::text FROM publish_jobs"
-        " WHERE id=(SELECT COALESCE(configuration->'bilibili_direct_v1'->>'publish_job_id',"
-        " configuration->>'bilibili_auto_job_id')::uuid FROM vr2_workflows WHERE id=$1::uuid)"
-        " AND platform::text='bilibili' AND task_id=(SELECT task_id FROM vr2_workflows WHERE id=$1::uuid)"
-        " FOR UPDATE",1,(const char *const[]){flow},&row,error)) goto done;
-    if (vr_db_result_rows(row)>0U && !vr_db_result_is_null(row,0U,0U)) {
-        *deferred=true;okay=true;goto done;
-    }
-    vr_db_result_free(row);row=NULL;
-    if (!vr_db_transaction_query(tx,
-        "UPDATE publish_jobs SET state='unknown',upload_active=false,lease_owner=NULL,lease_until=NULL,"
-        " heartbeat_at=now(),finished_at=COALESCE(finished_at,now()),"
-        " response_json=CASE WHEN response_json IS NULL THEN $2::jsonb"
-        " WHEN jsonb_typeof(response_json)='object' THEN response_json||jsonb_build_object('previous_response',response_json)||$2::jsonb"
-        " ELSE jsonb_build_object('previous_response',response_json)||$2::jsonb END,updated_at=now()"
-        " WHERE id=(SELECT COALESCE(configuration->'bilibili_direct_v1'->>'publish_job_id',"
-        " configuration->>'bilibili_auto_job_id')::uuid FROM vr2_workflows WHERE id=$1::uuid)"
-        " AND state='submitting' AND platform::text='bilibili'"
-        " AND task_id=(SELECT task_id FROM vr2_workflows WHERE id=$1::uuid)"
-        " RETURNING id::text,batch_id::text",
-        2,(const char *const[]){flow,details},&row,error)) goto done;
-    if (vr_db_result_rows(row)>0U) {
-        if (vr_db_result_rows(row)!=1U ||
-            !failure_cell_copy(row,0U,0U,receipt,sizeof(receipt),false,&is_null)) goto missing;
-        if (!vr_db_result_is_null(row,0U,1U)) {
-            /* No durable Job/receipt/batch/event changes at all. */
-            *deferred=true;okay=true;goto done;
-        }
+    if (batch) {
+        if (!vr_db_transaction_query(tx,"SELECT id FROM publish_batches WHERE id=$1::uuid"
+            " AND task_id=$2::uuid AND state='active' FOR UPDATE SKIP LOCKED",
+            2,(const char *const[]){batch,task},&row,error)) goto done;
+        if (!vr_db_result_rows(row)) {okay=true;goto done;}
         vr_db_result_free(row);row=NULL;
+    }
+    if (!vr_db_transaction_query(tx,"SELECT id FROM vr2_workflows WHERE id=$1::uuid AND task_id=$2::uuid"
+        " FOR UPDATE SKIP LOCKED",2,(const char *const[]){flow,task},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {okay=true;goto done;}
+    vr_db_result_free(row);row=NULL;
+    if (!vr_db_transaction_query(tx,"SELECT j.id" EXPIRED_C_PUBLISH
+        " AND j.id=$1::uuid AND j.task_id=$2::uuid AND j.workflow_id=$3::uuid"
+        " AND j.lease_token IS NOT DISTINCT FROM $4::uuid AND ($5::uuid IS NOT NULL OR " PUBLISH_UNMAPPED ")"
+        " FOR UPDATE OF j SKIP LOCKED",5,(const char *const[]){id,task,flow,lease,receipt},&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {okay=true;goto done;}
+    vr_db_result_free(row);row=NULL;
+    if (receipt) {
+        if (!vr_db_transaction_query(tx,
+            "SELECT w.id FROM vr2_workflows w JOIN tasks t ON t.id=w.task_id WHERE w.id=$1::uuid"
+            " AND EXISTS(" PUBLISH_ORIGINAL " AND p.id=$2::uuid FOR UPDATE OF p,i SKIP LOCKED)",
+            2,(const char *const[]){flow,receipt},&row,error)) goto done;
+        if (!vr_db_result_rows(row)) {okay=true;goto done;}
+        vr_db_result_free(row);row=NULL;
+    }
+    if (!download_settlement_command(tx,
+        "UPDATE operation_inbox SET status='unknown',lease_owner=NULL,lease_token=NULL,lease_until=NULL,"
+        " last_error='publish ownership expired; external outcome must be verified',updated_at=now()"
+        " WHERE id=$1::uuid",1,(const char *const[]){id},true,error)) goto done;
+    if (receipt) {
         if (!download_settlement_command(tx,
+            "UPDATE publish_jobs SET state='unknown',upload_active=false,lease_owner=NULL,lease_until=NULL,"
+            " heartbeat_at=now(),finished_at=COALESCE(finished_at,now()),"
+            " response_json=CASE WHEN response_json IS NULL THEN $2::jsonb"
+            " WHEN jsonb_typeof(response_json)='object' THEN response_json||jsonb_build_object('previous_response',response_json)||$2::jsonb"
+            " ELSE jsonb_build_object('previous_response',response_json)||$2::jsonb END,updated_at=now()"
+            " WHERE id=$1::uuid AND state='submitting'",
+            2,(const char *const[]){receipt,details},true,error) ||
+            !download_settlement_command(tx,
             "UPDATE operation_inbox SET status='completed',"
             " result_json=CASE WHEN result_json IS NULL THEN $2::jsonb"
             " ELSE jsonb_build_object('previous_result',result_json)||$2::jsonb END,"
             " completed_at=now(),lease_owner=NULL,lease_until=NULL,updated_at=now()"
             " WHERE operation_key='publish-job:'||$1 AND runtime_engine='python'"
             " AND status='processing' AND lease_owner='rust-v2'",
-            2,(const char *const[]){receipt,details},false,error) ||
+            2,(const char *const[]){receipt,details},true,error) ||
+            (batch && !vr_publish_batch_reconcile_native(tx,task,batch,error)) ||
             !download_settlement_command(tx,
             "UPDATE tasks SET status='failed'::task_status,error_code='PUBLISH_OUTCOME_UNKNOWN',"
             " error_message='Bilibili outcome uncertain: verify the archive on the platform before retry',updated_at=now()"
-            " WHERE id=(SELECT task_id FROM publish_jobs WHERE id=$1::uuid)"
-            " AND runtime_owner='rust' AND status='publishing'::task_status",
-            1,(const char *const[]){receipt},false,error)) goto done;
-    } else {vr_db_result_free(row);row=NULL;}
+            " WHERE id=$1::uuid AND runtime_owner='rust' AND status=$2::task_status",
+            2,(const char *const[]){task,batch?"failed":"publishing"},true,error)) goto done;
+    }
     if (!download_settlement_command(tx,
         "UPDATE vr2_workflows SET state='unknown',last_error='publish outcome unconfirmed',updated_at=now()"
         " WHERE id=$1::uuid AND state='running'",
-        1,(const char *const[]){flow},false,error) ||
+        1,(const char *const[]){flow},true,error) ||
         !download_settlement_command(tx,
         "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
         " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'publish.unknown',jsonb_build_object('reason','lease_expired'))",
         2,(const char *const[]){flow,id},true,error)) goto done;
     okay=vr_db_transaction_commit(tx,error);tx=NULL;
     *changed=okay;
-    goto done;
-missing:
-    vr_error_set(error,VR_ERROR_INTERNAL,"missing publish quarantine identity");
 done:
     vr_db_result_free(row);
     if (tx) vr_db_transaction_rollback(tx);
@@ -1334,43 +1359,62 @@ done:
 
 bool vr_worker_quarantine_publish_scoped(vr_db_pool *database,unsigned long *changed,
                                          unsigned long *deferred,vr_error *error) {
+    vr_db_transaction *scan=NULL;
     vr_db_result *rows=NULL;
-    char ids[100][3][37];
+    char ids[100][6][37];
     bool okay=false;
     if (!database || !changed || !deferred || changed==deferred || !error) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid publish quarantine arguments");
         return false;
     }
     *changed=0;*deferred=0;
-    if (!vr_db_query_params(database,
-        "SELECT id::text,task_id::text,workflow_id::text FROM vr2_jobs WHERE stage='publish'"
-        " AND ((state='running' AND lease_until<now()) OR (state='awaiting'"
-        " AND COALESCE(external_ticket,'') NOT LIKE 'native-batch:%' AND updated_at<now()-interval '48 hours'))"
-        " ORDER BY updated_at,id LIMIT 100",0,NULL,&rows,error)) goto done;
+    /* Rank unsupported bindings last so a backlog cannot hide later work. */
+    if (!vr_db_transaction_begin_read_only(database,&scan,error) || !worker_exhausted_limits(scan,error) ||
+        !vr_db_transaction_query(scan,
+        "WITH candidates AS (SELECT j.id,j.task_id,j.workflow_id,j.lease_token,t.active_publish_batch_id,"
+        " (" PUBLISH_ORIGINAL ") AS receipt," PUBLISH_UNMAPPED " AS unmapped,j.updated_at" EXPIRED_C_PUBLISH ")"
+        " SELECT id,task_id,workflow_id,lease_token,active_publish_batch_id,receipt,unmapped FROM candidates"
+        " ORDER BY (receipt IS NOT NULL OR unmapped) DESC,updated_at,id LIMIT 100",0,NULL,&rows,error)) goto done;
     const size_t count=vr_db_result_rows(rows);
-    if (count>100U || vr_db_result_columns(rows)!=3U) {
+    if (count>100U || vr_db_result_columns(rows)!=7U) {
         vr_error_set(error,VR_ERROR_INTERNAL,"invalid publish quarantine candidates");goto done;
     }
-    for (size_t i=0;i<count;++i) for (size_t j=0;j<3U;++j) {
-        bool is_null=false;
-        if (!failure_cell_copy(rows,i,j,ids[i][j],sizeof(ids[i][j]),false,&is_null) ||
-            strlen(ids[i][j])!=36U) {
-            vr_error_set(error,VR_ERROR_INTERNAL,"invalid publish quarantine identity");goto done;
+    size_t eligible=0;
+    for (size_t i=0;i<count;++i) {
+        const char *unmapped=vr_db_result_value(rows,i,6U,NULL);
+        if (vr_db_result_is_null(rows,i,5U) && (!unmapped || strcmp(unmapped,"t"))) {
+            ++*deferred;
+            continue;
         }
+        for (size_t j=0;j<6U;++j) {
+            bool is_null=false;
+            if (!failure_cell_copy(rows,i,j,ids[eligible][j],sizeof(ids[eligible][j]),j>=3U,&is_null) ||
+                (!is_null && strlen(ids[eligible][j])!=36U)) {
+                vr_error_set(error,VR_ERROR_INTERNAL,"invalid publish quarantine identity");goto done;
+            }
+        }
+        ++eligible;
     }
     vr_db_result_free(rows);rows=NULL;
-    for (size_t i=0;i<count;++i) {
-        bool updated=false,unsupported=false;
+    const bool scanned=vr_db_transaction_commit(scan,error);scan=NULL;
+    if (!scanned) goto done;
+    for (size_t i=0;i<eligible;++i) {
+        bool updated=false;
         if (!worker_quarantine_publish_one(database,ids[i][0],ids[i][1],ids[i][2],
-                                           &updated,&unsupported,error)) goto done;
+            *ids[i][3]?ids[i][3]:NULL,*ids[i][4]?ids[i][4]:NULL,*ids[i][5]?ids[i][5]:NULL,
+            &updated,error)) goto done;
         if (updated) ++*changed;
-        if (unsupported) ++*deferred;
     }
     vr_error_clear(error);okay=true;
 done:
     vr_db_result_free(rows);
+    if (scan) vr_db_transaction_rollback(scan);
     return okay;
 }
+
+#undef EXPIRED_C_PUBLISH
+#undef PUBLISH_ORIGINAL
+#undef PUBLISH_UNMAPPED
 
 static bool reconcile_exhausted(vr_db_pool *database, const char *scope,
                                 unsigned long *changed,vr_error *error) {
