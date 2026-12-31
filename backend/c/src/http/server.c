@@ -140,7 +140,8 @@
 
 typedef struct vr_http_workdir_job vr_http_workdir_job;
 typedef enum {VR_FS_WORKDIR,VR_FS_WORKDIR_CLEANUP,VR_FS_TERMINAL_CLEANUP,VR_FS_EMBEDDING_MODELS,VR_FS_EMBEDDING_MODELS_LIST,VR_FS_WHISPER_MODELS,VR_FS_AGENT_SKILLS,VR_FS_SUBTITLE_QUALITY,VR_FS_SUBTITLE_CONTEXT,VR_FS_INTEL_HARDWARE,VR_FS_REMOTE_MODELS,VR_FS_SUBTITLE_CONTEXT_WRITE,VR_FS_DUB_RETRY,VR_FS_DUB_CREATE,VR_FS_DICTIONARY_IMPORT,VR_FS_MANUAL_PUBLISH,VR_FS_KNOWLEDGE_VALIDATE,VR_FS_P2_APPEND,VR_FS_P2_READ,VR_FS_P2_RESOLVE,VR_FS_SAU_RESOLVE,VR_FS_DICTIONARY_PROMOTE_VALIDATE,VR_FS_PUBLISH_ALL,VR_FS_KNOWLEDGE_IMPORT_VALIDATE,VR_FS_REVIEW_RUN,VR_FS_SOCIAL_JOBS_READ,VR_FS_BILI_ACCOUNTS_READ,VR_FS_BILI_ACCOUNT_SAVE,VR_FS_BILI_ACCOUNT_DISABLE,VR_FS_ASR_TEST_EXTERNAL,VR_FS_ASR_TEST_GROQ,VR_FS_ASR_TEST_CLOUDFLARE,VR_FS_EMBEDDING_TEST,VR_FS_MODEL_PROXY_TEST,VR_FS_MODEL_DOWNLOAD_WHISPER,VR_FS_MODEL_DOWNLOAD_EMBEDDING,VR_FS_MODEL_REMOVE_WHISPER,VR_FS_MODEL_REMOVE_EMBEDDING,VR_FS_KNOWLEDGE_REBUILD_VALIDATE,VR_FS_BILI_JOB_READ,VR_FS_BILI_DIRECT,VR_FS_SYSTEM_OVERVIEW,VR_FS_SYSTEM_RESOURCES,VR_FS_SOCIAL_ACCOUNT_DELETE,VR_FS_SAU_ACCOUNT_DISABLE,VR_FS_SOCIAL_ACCOUNT_CHECK,VR_FS_SAU_RECHECK,VR_FS_DUB_ENGINE_CONTROL,VR_FS_DUB_BATCH,VR_FS_DUB_MOSS_BATCH,VR_FS_DUB_PROVIDER,VR_FS_YOUTUBE_SOURCE_CREATE,VR_FS_YOUTUBE_SCAN_IDENTITY,VR_FS_YOUTUBE_SCAN_ROW,VR_FS_YOUTUBE_DOWNLOAD,VR_FS_SAU_LOGIN_START,VR_FS_SAU_PUBLISH,VR_FS_SAU_ACCOUNT_IMPORT,VR_FS_EGRESS_FETCH,
-              VR_FS_SUBTITLE_RECOVER,VR_FS_DUBBING_RECOVER} vr_http_fs_kind;
+               VR_FS_SUBTITLE_RECOVER,VR_FS_DUBBING_RECOVER,
+               VR_FS_STORAGE_SETTINGS_GET,VR_FS_STORAGE_SETTINGS_PUT} vr_http_fs_kind;
 static bool asr_test_kind(vr_http_fs_kind kind){
     return kind==VR_FS_ASR_TEST_EXTERNAL||kind==VR_FS_ASR_TEST_GROQ||kind==VR_FS_ASR_TEST_CLOUDFLARE;
 }
@@ -214,6 +215,8 @@ typedef struct {
     bool dictionary_rx_paused,dictionary_stream_terminal;
     vr_http_bili_job *bili_job;
     vr_http_queue_job *queue_job;
+    bool storage_include_capabilities, storage_ttl_changed;
+    int64_t storage_ttl_days;
 } vr_http_session;
 
 typedef struct {
@@ -239,6 +242,7 @@ typedef struct {
     atomic_uint task_publish_inflight;
     atomic_uint resource_inflight;
     atomic_uint overview_inflight;
+    atomic_uint storage_settings_inflight;
     vr_resource_runtime *resources;
     vr_system_overview_owner *overview;
     vr_realtime *realtime;
@@ -272,6 +276,8 @@ struct vr_http_workdir_job {
     size_t request_length;
     char *body;
     vr_error source_io_error;
+    bool storage_include_capabilities, storage_ttl_changed;
+    int64_t storage_ttl_days;
 };
 
 static void workdir_job_unref(vr_http_workdir_job *job) {
@@ -401,19 +407,41 @@ static bool task_publish_kind(vr_http_fs_kind kind) {
     return kind == VR_FS_REVIEW_RUN || kind == VR_FS_MANUAL_PUBLISH || kind == VR_FS_PUBLISH_ALL;
 }
 
+static bool storage_settings_kind(vr_http_fs_kind kind) {
+    return kind == VR_FS_STORAGE_SETTINGS_GET || kind == VR_FS_STORAGE_SETTINGS_PUT;
+}
+
+static bool cleanup_flag_enabled(const char *name);
+
 static void *workdir_job_run(void *argument) {
     vr_http_workdir_job *job = argument;
     vr_http_context *context = job->context;
     atomic_uint *counter = job->kind == VR_FS_YOUTUBE_DOWNLOAD ? &context->download_inflight
         : job->kind == VR_FS_BILI_DIRECT ? &context->bili_publish_inflight
         : task_publish_kind(job->kind) ? &context->task_publish_inflight
+        : storage_settings_kind(job->kind) ? &context->storage_settings_inflight
         : youtube_source_io_kind(job->kind) ? &context->source_io_inflight
         : model_download_kind(job->kind) ? &context->model_download_inflight
         : job->social_accounts ? &context->social_accounts_inflight
         : job->dubbing_status ? &context->dubbing_status_inflight
         : job->discovery ? &context->discovery_inflight : job->kind==VR_FS_SYSTEM_RESOURCES ? &context->resource_inflight :
           job->kind==VR_FS_SYSTEM_OVERVIEW ? &context->overview_inflight : &context->workdir_inflight;
-    if (job->kind == VR_FS_EGRESS_FETCH) {
+    if (storage_settings_kind(job->kind)) {
+        size_t length = 0U;
+        vr_error error = {0};
+        const bool ok = !atomic_load(&job->cancelled) && (job->kind == VR_FS_STORAGE_SETTINGS_PUT
+            ? vr_settings_storage_update_json(context->database, job->storage_ttl_changed,
+                job->storage_ttl_days, &job->body, &length, &error)
+            : vr_settings_storage_json(context->database, job->storage_include_capabilities,
+                cleanup_flag_enabled("VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP"),
+                vr_terminal_scan_enabled(), context->config->cleanup_grace_seconds / 3600U,
+                &job->body, &length, &error));
+        job->status = ok ? HTTP_STATUS_OK : HTTP_STATUS_INTERNAL_SERVER_ERROR;
+        if (!ok && (error.code == VR_ERROR_LOCK_BUSY || error.code == VR_ERROR_UNAVAILABLE)) {
+            job->status = 503U;
+            job->body = strdup("{\"detail\":\"storage settings temporarily unavailable\"}");
+        }
+    } else if (job->kind == VR_FS_EGRESS_FETCH) {
         vr_egress_fetch_error error={0};
         if(vr_egress_fetch_http(job->request_body,job->request_length,&job->cancelled,&job->body,&error)){
             job->status=200U;
@@ -2243,13 +2271,12 @@ static int query_deserialization_error(struct lws *wsi, vr_http_session *session
                                     "text/plain; charset=utf-8", NULL, NULL);
 }
 
+static int start_workdir_job(struct lws *, vr_http_session *, vr_http_context *, vr_http_fs_kind);
+
 static int get_storage_settings(struct lws *wsi, vr_http_session *session,
-                                const vr_http_context *context) {
-    char *response = NULL;
-    size_t response_length = 0U;
-    bool include_capabilities = false;
+                                 vr_http_context *context) {
     bool found = false;
-    vr_error error;
+    session->storage_include_capabilities = false;
 
     for (int i = 0;; ++i) {
         static const char key[] = "include_capabilities";
@@ -2270,38 +2297,21 @@ static int get_storage_settings(struct lws *wsi, vr_http_session *session,
         const char *raw = fragment + ((size_t)len > key_len ? key_len + 1U : key_len);
         const size_t raw_len = (size_t)len - (size_t)(raw - fragment);
         if (raw_len == 4U && !memcmp(raw, "true", 4U)) {
-            include_capabilities = true;
+            session->storage_include_capabilities = true;
         } else if (raw_len != 5U || memcmp(raw, "false", 5U)) {
             return query_deserialization_error(wsi, session,
                 "include_capabilities: provided string was not `true` or `false`");
         }
     }
-    if (!vr_settings_storage_json(
-            context->database, include_capabilities,
-            cleanup_flag_enabled("VIDEOROLL_V2_ALLOW_V1_TERMINAL_CLEANUP"),
-            vr_terminal_scan_enabled(),
-            context->config->cleanup_grace_seconds / 3600U,
-            &response, &response_length, &error)) {
-        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                              "{\"detail\":\"internal server error\"}");
-    }
-    (void)response_length;
-    {
-        const int result = queue_response(wsi, session, HTTP_STATUS_OK, response);
-        free(response);
-        return result;
-    }
+    return start_workdir_job(wsi, session, context, VR_FS_STORAGE_SETTINGS_GET);
 }
 
 static int put_storage_settings(struct lws *wsi, vr_http_session *session,
-                                const vr_http_context *context) {
+                                 vr_http_context *context) {
     vr_json_document *document = NULL;
     bool asset_ttl_days_changed = false;
     int64_t asset_ttl_days = 0;
-    char *response = NULL;
-    size_t response_length = 0U;
     vr_error error;
-    int result;
 
     if (!vr_json_parse(session->request_body, session->request_body_length,
                        VR_HTTP_BODY_LIMIT, &document, &error)) {
@@ -2322,18 +2332,10 @@ static int put_storage_settings(struct lws *wsi, vr_http_session *session,
         }
         asset_ttl_days_changed = true;
     }
-    if (!vr_settings_storage_update_json(context->database, asset_ttl_days_changed,
-                                         asset_ttl_days, &response,
-                                         &response_length, &error)) {
-        vr_json_document_free(document);
-        return queue_response(wsi, session, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                              "{\"detail\":\"internal server error\"}");
-    }
     vr_json_document_free(document);
-    (void)response_length;
-    result = queue_response(wsi, session, HTTP_STATUS_OK, response);
-    free(response);
-    return result;
+    session->storage_ttl_changed = asset_ttl_days_changed;
+    session->storage_ttl_days = asset_ttl_days;
+    return start_workdir_job(wsi, session, context, VR_FS_STORAGE_SETTINGS_PUT);
 }
 
 static int get_remote_api_settings(struct lws *wsi, vr_http_session *session,
@@ -5666,6 +5668,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     atomic_uint *counter = kind == VR_FS_YOUTUBE_DOWNLOAD ? &context->download_inflight
         : kind == VR_FS_BILI_DIRECT ? &context->bili_publish_inflight
         : task_publish_kind(kind) ? &context->task_publish_inflight
+        : storage_settings_kind(kind) ? &context->storage_settings_inflight
         : youtube_source_io_kind(kind) ? &context->source_io_inflight
         : model_download_kind(kind) ? &context->model_download_inflight
         : social_accounts ? &context->social_accounts_inflight
@@ -5674,6 +5677,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
           kind==VR_FS_SYSTEM_OVERVIEW ? &context->overview_inflight : &context->workdir_inflight;
     const unsigned int limit = kind == VR_FS_EGRESS_FETCH ? 40U
         : kind == VR_FS_YOUTUBE_DOWNLOAD ? VR_MANUAL_DOWNLOAD_INFLIGHT_LIMIT
+        : storage_settings_kind(kind) ? 2U
         : youtube_source_io_kind(kind) ? VR_YOUTUBE_SOURCE_IO_INFLIGHT_LIMIT
         : (kind == VR_FS_BILI_DIRECT || task_publish_kind(kind)) ? 2U
         : model_download_kind(kind) ? 2U
@@ -5702,6 +5706,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
             : model_download_kind(kind) ? "{\"detail\":\"model download service busy\"}"
             : kind==VR_FS_SYSTEM_RESOURCES ? "{\"detail\":\"resource sampling busy\"}"
             : kind==VR_FS_SYSTEM_OVERVIEW ? "{\"detail\":\"system overview busy\"}"
+            : storage_settings_kind(kind) ? "{\"detail\":\"storage settings busy\"}"
             : kind==VR_FS_EGRESS_FETCH ? "{\"detail\":\"egress fetch service busy\"}"
                         : "{\"detail\":\"workdir scanner busy\"}";
         return native_sau_list?sau_native_reply(wsi,session,503U,body,"application/json"):
@@ -5720,6 +5725,12 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     job->context = context;
     job->social_accounts = social_accounts;
     job->kind = kind;
+    if (kind == VR_FS_STORAGE_SETTINGS_GET) {
+        job->storage_include_capabilities = session->storage_include_capabilities;
+    } else if (kind == VR_FS_STORAGE_SETTINGS_PUT) {
+        job->storage_ttl_changed = session->storage_ttl_changed;
+        job->storage_ttl_days = session->storage_ttl_days;
+    }
     if(kind==VR_FS_MODEL_REMOVE_WHISPER||kind==VR_FS_MODEL_REMOVE_EMBEDDING){
         const char *prefix=kind==VR_FS_MODEL_REMOVE_EMBEDDING?"/subtitle/embedding/models/":"/subtitle/models/";
         const char *path=!strcmp(context->service_role,"subtitle_service")?session->path:contract_path(session->path);
@@ -5802,6 +5813,7 @@ static int start_deferred_job_impl(struct lws *wsi, vr_http_session *session,
     /* Keep the HTTP transaction alive through the bounded scanner, pool
      * acquisition and SQL deadlines. Never remove the connection timeout. */
     int timeout=kind==VR_FS_EGRESS_FETCH?65:model_download_kind(kind)?3620:kind==VR_FS_YOUTUBE_DOWNLOAD?3600:discovery?70:kind==VR_FS_SYSTEM_RESOURCES?12:kind==VR_FS_SYSTEM_OVERVIEW?16:(kind==VR_FS_WORKDIR_CLEANUP||kind==VR_FS_TERMINAL_CLEANUP)?3600:40;
+    if (storage_settings_kind(kind)) timeout = 20;
 #ifdef VR_WITH_KNOWLEDGE_WRITES
     if(kind==VR_FS_KNOWLEDGE_REBUILD_VALIDATE||kind==VR_FS_KNOWLEDGE_VALIDATE||
        kind==VR_FS_KNOWLEDGE_IMPORT_VALIDATE||kind==VR_FS_DICTIONARY_PROMOTE_VALIDATE)timeout=225;
@@ -8761,6 +8773,7 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
     atomic_init(&http_context.task_publish_inflight, 0U);
     atomic_init(&http_context.resource_inflight, 0U);
     atomic_init(&http_context.overview_inflight, 0U);
+    atomic_init(&http_context.storage_settings_inflight, 0U);
     memset(&info, 0, sizeof(info));
     info.port = (int)config->bind_port;
     info.iface = config->bind_host;
@@ -8896,7 +8909,8 @@ int vr_http_server_run(const vr_config *config, vr_db_pool *database,
            atomic_load(&http_context.bili_publish_inflight) != 0U ||
            atomic_load(&http_context.task_publish_inflight) != 0U ||
            atomic_load(&http_context.resource_inflight) != 0U ||
-           atomic_load(&http_context.overview_inflight) != 0U) {
+           atomic_load(&http_context.overview_inflight) != 0U ||
+           atomic_load(&http_context.storage_settings_inflight) != 0U) {
         const struct timespec delay = {.tv_nsec = 20000000L};
         (void)nanosleep(&delay, NULL);
     }
