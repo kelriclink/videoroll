@@ -38,7 +38,12 @@ if case=='success':
  print('progress')
  print('\u3000{"eligible":false,"eligible":true,"deleted_dirs":3,"deleted_bytes":8192}\u0085')
  print('non-json trailing progress')
-elif case=='ineligible': print('{"eligible":false,"deleted_dirs":1}')
+elif case=='ineligible': print('{"eligible":false,"deleted_dirs":0,"deleted_bytes":0}')
+elif case=='contradiction': print('{"eligible":false,"deleted_dirs":1,"deleted_bytes":0}')
+elif case=='missing': print('{"eligible":true}')
+elif case=='failed':
+ print('{"eligible":true,"deleted_dirs":0,"deleted_bytes":0,"cleanup_status":"failed"}')
+ sys.exit(45)
 elif case=='failure':
  print('{"eligible":true,"deleted_dirs":9,"deleted_bytes":9}',flush=True)
  sys.exit(3)
@@ -52,14 +57,15 @@ elif case=='wait':
     result=invoke(runtime,bridge,"success")
     assert result=={"status":0,"eligible":True,"dirs":3,"bytes":8192},result
     result=invoke(runtime,bridge,"ineligible")
-    assert result=={"status":0,"eligible":False,"dirs":0,"bytes":0},result
-    for case in ("failure","invalid","oversize"):
+    assert result=={"status":5,"eligible":False,"dirs":0,"bytes":0},result
+    assert invoke(runtime,bridge,"failed")["status"]==7
+    for case in ("failure","invalid","oversize","contradiction","missing"):
         result=invoke(runtime,bridge,case)
-        assert result=={"status":1,"eligible":False,"dirs":0,"bytes":0},(case,result)
+        assert result=={"status":4,"eligible":False,"dirs":0,"bytes":0},(case,result)
     (runtime/"started").unlink()
     result=invoke(runtime,bridge,"success","guard")
     assert result["status"]==3 and not (runtime/"started").exists(),result
-    for mode,timeout,expected in (("timeout",1200,1),("cancel",5000,2),("heartbeat",8000,3)):
+    for mode,timeout,expected in (("timeout",1200,4),("cancel",5000,2),("heartbeat",8000,3)):
         (runtime/"child.pid").unlink(missing_ok=True)
         result=invoke(runtime,bridge,"wait",mode,timeout)
         assert result=={"status":expected,"eligible":False,"dirs":0,"bytes":0},(mode,result)

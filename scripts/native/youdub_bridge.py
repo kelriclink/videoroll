@@ -812,19 +812,27 @@ def cleanup_completed(task_id: str, job_id: str) -> dict:
                 if component.is_symlink() or (component.exists() and not component.is_dir()):
                     raise RuntimeError("Unsafe YouDub cache path")
         deleted_bytes = deleted_dirs = 0
-        for path in paths:
-            if not path.exists():
-                continue
-            size = 0
-            for root, dirs, files in os.walk(path, followlinks=False):
-                for name in files:
-                    entry = Path(root) / name
-                    st = entry.lstat()
-                    if not entry.is_symlink() and st.st_nlink == 1:
-                        size += st.st_blocks * 512
-            shutil.rmtree(path)
-            deleted_bytes += size
-            deleted_dirs += 1
+        deleting = False
+        try:
+            for path in paths:
+                if not path.exists():
+                    continue
+                size = 0
+                for root, dirs, files in os.walk(path, followlinks=False):
+                    for name in files:
+                        entry = Path(root) / name
+                        st = entry.lstat()
+                        if not entry.is_symlink() and st.st_nlink == 1:
+                            size += st.st_blocks * 512
+                deleting = True
+                shutil.rmtree(path)
+                deleted_bytes += size
+                deleted_dirs += 1
+        except Exception:
+            # rmtree can fail after removing individual entries. Only count
+            # confirmed whole directories, never the interrupted directory.
+            return {"eligible": True, "cleanup_status": "partial" if deleting else "failed",
+                    "deleted_bytes": deleted_bytes, "deleted_dirs": deleted_dirs}
         return {"eligible": True, "deleted_bytes": deleted_bytes, "deleted_dirs": deleted_dirs}
 
 
@@ -863,6 +871,9 @@ def main() -> None:
             raise SystemExit(44) from None
     elif a.cleanup_completed:
         result = cleanup_completed(a.task_id, a.job_id)
+        if "cleanup_status" in result:
+            print(json.dumps(result), flush=True)
+            raise SystemExit(45)  # older consumers must not accept this as success
     elif a.resume:
         result = resume(a.task_id)
     elif a.interrupt:

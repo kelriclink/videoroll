@@ -82,11 +82,16 @@ bool __wrap_vr_db_query_params(vr_db_pool *db,const char *sql,int n,const char *
 bool __wrap_vr_db_transaction_query(vr_db_transaction *locked,const char *sql,int n,
                                     const char *const p[],vr_db_result **result,vr_error *e){
     (void)e;
-    REQUIRE(locked==&tx&&tx.active&&!tx.pending&&n==6&&lease_checks>=2U);
-    REQUIRE(strstr(sql,"FOR UPDATE")&&strstr(sql,"storage.youdub_cache_cleaned"));
+    REQUIRE(locked==&tx&&tx.active&&!tx.pending&&n==7&&lease_checks>=2U);
+    REQUIRE(strstr(sql,"FOR UPDATE")&&strstr(sql,"$7::text"));
     REQUIRE(!strcmp(p[0],candidate.flow)&&!strcmp(p[1],candidate.job)&&!strcmp(p[2],candidate.native));
     REQUIRE(!strcmp(p[5],owner));
-    printf("{\"attempt\":{\"native_id\":\"%s\",\"dirs\":%s,\"bytes\":%s}}\n",p[2],p[3],p[4]);
+    if(!strcmp(mode,"bridge-fails")){
+        REQUIRE(!strcmp(p[6],"storage.youdub_cache_unknown")&&!p[3]&&!p[4]);
+    }else{
+        REQUIRE(!strcmp(p[6],"storage.youdub_cache_cleaned"));
+        printf("{\"attempt\":{\"native_id\":\"%s\",\"dirs\":%s,\"bytes\":%s}}\n",p[2],p[3],p[4]);
+    }
     tx.pending=strcmp(mode,"lost-owner")!=0;
     inserted.affected=tx.pending?1UL:0UL;*result=&inserted;
     return true;
@@ -103,7 +108,7 @@ bool __wrap_vr_db_transaction_commit(vr_db_transaction *locked,vr_error *e){
         vr_error_set(e,VR_ERROR_INTERNAL,"fixture commit failed");
         return false;
     }
-    ++commits;pool.receipt=true;
+    ++commits;pool.receipt=strcmp(mode,"bridge-fails")!=0;
     return true;
 }
 bool __wrap_vr_db_transaction_rollback_checked(vr_db_transaction *locked){
