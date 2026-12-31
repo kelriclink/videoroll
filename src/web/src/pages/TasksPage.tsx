@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import StatusBadge from "../components/StatusBadge";
 import { useConfirm, useToast } from "../components/feedbackContext";
-import { Button, DataTable, EmptyState, MoreMenu, PageHeader, PaginationControls, Section, TableToolbar, TechnicalDetails, menuItemClass } from "../components/ui";
+import { Button, DataTable, EmptyState, MoreMenu, PageHeader, Section, TableToolbar, TechnicalDetails, menuItemClass } from "../components/ui";
 import { fetchJson } from "../lib/http";
 import { ORCHESTRATOR_URL } from "../lib/urls";
 import { Task, TaskStatus } from "../lib/types";
@@ -63,23 +63,6 @@ function formatRecentFailedResumeSummary(resp: RecentFailedResumeResponse): stri
   return details.length ? `${parts.join("，")}。\n${details.join("\n")}` : `${parts.join("，")}。`;
 }
 
-function matchesTaskSearch(task: Task, query: string): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  return [
-    task.id,
-    task.status,
-    task.source_type,
-    task.source_url,
-    task.display_title,
-    task.error_code,
-    task.error_message,
-    task.created_by,
-  ]
-    .filter(Boolean)
-    .some((value) => String(value).toLowerCase().includes(q));
-}
-
 export default function TasksPage() {
   const confirm = useConfirm();
   const toast = useToast();
@@ -92,46 +75,59 @@ export default function TasksPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [searchText, setSearchText] = useState("");
-  const [page, setPage] = useState(0);
-
+  const [query, setQuery] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const [cursors, setCursors] = useState<string[]>([]);
   const status = (searchParams.get("status") as TaskStatus | null) ?? null;
-
-  const reloadTasks = useCallback(
-    async (opts?: { silent?: boolean }) => {
-      if (opts?.silent) setRefreshing(true);
-      else setLoading(true);
-      setError(null);
-      try {
-        const qs = new URLSearchParams();
-        if (status) qs.set("status", status);
-        qs.set("limit", "200");
-        const data = await fetchJson<Task[]>(`${ORCHESTRATOR_URL}/tasks?${qs.toString()}`);
-        setTasks(data);
-        return data;
-      } finally {
-        setLoading(false);
-        setRefreshing(false);
-      }
-    },
-    [status],
-  );
+  const page = cursors.length;
+  const cursor = cursors[page - 1];
+  const pageItems = (tasks ?? []).slice(0, PAGE_SIZE);
+  const last = pageItems[pageItems.length - 1];
+  const hasNext = (tasks?.length ?? 0) > PAGE_SIZE;
 
   useEffect(() => {
-    reloadTasks().catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
-  }, [reloadTasks]);
+    const timer = window.setTimeout(() => setQuery(searchText.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [searchText]);
+
+  const filter = JSON.stringify([status, query]);
+  const [currentFilter, setCurrentFilter] = useState(filter);
+  if (currentFilter !== filter) {
+    setCurrentFilter(filter);
+    setCursors([]);
+  }
+
+  function reloadTasks() {
+    setRefreshing(true);
+    setRefresh((value) => value + 1);
+  }
 
   useEffect(() => {
-    setPage(0);
-  }, [status, searchText]);
-
-  const statusCounts = useMemo(() => {
-    const out = new Map<string, number>();
-    for (const task of tasks ?? []) out.set(task.status, (out.get(task.status) ?? 0) + 1);
-    return out;
-  }, [tasks]);
-
-  const filteredTasks = useMemo(() => (tasks ?? []).filter((task) => matchesTaskSearch(task, searchText)), [tasks, searchText]);
-  const pageItems = useMemo(() => filteredTasks.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE), [filteredTasks, page]);
+    let stale = false;
+    const qs = new URLSearchParams({ limit: String(PAGE_SIZE + 1) });
+    if (status) qs.set("status", status);
+    if (query) qs.set("q", query);
+    if (cursor) qs.set("cursor", cursor);
+    setError(null);
+    setLoading(true);
+    fetchJson<Task[]>(`${ORCHESTRATOR_URL}/tasks?${qs}`)
+      .then((data) => {
+        if (!stale) setTasks(data);
+      })
+      .catch((e: unknown) => {
+        if (!stale) {
+          setTasks(null);
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      })
+      .finally(() => {
+        if (!stale) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      });
+    return () => { stale = true; };
+  }, [cursor, query, status, refresh]);
 
   function setStatusFilter(next: TaskStatus | null) {
     const sp = new URLSearchParams(searchParams);
@@ -154,7 +150,7 @@ export default function TasksPage() {
         method: "POST",
       });
       toast({ kind: "success", title: "已提交继续任务", message: resp.job_id });
-      await reloadTasks({ silent: true });
+      reloadTasks();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -173,7 +169,7 @@ export default function TasksPage() {
     setError(null);
     try {
       await fetchJson(`${ORCHESTRATOR_URL}/tasks/${task.id}/actions/youtube_download`, { method: "POST" });
-      await reloadTasks({ silent: true });
+      reloadTasks();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -196,7 +192,7 @@ export default function TasksPage() {
         method: "POST",
       });
       toast({ kind: "success", title: "已提交自动任务", message: resp.pipeline_job_id });
-      await reloadTasks({ silent: true });
+      reloadTasks();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -219,7 +215,7 @@ export default function TasksPage() {
         method: "POST",
       });
       toast({ kind: "info", title: "批量恢复已处理", message: formatRecentFailedResumeSummary(resp) });
-      await reloadTasks({ silent: true });
+      reloadTasks();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -240,7 +236,7 @@ export default function TasksPage() {
     try {
       await fetchJson<Task>(`${ORCHESTRATOR_URL}/tasks/${task.id}/actions/stop`, { method: "POST" });
       toast({ kind: "success", title: "任务已停止" });
-      await reloadTasks({ silent: true });
+      reloadTasks();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -260,7 +256,7 @@ export default function TasksPage() {
     try {
       await fetchJson<Task>(`${ORCHESTRATOR_URL}/tasks/${task.id}/actions/resume`, { method: "POST" });
       toast({ kind: "success", title: "任务已恢复" });
-      await reloadTasks({ silent: true });
+      reloadTasks();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -289,7 +285,7 @@ export default function TasksPage() {
         title: stopping ? "全部任务已停止" : "已恢复停止任务",
         message: `已处理 ${resp.changed_count} / ${resp.matched_count} 个任务。`,
       });
-      await reloadTasks({ silent: true });
+      reloadTasks();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -337,16 +333,16 @@ export default function TasksPage() {
       <Section>
         <TableToolbar
           title="任务列表"
-          description="最多加载最近 200 条；搜索和分页在当前结果内完成。"
+          description="按创建时间从新到旧排列，可搜索全部历史任务。"
           meta={
             tasks
-              ? `已加载 ${tasks.length} 条，当前显示 ${filteredTasks.length} 条${refreshing ? "，刷新中..." : ""}`
+              ? `第 ${page + 1} 页，本页 ${pageItems.length} 条${refreshing ? "，刷新中..." : ""}`
               : loading
                 ? "加载中..."
                 : undefined
           }
           actions={
-            <Button disabled={refreshing || loading} onClick={() => reloadTasks({ silent: true }).catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))}>
+            <Button disabled={refreshing || loading} onClick={reloadTasks}>
               {refreshing ? "刷新中..." : "刷新"}
             </Button>
           }
@@ -361,7 +357,6 @@ export default function TasksPage() {
               <div className="flex flex-wrap items-center gap-2">
                 {statusOptions.map((option) => {
                   const active = (option.value ?? "") === (status ?? "");
-                  const count = option.value ? statusCounts.get(option.value) : tasks?.length;
                   return (
                     <button
                       key={option.value ?? "all"}
@@ -373,7 +368,6 @@ export default function TasksPage() {
                       ].join(" ")}
                     >
                       {option.label}
-                      {typeof count === "number" ? <span className="ml-1 opacity-70">{count}</span> : null}
                     </button>
                   );
                 })}
@@ -386,7 +380,7 @@ export default function TasksPage() {
         {loading && !tasks ? <div className="mt-3 text-sm text-slate-500">加载中...</div> : null}
         {tasks ? (
           <>
-            {filteredTasks.length === 0 ? (
+            {pageItems.length === 0 ? (
               <EmptyState>没有匹配的任务</EmptyState>
             ) : (
               <>
@@ -539,15 +533,14 @@ export default function TasksPage() {
                 </div>
               </>
             )}
-            <PaginationControls
-              page={page}
-              pageSize={PAGE_SIZE}
-              totalItems={filteredTasks.length}
-              currentCount={pageItems.length}
-              disabled={loading}
-              onPrev={() => setPage((value) => Math.max(0, value - 1))}
-              onNext={() => setPage((value) => value + 1)}
-            />
+            <div className="mt-4 flex items-center justify-end gap-3">
+              <Button disabled={loading || page === 0} onClick={() => setCursors((values) => values.slice(0, -1))}>上一页</Button>
+              <span className="text-sm">第 {page + 1} 页</span>
+              <Button disabled={loading || !hasNext} onClick={() => {
+                // Preserve the server's microseconds; Date would round to milliseconds.
+                if (last) setCursors((values) => [...values, `${last.created_at}|${last.id}`]);
+              }}>下一页</Button>
+            </div>
           </>
         ) : null}
       </Section>

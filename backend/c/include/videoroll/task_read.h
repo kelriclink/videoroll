@@ -17,6 +17,12 @@ typedef struct {
     size_t length;
 } vr_json_payload;
 
+bool vr_task_cursor_valid(const char *cursor);
+bool vr_task_summary_tick(vr_db_pool *database, const char *storage_root, char after[37], vr_error *error);
+bool vr_task_reconcile_tick(vr_db_pool *database, char after[37], vr_error *error);
+vr_task_read_status vr_task_list_page_json(vr_db_pool *database, const char *status,
+                                          long long limit, const char *cursor, const char *q,
+                                          vr_json_payload *payload, vr_error *error);
 bool vr_task_status_valid(const char *status);
 vr_task_read_status vr_task_list_json(vr_db_pool *database, const char *storage_root,
                                       const char *status,

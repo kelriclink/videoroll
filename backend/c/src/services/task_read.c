@@ -4,7 +4,8 @@
 
 #include "videoroll/json.h"
 #include "videoroll/storage.h"
-#include "videoroll/task_publish_reconcile.h"
+#include <time.h>
+#include <math.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +13,7 @@
 #include <unistd.h>
 
 #define VR_TASK_METADATA_LIMIT (64U * 1024U * 1024U)
-#define VR_TASK_METADATA_KEY "__metadata_storage_key"
+
 
 /* Chrono's serde DateTime<Utc> uses RFC3339 with Z and AutoSi precision:
  * PostgreSQL timestamptz is microsecond-precise, so emit 0, 3 or 6 digits.
@@ -30,24 +31,22 @@
     VR_UTC_TIMESTAMP(alias ".updated_at") "))"
 
 
-static const char task_view[] =
-    "SELECT t.id,t.source_type::text AS source_type,t.source_url,"
-    " t.source_license::text AS source_license,t.source_proof_url,"
-    " upper(t.status::text) AS status,upper(t.stopped_status::text) AS stopped_status,"
-    " t.priority,t.created_by,COALESCE(NULLIF(trim(title.value_json->>'translated_title'),''),"
-    " NULLIF(trim(title.value_json->>'source_title'),'')) AS display_title,"
-    " metadata.storage_key AS " VR_TASK_METADATA_KEY ","
-    " t.error_code,t.error_message,t.retry_count,upload.value AS bilibili_upload,"
-    " t.created_at,t.updated_at FROM tasks t"
-    " LEFT JOIN app_settings title ON title.key=('task.title.'||t.id::text)"
-    " LEFT JOIN LATERAL (SELECT jsonb_build_object('job_id',p.id,'progress',"
-    " GREATEST(0,LEAST(100,COALESCE(p.upload_progress,0)))) AS value"
-    " FROM publish_jobs p WHERE p.task_id=t.id AND p.platform::text='bilibili'"
-    " AND p.state::text='submitting' AND p.upload_active"
-    " ORDER BY p.updated_at DESC,p.id DESC LIMIT 1) upload ON true"
-    " LEFT JOIN LATERAL (SELECT a.storage_key FROM assets a"
-    " WHERE a.task_id=t.id AND a.kind::text='metadata_json'"
-    " ORDER BY a.created_at DESC,a.id DESC LIMIT 1) metadata ON true";
+#define VR_TASK_VIEW(relation) \
+    "SELECT t.id,t.source_type::text AS source_type,t.source_url," \
+    " t.source_license::text AS source_license,t.source_proof_url," \
+    " upper(t.status::text) AS status,upper(t.stopped_status::text) AS stopped_status," \
+    " t.priority,t.created_by,COALESCE(NULLIF(trim(title.value_json->>'translated_title'),'')," \
+    " NULLIF(trim(title.value_json->>'source_title'),''),summary.title) AS display_title," \
+    " t.error_code,t.error_message,t.retry_count,upload.value AS bilibili_upload," \
+    " " VR_UTC_TIMESTAMP("t.created_at") " AS created_at," \
+    " " VR_UTC_TIMESTAMP("t.updated_at") " AS updated_at FROM " relation " t" \
+    " LEFT JOIN app_settings title ON title.key=('task.title.'||t.id::text)" \
+    " LEFT JOIN LATERAL (SELECT jsonb_build_object('job_id',p.id,'progress'," \
+    " GREATEST(0,LEAST(100,COALESCE(p.upload_progress,0)))) AS value" \
+    " FROM publish_jobs p WHERE p.task_id=t.id AND p.platform::text='bilibili'" \
+    " AND p.state::text='submitting' AND p.upload_active" \
+    " ORDER BY p.updated_at DESC,p.id DESC LIMIT 1) upload ON true" \
+    " LEFT JOIN task_media_summary summary ON summary.task_id=t.id"
 
 bool vr_task_status_valid(const char *status) {
     static const char *const values[] = {
@@ -145,119 +144,6 @@ static bool valid_task_id_text(const char *value, size_t length) {
     return true;
 }
 
-static bool task_ids_from_payload(const vr_json_payload *payload,
-                                  char ids[][37], const char *id_values[],
-                                  size_t *count, vr_error *error) {
-    vr_json_document *document = NULL;
-    size_t item_count = 0U;
-    size_t index;
-    if (payload == NULL || payload->data == NULL || ids == NULL || id_values == NULL ||
-        count == NULL || !vr_json_parse(payload->data, payload->length,
-                                        4U * 1024U * 1024U, &document, error)) {
-        return false;
-    }
-    if (!vr_json_array_size(document, &item_count) ||
-        item_count > VR_TASK_PUBLISH_RECONCILE_LIMIT) {
-        vr_json_document_free(document);
-        vr_error_set(error, VR_ERROR_INTERNAL, "task list has an invalid reconciliation page");
-        return false;
-    }
-    for (index = 0U; index < item_count; ++index) {
-        const char *id = NULL;
-        size_t id_length = 0U;
-        if (!vr_json_array_object_string(document, index, "id", &id, &id_length) ||
-            !valid_task_id_text(id, id_length)) {
-            vr_json_document_free(document);
-            vr_error_set(error, VR_ERROR_INTERNAL, "task list returned an invalid task identifier");
-            return false;
-        }
-        memcpy(ids[index], id, 36U);
-        ids[index][36] = '\0';
-        id_values[index] = ids[index];
-    }
-    *count = item_count;
-    vr_json_document_free(document);
-    return true;
-}
-
-static bool format_task_id_array(const char *const ids[], const bool selected[],
-                                 size_t count, char *output, size_t capacity,
-                                 size_t *selected_count) {
-    size_t cursor = 0U;
-    size_t index;
-    size_t emitted = 0U;
-    if (ids == NULL || selected == NULL || output == NULL || selected_count == NULL ||
-        count > VR_TASK_PUBLISH_RECONCILE_LIMIT || capacity < 3U) return false;
-    output[cursor++] = '{';
-    for (index = 0U; index < count; ++index) {
-        if (!selected[index]) continue;
-        if (!valid_task_id_text(ids[index], strlen(ids[index])) || cursor + 38U > capacity) {
-            return false;
-        }
-        if (emitted > 0U) output[cursor++] = ',';
-        memcpy(output + cursor, ids[index], 36U);
-        cursor += 36U;
-        ++emitted;
-    }
-    output[cursor++] = '}';
-    output[cursor] = '\0';
-    *selected_count = emitted;
-    return true;
-}
-
-static bool refresh_reconciled_task_payload(vr_db_pool *database,
-                                            const char *const ids[], size_t count,
-                                            const bool repaired[], const char *status,
-                                            vr_json_payload *payload, vr_error *error) {
-    char sql[4096];
-    char selected_array[VR_TASK_PUBLISH_RECONCILE_LIMIT * 37U + 2U];
-    char repaired_array[VR_TASK_PUBLISH_RECONCILE_LIMIT * 37U + 2U];
-    const char *parameters[3];
-    size_t repaired_count = 0U;
-    size_t all_count = 0U;
-    bool not_found = false;
-    int length;
-    vr_json_payload refreshed = {0};
-
-    /* Serialize the selected page without changing its order. */
-    {
-        bool all[VR_TASK_PUBLISH_RECONCILE_LIMIT];
-        size_t index;
-        for (index = 0U; index < count; ++index) all[index] = true;
-        if (!format_task_id_array(ids, all, count, selected_array,
-                                  sizeof(selected_array), &all_count) ||
-            all_count != count ||
-            !format_task_id_array(ids, repaired, count, repaired_array,
-                                  sizeof(repaired_array), &repaired_count)) {
-            vr_error_set(error, VR_ERROR_INTERNAL, "task ID array serialization failed");
-            return false;
-        }
-    }
-    if (repaired_count == 0U) return true;
-    length = snprintf(sql, sizeof(sql),
-        "WITH requested AS (SELECT r.id,r.ordinality FROM unnest($1::uuid[])"
-        " WITH ORDINALITY AS r(id,ordinality))"
-        " SELECT COALESCE(json_agg(" VR_TYPED_TASK_JSON("task") " ORDER BY requested.ordinality),"
-        " '[]'::json)::text FROM requested"
-        " JOIN LATERAL (%s WHERE t.id=requested.id) AS task ON TRUE"
-        " WHERE $2::text IS NULL OR requested.id <> ALL($3::uuid[]) OR task.status=$2",
-        task_view);
-    if (length < 0 || (size_t)length >= sizeof(sql)) {
-        vr_error_set(error, VR_ERROR_INTERNAL, "reconciled task query exceeds its limit");
-        return false;
-    }
-    parameters[0] = selected_array;
-    parameters[1] = status;
-    parameters[2] = repaired_array;
-    if (!query_one_json(database, sql, 3, parameters, false,
-                        &refreshed, &not_found, error)) {
-        return false;
-    }
-    vr_json_payload_clear(payload);
-    *payload = refreshed;
-    return true;
-}
-
 static bool unicode_space(unsigned int codepoint) {
     return (codepoint >= 0x0009U && codepoint <= 0x000DU) || codepoint == 0x0020U ||
            codepoint == 0x0085U || codepoint == 0x00A0U || codepoint == 0x1680U ||
@@ -326,234 +212,143 @@ static bool trimmed_span(const char *value, size_t length,
     return true;
 }
 
-static bool read_metadata_title(const char *storage_root, const char *key,
-                                size_t key_length, char **title, size_t *title_length) {
-    static const char *const candidates[] = {"title", "fulltitle", "alt_title"};
-    char *bytes = NULL;
-    size_t bytes_length = 0U;
-    vr_json_document *metadata = NULL;
-    vr_error ignored_error;
-    size_t candidate;
-    bool found = false;
+static char *summary_string(const vr_json_document *doc, const char *name, size_t max) {
+    const char *raw, *trimmed;
+    size_t length, n;
+    if (!vr_json_object_string(doc, name, &raw, &length) ||
+        !trimmed_span(raw, length, &trimmed, &n) || !n || n > max || memchr(trimmed, 0, n)) return NULL;
+    return strndup(trimmed, n);
+}
 
-    *title = NULL;
-    *title_length = 0U;
-    if (key == NULL || key_length == 0U || key_length > 1024U ||
-        strlen(key) != key_length ||
-        !vr_storage_read_file(storage_root, key, VR_TASK_METADATA_LIMIT,
-                              &bytes, &bytes_length, &ignored_error)) return false;
-    if (bytes_length == 0U || !vr_json_parse((const char *)bytes, bytes_length,
-                                       VR_TASK_METADATA_LIMIT, &metadata, &ignored_error) ||
-        !vr_json_root_is_object(metadata)) {
-        vr_json_document_free(metadata);
+/* Cursor advances even over unreadable files. Revisit them on the next pass,
+ * without holding a transaction or row lock during filesystem access. */
+bool vr_task_summary_tick(vr_db_pool *db, const char *root, char after[37], vr_error *error) {
+    vr_db_result *rows = NULL;
+    if (!vr_db_query_params(db,
+        "SELECT a.task_id::text,a.storage_key,s.storage_key FROM (SELECT DISTINCT ON (task_id)"
+        " task_id,storage_key FROM assets WHERE kind='metadata_json' AND task_id IS NOT NULL"
+        " AND ($1::uuid IS NULL OR task_id>$1) ORDER BY task_id,created_at DESC,id DESC) a"
+        " LEFT JOIN task_media_summary s ON s.task_id=a.task_id"
+        " WHERE s.storage_key IS DISTINCT FROM a.storage_key ORDER BY a.task_id LIMIT 8",
+        1, (const char *const[]){*after ? after : NULL}, &rows, error)) return false;
+    size_t count = vr_db_result_rows(rows);
+    for (size_t i = 0; i < count; i++) {
+        const char *id = vr_db_result_value(rows, i, 0, NULL);
+        const char *key = vr_db_result_value(rows, i, 1, NULL);
+        char *bytes = NULL;
+        size_t n = 0;
+        vr_json_document *doc = NULL;
+        vr_error ignored;
+        memcpy(after, id, 37);
+        if (!key || !vr_storage_read_file(root, key, VR_TASK_METADATA_LIMIT, &bytes, &n, &ignored)) continue;
+        bool parsed = vr_json_parse(bytes, n, VR_TASK_METADATA_LIMIT, &doc, &ignored);
         free(bytes);
-        return false;
-    }
-    for (candidate = 0U; candidate < sizeof(candidates) / sizeof(candidates[0]); ++candidate) {
-        const char *raw;
-        size_t raw_length;
-        const char *trimmed;
-        size_t trimmed_length;
-        if (vr_json_object_string(metadata, candidates[candidate], &raw, &raw_length) &&
-            trimmed_span(raw, raw_length, &trimmed, &trimmed_length) &&
-            trimmed_length > 0U) {
-            char *copy = malloc(trimmed_length + 1U);
-            if (copy != NULL) {
-                memcpy(copy, trimmed, trimmed_length);
-                copy[trimmed_length] = '\0';
-                *title = copy;
-                *title_length = trimmed_length;
-                found = true;
-            }
-            break;
+        if (!parsed || !vr_json_root_is_object(doc)) {
+            vr_json_document_free(doc);
+            continue;
         }
+        char *title = summary_string(doc, "title", 4096);
+        if (!title) title = summary_string(doc, "fulltitle", 4096);
+        if (!title) title = summary_string(doc, "alt_title", 4096);
+        char *author = summary_string(doc, "uploader", 1024);
+        if (!author) author = summary_string(doc, "channel", 1024);
+        char *cover = summary_string(doc, "thumbnail", 4096);
+        char seconds[32] = {0};
+        double duration;
+        if (vr_json_value_number(doc, vr_json_object_get_value(doc, vr_json_root_value(doc), "duration"), &duration)
+            && isfinite(duration) && duration >= 0 && duration <= INT32_MAX)
+            snprintf(seconds, sizeof(seconds), "%d", (int)duration);
+        vr_json_document_free(doc);
+        vr_db_result *written = NULL;
+        bool ok = vr_db_query_params(db,
+            "INSERT INTO task_media_summary(task_id,storage_key,title,author,duration_seconds,thumbnail_url)"
+            " SELECT $1::uuid,$2,$3,$4,$5::int,$6 WHERE $2=(SELECT storage_key FROM assets"
+            " WHERE task_id=$1::uuid AND kind='metadata_json' ORDER BY created_at DESC,id DESC LIMIT 1)"
+            " ON CONFLICT(task_id) DO UPDATE SET storage_key=$2,title=$3,author=$4,duration_seconds=$5::int,"
+            " thumbnail_url=$6 WHERE task_media_summary.storage_key=$7",
+            7, (const char *const[]){id,key,title,author,*seconds ? seconds : NULL,cover,
+                                    vr_db_result_value(rows, i, 2, NULL)}, &written, error);
+        vr_db_result_free(written);
+        free(title); free(author); free(cover);
+        if (!ok) { vr_db_result_free(rows); return false; }
     }
-    vr_json_document_free(metadata);
-    free(bytes);
-    return found;
-}
-
-static bool payload_title_empty(const vr_json_document *document, bool array,
-                                size_t index) {
-    const char *title;
-    size_t length;
-    const bool is_string = array
-        ? vr_json_array_object_string(document, index, "display_title", &title, &length)
-        : vr_json_object_string(document, "display_title", &title, &length);
-    const char *trimmed;
-    size_t trimmed_length;
-    return !is_string || !trimmed_span(title, length, &trimmed, &trimmed_length) ||
-           trimmed_length == 0U;
-}
-
-static bool enrich_task_payload(const char *storage_root, vr_json_payload *payload,
-                                vr_error *error) {
-    vr_json_document *document = NULL;
-    size_t count = 1U;
-    size_t index;
-    bool array;
-    char *serialized = NULL;
-    size_t serialized_length = 0U;
-    if (payload == NULL || payload->data == NULL ||
-        !vr_json_parse(payload->data, payload->length, 4U * 1024U * 1024U,
-                       &document, error)) {
-        return false;
-    }
-    array = !vr_json_root_is_object(document);
-    if (array && !vr_json_array_size(document, &count)) {
-        vr_json_document_free(document);
-        vr_error_set(error, VR_ERROR_INTERNAL, "task list response is not a JSON array");
-        return false;
-    }
-    for (index = 0U; index < count; ++index) {
-        const char *key;
-        size_t key_length;
-        char *title = NULL;
-        size_t title_length = 0U;
-        const bool has_key = array
-            ? vr_json_array_object_string(document, index, VR_TASK_METADATA_KEY,
-                                          &key, &key_length)
-            : vr_json_object_string(document, VR_TASK_METADATA_KEY, &key, &key_length);
-        if (has_key && payload_title_empty(document, array, index) &&
-            read_metadata_title(storage_root, key, key_length, &title, &title_length)) {
-            const bool set = array
-                ? vr_json_array_object_set_string(document, index, "display_title",
-                                                  title, title_length, error)
-                : vr_json_object_set_string(document, "display_title", title,
-                                            title_length, error);
-            if (!set) {
-                free(title);
-                vr_json_document_free(document);
-                return false;
-            }
-        }
-        free(title);
-        if (array) {
-            if (!vr_json_array_object_remove(document, index, VR_TASK_METADATA_KEY, error)) {
-                vr_json_document_free(document);
-                return false;
-            }
-        } else if (!vr_json_object_remove(document, VR_TASK_METADATA_KEY, error)) {
-            vr_json_document_free(document);
-            return false;
-        }
-    }
-    if (!vr_json_write(document, &serialized, &serialized_length, error)) {
-        vr_json_document_free(document);
-        return false;
-    }
-    vr_json_document_free(document);
-    free(payload->data);
-    payload->data = serialized;
-    payload->length = serialized_length;
+    vr_db_result_free(rows);
+    if (count < 8) *after = 0;
     return true;
 }
 
-vr_task_read_status vr_task_list_json(vr_db_pool *database, const char *storage_root,
-                                      const char *status,
-                                      long long limit, vr_json_payload *payload,
-                                      vr_error *error) {
-    char sql[4096];
-    char limit_text[32];
-    const char *parameters[2];
-    char task_ids[VR_TASK_PUBLISH_RECONCILE_LIMIT][37];
-    const char *task_id_values[VR_TASK_PUBLISH_RECONCILE_LIMIT];
-    bool repaired[VR_TASK_PUBLISH_RECONCILE_LIMIT] = {false};
-    size_t task_count = 0U;
-    bool not_found = false;
-    bool any_repaired = false;
-    size_t index;
-    int length;
+/* The final row's exact RFC3339 created_at + '|' + UUID is the next cursor.
+ * Never round-trip through JS Date: PostgreSQL keeps microseconds. */
+bool vr_task_cursor_valid(const char *cursor) {
+    if (!cursor) return true;
+    size_t n = strlen(cursor);
+    if ((n != 57 && n != 61 && n != 64) || cursor[n-37] != '|' || cursor[n-38] != 'Z' ||
+        !valid_task_id_text(cursor+n-36, 36)) return false;
+    if (n != 57 && (cursor[19] != '.' || strspn(cursor+20, "0123456789") != n-58)) return false;
+    struct tm utc = {0};
+    char check[32];
+    if (strptime(cursor, "%Y-%m-%dT%H:%M:%S", &utc) != cursor+19 || utc.tm_year < -1899) return false;
+    (void)timegm(&utc);
+    return strftime(check, sizeof(check), "%Y-%m-%dT%H:%M:%S", &utc) == 19 && !memcmp(check, cursor, 19);
+}
 
-    if (database == NULL || storage_root == NULL || payload == NULL || limit < 1 || limit > 500 ||
-        (status != NULL && !vr_task_status_valid(status))) {
+vr_task_read_status vr_task_list_page_json(vr_db_pool *database, const char *status,
+                                          long long limit, const char *cursor, const char *q,
+                                          vr_json_payload *payload, vr_error *error) {
+    char limit_text[32], stamp[28];
+    if (!database || !payload || limit < 1 || limit > 500 || (status && !vr_task_status_valid(status)) ||
+        !vr_task_cursor_valid(cursor) || (q && strlen(q) > 256)) {
         vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid task list query");
         return VR_TASK_READ_ERROR;
     }
     memset(payload, 0, sizeof(*payload));
-    length = snprintf(sql, sizeof(sql), "WITH selected AS (%s"
-                      " WHERE ($1::text IS NULL OR upper(t.status::text)=$1)"
-                      " ORDER BY t.created_at DESC LIMIT $2::bigint)"
-                      " SELECT COALESCE(json_agg(" VR_TYPED_TASK_JSON("selected") " ORDER BY created_at DESC),"
-                      "'[]'::json)::text FROM selected", task_view);
-    if (length < 0 || (size_t)length >= sizeof(sql)) {
+    snprintf(limit_text, sizeof(limit_text), "%lld", limit);
+    const char *id = cursor ? strchr(cursor, '|') + 1 : NULL;
+    if (cursor) {
+        size_t n = (size_t)(id - cursor) - 1;
+        memcpy(stamp, cursor, n);
+        stamp[n] = 0;
+    }
+    /* Materialize only the DTO columns, not task payloads. Keep search joins
+     * out of ordinary reads and range bounds indexable even in generic plans. */
+    char sql[6144];
+    int n = snprintf(sql, sizeof(sql),
+        "WITH recent AS MATERIALIZED (SELECT t.id,t.source_type,t.source_url,t.source_license,"
+        " t.source_proof_url,t.status,t.stopped_status,t.priority,t.created_by,t.error_code,"
+        " t.error_message,t.retry_count,t.created_at,t.updated_at FROM tasks t %s"
+        " WHERE %s AND %s %s ORDER BY t.created_at DESC,t.id DESC LIMIT $2::bigint)"
+        " SELECT COALESCE(json_agg(item ORDER BY item.created_at::timestamptz DESC,item.id DESC),"
+        " '[]'::json)::text FROM (" VR_TASK_VIEW("recent") ") item",
+        q ? "LEFT JOIN app_settings a ON a.key='task.title.'||t.id::text"
+            " LEFT JOIN task_media_summary s ON s.task_id=t.id" : "",
+        status ? "t.status=lower($1::text)::task_status" : "$1::text IS NULL",
+        cursor ? "(t.created_at,t.id)<($3::timestamptz,$4::uuid)" : "$3::timestamptz IS NULL AND $4::uuid IS NULL",
+        q ? "AND strpos(lower(concat_ws(chr(10),t.id,t.status,t.source_type,t.source_url,t.error_code,"
+            "t.error_message,t.created_by,a.value_json->>'translated_title',a.value_json->>'source_title',"
+            "s.title,s.author)),lower($5::text))>0" : "");
+    if (n < 0 || (size_t)n >= sizeof(sql)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "task list SQL exceeds its limit");
         return VR_TASK_READ_ERROR;
     }
-    length = snprintf(limit_text, sizeof(limit_text), "%lld", limit);
-    if (length < 0 || (size_t)length >= sizeof(limit_text)) {
-        vr_error_set(error, VR_ERROR_INTERNAL, "task limit serialization failed");
-        return VR_TASK_READ_ERROR;
-    }
-    parameters[0] = status;
-    parameters[1] = limit_text;
-    if (!query_one_json(database, sql, 2, parameters, false,
-                        payload, &not_found, error)) {
-        return VR_TASK_READ_ERROR;
-    }
-    if (!task_ids_from_payload(payload, task_ids, task_id_values,
-                               &task_count, error) ||
-        !vr_task_publish_reconcile(database, task_id_values, task_count,
-                                   repaired, task_count, error)) {
-        vr_json_payload_clear(payload);
-        return VR_TASK_READ_ERROR;
-    }
-    for (index = 0U; index < task_count; ++index) {
-        any_repaired = any_repaired || repaired[index];
-    }
-    if (any_repaired &&
-        !refresh_reconciled_task_payload(database, task_id_values, task_count,
-                                         repaired, status, payload, error)) {
-        vr_json_payload_clear(payload);
-        return VR_TASK_READ_ERROR;
-    }
-    if (!enrich_task_payload(storage_root, payload, error)) {
-        vr_json_payload_clear(payload);
-        return VR_TASK_READ_ERROR;
-    }
-    vr_error_clear(error);
-    return VR_TASK_READ_OK;
+    vr_db_result *rows = NULL;
+    const char *params[] = {status,limit_text,cursor ? stamp : NULL,id,q};
+    if (!vr_db_query_prepared(database, sql, q ? 5 : 4, params, &rows, error)) return VR_TASK_READ_ERROR;
+    bool ok = copy_result_json(rows, 0, 0, payload, error);
+    vr_db_result_free(rows);
+    return ok ? VR_TASK_READ_OK : VR_TASK_READ_ERROR;
+}
+
+vr_task_read_status vr_task_list_json(vr_db_pool *database, const char *storage_root,
+                                      const char *status, long long limit,
+                                      vr_json_payload *payload, vr_error *error) {
+    (void)storage_root;
+    return vr_task_list_page_json(database, status, limit, NULL, NULL, payload, error);
 }
 
 vr_task_read_status vr_task_get_json(vr_db_pool *database, const char *storage_root,
-                                     const char *task_id,
-                                     vr_json_payload *payload, vr_error *error) {
-    char sql[4096];
-    const char *parameters[1];
-    const char *task_ids[1];
-    bool repaired[1] = {false};
-    bool not_found = false;
-    int length;
-    if (database == NULL || storage_root == NULL || task_id == NULL || payload == NULL) {
-        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "invalid task lookup");
-        return VR_TASK_READ_ERROR;
-    }
-    memset(payload, 0, sizeof(*payload));
-    task_ids[0] = task_id;
-    if (!vr_task_publish_reconcile(database, task_ids, 1U, repaired, 1U, error)) {
-        return VR_TASK_READ_ERROR;
-    }
-    length = snprintf(sql, sizeof(sql), "SELECT " VR_TYPED_TASK_JSON("task") "::text FROM (%s"
-                      " WHERE t.id=$1::uuid) AS task", task_view);
-    if (length < 0 || (size_t)length >= sizeof(sql)) {
-        vr_error_set(error, VR_ERROR_INTERNAL, "task lookup SQL exceeds its limit");
-        return VR_TASK_READ_ERROR;
-    }
-    parameters[0] = task_id;
-    if (!query_one_json(database, sql, 1, parameters, true,
-                        payload, &not_found, error)) {
-        return VR_TASK_READ_ERROR;
-    }
-    if (not_found) {
-        vr_error_clear(error);
-        return VR_TASK_READ_NOT_FOUND;
-    }
-    if (!enrich_task_payload(storage_root, payload, error)) {
-        vr_json_payload_clear(payload);
-        return VR_TASK_READ_ERROR;
-    }
-    vr_error_clear(error);
-    return VR_TASK_READ_OK;
+                                     const char *task_id, vr_json_payload *payload, vr_error *error) {
+    (void)storage_root;
+    return vr_task_get_visible_json(database, task_id, payload, error);
 }
 
 vr_task_read_status vr_task_pipeline_json(vr_db_pool *database, const char *task_id,
@@ -618,8 +413,7 @@ vr_task_read_status vr_task_get_visible_json(vr_db_pool *database,
     }
     memset(payload, 0, sizeof(*payload));
     length = snprintf(sql, sizeof(sql),
-        "SELECT (" VR_TYPED_TASK_JSON("task") "-'__metadata_storage_key')::text FROM (%s"
-        " WHERE t.id=$1::uuid) AS task", task_view);
+        "SELECT row_to_json(task)::text FROM (" VR_TASK_VIEW("tasks") " WHERE t.id=$1::uuid) AS task");
     if (length < 0 || (size_t)length >= sizeof(sql)) {
         vr_error_set(error, VR_ERROR_INTERNAL, "task lookup SQL exceeds its limit");
         return VR_TASK_READ_ERROR;
