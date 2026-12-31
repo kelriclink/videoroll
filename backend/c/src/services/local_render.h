@@ -14,14 +14,15 @@ typedef struct {
 typedef void (*vr_local_render_report)(void *context,const vr_local_render_progress *progress);
 
 typedef struct {
-    vr_storage_new_stream *stream,*subtitle;
-    vr_render_asset existing,existing_subtitle;
-    char key[160],subtitle_key[128],digest[65],metrics[1536];
+    vr_storage_new_stream *stream;
+    vr_render_asset existing;
+    char key[160],digest[65],metrics[1536];
     uint64_t size;
     bool reused;
 } vr_local_render_output;
 
 bool vr_local_render_run(const vr_config *config,const vr_native_stage_lease *lease,vr_render_input *input,
+    const vr_render_subtitle *generated,
     vr_storage_digest_guard guard,vr_local_render_report report,void *context,
     vr_local_render_output *output,vr_error *error);
 void vr_local_render_free(vr_local_render_output *output);
