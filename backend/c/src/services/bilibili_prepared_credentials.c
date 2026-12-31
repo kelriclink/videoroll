@@ -763,9 +763,15 @@ int vr_bili_followup_credential(vr_db_pool *db,const vr_config *cfg,const char *
     vr_db_result *r=NULL;int status=409;
     if(!vr_db_query_params(db,sql,3,(const char *const[]){stage,claim,subtitle?"true":"false"},&r,e)||vr_db_result_rows(r)!=1U)goto done;
     const char *account=vr_db_result_value(r,0,0,NULL),*fp=vr_db_result_value(r,0,1,NULL),*binding=vr_db_result_value(r,0,2,NULL);
-    if(!binding||strlen(binding)!=64U||(account&&(!canonical_account(account)||!fp))||(!account&&fp))goto done;
-    sink target={fp,binding,consumer,ctx,false};char digest[65]={0};
-    status=account?selected_credential(db,NULL,false,account,digest,NULL,NULL,&target,NULL,e):default_credential(db,NULL,cfg,&target,NULL,e);
+    /* A nontransactional result pins the only worker connection. Copy the
+     * identity before looking up the credential on that same pool. */
+    char id[37]={0},fingerprint[65]={0},expected[65];
+    if(!binding||strlen(binding)!=64U||(account&&(!canonical_account(account)||!fp||strlen(fp)!=64U))||(!account&&fp))goto done;
+    if(account){memcpy(id,account,sizeof(id));memcpy(fingerprint,fp,sizeof(fingerprint));}
+    memcpy(expected,binding,sizeof(expected));
+    vr_db_result_free(r);r=NULL;
+    sink target={*id?fingerprint:NULL,expected,consumer,ctx,false};char digest[65]={0};
+    status=*id?selected_credential(db,NULL,false,id,digest,NULL,NULL,&target,NULL,e):default_credential(db,NULL,cfg,&target,NULL,e);
     vr_crypto_clear(digest,sizeof(digest));
 done:
     vr_db_result_free(r);return status;
