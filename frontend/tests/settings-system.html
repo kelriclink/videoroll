@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VideoRoll · 系统设置离线回归</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../src/styles.css">
+</head>
+<body>
+  <section class="vr-section">
+    <h1 id="result">正在验证系统设置…</h1>
+    <ol id="checks"></ol>
+    <pre class="vr-error" id="error"></pre>
+  </section>
+  <main hidden></main>
+  <script type="module">
+    // Real settings routes and API client; no network writes, real credentials, or cleanup.
+    window.VIDEOROLL_CONFIG = { ORCHESTRATOR_URL: "/fixture/v1/" };
+    const outlet = document.querySelector("main");
+    const result = document.querySelector("#result");
+    const checks = document.querySelector("#checks");
+    const find = selector => outlet.querySelector(selector);
+    const button = label => [...outlet.querySelectorAll("button")].find(node => node.textContent === label);
+    const save = () => find(".vr-save-bar [data-tone=primary]");
+    const refresh = () => button("刷新");
+    const link = page => find(`a[href="#/settings/${page}"]`);
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+    const calls = [], dialogs = [], toasts = [], unexpected = [];
+    const intervals = new Map();
+    const responses = [];
+    const api = "/settings/api", review = "/settings/review", translate = "/subtitle/translate/settings";
+    const storage = "/settings/storage?include_capabilities=true", cleanup = "/maintenance/storage/cleanup-terminal";
+    const tokenConfig = { token_set: true, token_updated_at: "2026-01-01", endpoint_path: "/remote/custom" };
+    const rulesConfig = { enabled: true, blocked_words: ["甲"], ai_rules: "初始规则" };
+    const caps = { terminal_cleanup_enabled: true, failed_retention_hours: 72, manual_cleanup_batch_limit: 32 };
+    const retention = { asset_ttl_days: 7, capabilities: caps };
+    const failure = () => Response.json({ detail: "模拟故障" }, { status: 503 });
+    function check(ok, label) {
+      if (!ok || unexpected.length) throw new Error(unexpected[0] || label);
+      const item = document.createElement("li");
+      item.textContent = label;
+      checks.append(item);
+    }
+    function input(node, value) {
+      node.value = value;
+      node.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    async function until(test) {
+      const start = performance.now();
+      while (!test()) {
+        if (unexpected.length || performance.now() - start > 4000) throw new Error(unexpected[0] || `等待超时：${test}`);
+        await tick();
+      }
+    }
+    function expect(path, data, method = "GET", json) {
+      responses.push({ path: `/fixture/v1${path}`, method, body: JSON.stringify(json), data });
+    }
+    window.fetch = async (url, init) => {
+      const next = responses.shift();
+      const method = init.method || "GET";
+      calls.push({ url, init });
+      if (!next || new URL(url, location.href).href !== location.origin + next.path || method !== next.method || init.body !== next.body ||
+          init.headers.has("Authorization") || !init.signal || (init.body && init.headers.get("Content-Type") !== "application/json")) {
+        unexpected.push(`不符合契约的请求：${method} ${url}`);
+        return failure();
+      }
+      const data = await next.data;
+      return data instanceof Response ? data : Response.json(data);
+    };
+    window.setInterval = (fn, ms) => { intervals.set(ms, fn); return ms; };
+    window.clearInterval = id => intervals.delete(id);
+    let accept = false;
+    const feedback = { toast: options => toasts.push(options), confirm: async options => { dialogs.push(options); return accept; } };
+    let stop;
+    try {
+      history.replaceState(null, "", "#/settings/api");
+      const { startRouter, canLeave } = await import("../src/router.js");
+      expect(api, failure());
+      stop = startRouter({ outlet, feedback });
+      await until(() => find(".settings-api .vr-error")?.textContent);
+      const token = find('[type="password"]');
+      check(token.disabled && !save(), "首读失败禁写，不以默认值冒充远端配置");
+      expect(api, tokenConfig);
+      refresh().click();
+      await until(() => save());
+      check(!token.value && find("pre").textContent.includes(`${location.origin}/fixture/v1/remote/custom`) &&
+        find("pre").textContent.includes("Idempotency-Key"), "配置驱动的绝对地址和幂等示例，不回填 Token");
+      input(token, "  ");
+      check(save().disabled, "空白输入不能触发撤销");
+      input(token, "短");
+      save().click();
+      check(!token.validity.valid && !await canLeave(), "短 Token 不提交且离开受保护");
+      const put = Promise.withResolvers();
+      input(token, "  fixture-only  ");
+      expect(api, Response.json({ detail: "fixture-only" }, { status: 400 }), "PUT", { token: "fixture-only" });
+      save().click();
+      await until(() => !save().disabled);
+      check(token.value.trim() === "fixture-only" && !outlet.textContent.includes("fixture-only"), "写失败保留密码框且不回显响应中的敏感输入");
+      expect(api, put.promise, "PUT", { token: "fixture-only" });
+      expect(api, tokenConfig);
+      save().click(); save().click();
+      input(token, "next-draft");
+      put.resolve(new Response(null, { status: 204 }));
+      await until(() => !save().disabled);
+      check(token.value === "next-draft" && !outlet.textContent.includes("fixture-only"), "仅提交 trim 后的 Token，防重入，不清空保存中新增的草稿");
+      button("清空已保存 Token").click();
+      await tick();
+      check(dialogs.at(-1).tone === "danger" && token.value === "next-draft", "撤销取消不写入");
+      accept = true;
+      expect(api, {}, "PUT", { token: "" });
+      expect(api, { token_set: false });
+      button("清空已保存 Token").click();
+      await until(() => !token.value && !refresh().disabled);
+      check(button("清空已保存 Token").disabled && save().disabled, "撤销明确提交空串并重读状态");
+
+      expect(review, rulesConfig);
+      expect(translate, failure());
+      link("review").click();
+      await until(() => find(".settings-review .vr-save-bar") && !refresh().disabled);
+      const blocked = find("[name=blocked_words]"), rules = find("[name=ai_rules]");
+      check(!find(".settings-review .vr-notice[data-tone=warning]").hidden, "翻译接口异常可降级，审核表单仍可用");
+      input(blocked, " 甲 \n \n");
+      check(save().disabled, "逐行 trim、去空后比较违禁词");
+      input(rules, "新规则");
+      accept = false;
+      refresh().click();
+      await tick();
+      link("storage").click();
+      await tick();
+      check(rules.value === "新规则" && location.hash === "#/settings/review", "取消刷新和站内跳转均保留草稿");
+      accept = true;
+      expect(review, rulesConfig);
+      expect(translate, { openai_api_key_set: false });
+      refresh().click();
+      await until(() => rules.value === "初始规则" && !refresh().disabled);
+      check(!find(".settings-review .vr-notice[data-tone=danger]").hidden, "确认刷新恢复规则并提示缺失密钥");
+      const saved = Promise.withResolvers();
+      input(blocked, " 甲\n 乙\n\n");
+      input(rules, " 原样 ");
+      const body = { enabled: true, blocked_words: ["甲", "乙"], ai_rules: " 原样 " };
+      expect(review, failure(), "PUT", body);
+      save().click();
+      await until(() => !save().disabled);
+      check(rules.value === " 原样 " && find(".settings-review .vr-error").textContent.includes("503"), "审核写失败可重试，不清除规则");
+      expect(review, saved.promise, "PUT", body);
+      save().click();
+      input(rules, "又有编辑");
+      saved.resolve({ ...body, ai_rules: "服务端规则" });
+      await until(() => !save().disabled);
+      check(rules.value === "又有编辑" && blocked.value === "甲\n乙", "保存返回按字段应用，保留并发编辑");
+      button("放弃修改").click();
+      check(save().disabled && rules.value === "服务端规则", "弃改恢复 PUT 返回快照");
+      const slowKey = Promise.withResolvers();
+      expect(review, rulesConfig);
+      expect(translate, slowKey.promise);
+      refresh().click();
+      await until(() => rules.value === "初始规则");
+      input(rules, "快速保存");
+      const quickSave = { ...rulesConfig, ai_rules: "快速保存" };
+      expect(review, quickSave, "PUT", quickSave);
+      save().click();
+      await until(() => button("保存配置"));
+      slowKey.resolve({ openai_api_key_set: true });
+      await until(() => !refresh().disabled);
+      check(find(".settings-review .vr-notice[data-tone=danger]").hidden && rules.value === "快速保存", "模型服务迟到不阻塞保存，也不覆盖审核草稿");
+      const slowReview = Promise.withResolvers();
+      expect(review, slowReview.promise);
+      expect(translate, { openai_api_key_set: true });
+      refresh().click();
+      input(rules, "替代旧读");
+      const latest = { ...rulesConfig, ai_rules: "替代旧读" };
+      expect(review, latest, "PUT", latest);
+      save().click();
+      await until(() => button("保存配置"));
+      slowReview.resolve(rulesConfig);
+      await tick();
+      check(rules.value === "替代旧读" && save().disabled, "保存使旧审核读取失效，迟到响应不能回滚结果");
+
+      expect(storage, { asset_ttl_days: 0 });
+      link("storage").click();
+      await until(() => find(".settings-storage .vr-save-bar"));
+      const clean = find(".storage-danger button"), days = find("[name=asset_ttl_days]");
+      check(clean.disabled && days.value === "0", "缺少权限时不可清理，0 为永久保留");
+      expect(storage, { ...retention, capabilities: { ...caps, terminal_cleanup_enabled: "true" } });
+      refresh().click();
+      await until(() => !refresh().disabled);
+      check(clean.disabled && days.value === "7", "字符串 true 不授予清理权限");
+      for (const invalid of ["", "-1", "1.5", "3651"]) { input(days, invalid); save().click(); }
+      check(!days.validity.valid, "拒绝空天数、负数、小数和越界值");
+      input(days, "0");
+      expect("/settings/storage", {}, "PUT", { asset_ttl_days: 0 });
+      expect(storage, { ...retention, asset_ttl_days: 0 });
+      save().click();
+      await until(() => !clean.disabled);
+      check(save().disabled && outlet.textContent.includes("72 小时"), "保留策略仅提交数值天数，失败任务保留期独立");
+      const slowStorage = Promise.withResolvers();
+      input(days, "3650");
+      expect("/settings/storage", {}, "PUT", { asset_ttl_days: 3650 });
+      expect(storage, slowStorage.promise);
+      save().click();
+      await until(() => !responses.length);
+      input(days, "23");
+      slowStorage.resolve({ ...retention, asset_ttl_days: 3650 });
+      await until(() => !clean.disabled);
+      check(days.value === "23" && !save().disabled, "存储保存后慢回读不会覆盖新输入");
+      accept = false;
+      clean.click();
+      await tick();
+      check(dialogs.at(-1).message.includes("32") && !intervals.size, "危险确认含批次范围，取消不发起清理");
+      accept = true;
+      const batch = Promise.withResolvers(), slowPoll = Promise.withResolvers();
+      expect(cleanup, batch.promise, "POST");
+      expect(cleanup, { active: true, phase: "youdub", scanned_tasks: 8, youdub_bytes: 1073741824 });
+      clean.click();
+      await until(() => outlet.textContent.includes("1.00 GiB"));
+      check(clean.disabled && intervals.has(2000), "清理 POST 无体，立即读取配音进度并每 2 秒轮询");
+      expect(cleanup, { active: false });
+      await intervals.get(2000)();
+      expect(cleanup, failure());
+      await intervals.get(2000)();
+      check(clean.disabled && intervals.has(2000), "非活动及失败的进度 GET 都不视为完成");
+      expect(cleanup, slowPoll.promise);
+      const polling = intervals.get(2000)();
+      await intervals.get(2000)();
+      const lastPoll = calls.at(-1);
+      expect(storage, retention);
+      batch.resolve({ matched_tasks: 4, deleted_objects: 3, deleted_bytes: 2147483648, pending_objects: 1 });
+      await until(() => !clean.disabled);
+      slowPoll.resolve({ active: true, scanned_tasks: 777 });
+      await polling;
+      check(!intervals.size && lastPoll.init.signal.aborted && outlet.textContent.includes("2.00 GiB") &&
+        outlet.textContent.includes("等待重试") && !outlet.textContent.includes("777"), "POST 决定结果并终止单飞轮询，迟到进度不覆盖结果");
+      check(days.value === "23" && !save().disabled, "清理后重读保留未保存的 TTL");
+      button("放弃修改").click();
+      check(days.value === "7" && calls.filter(c => c.init.method === "POST").length === 1, "弃改采用最新服务端值，不自动清理下一批");
+      const leaving = Promise.withResolvers();
+      expect(cleanup, leaving.promise, "POST");
+      expect(cleanup, { active: false });
+      clean.click();
+      await until(() => intervals.has(2000));
+      const count = toasts.length;
+      stop();
+      leaving.resolve({ deleted_objects: 1 });
+      await tick();
+      check(!intervals.size && !responses.length && toasts.length === count && calls.at(-2).init.signal.aborted &&
+        !document.querySelector('link[href*="/Settings"]'), "离页中止请求、轮询和样式，无陈旧提示与额外写入");
+      result.textContent = `PASS · ${checks.childElementCount} 项系统设置检查通过`;
+    } catch (reason) {
+      stop?.();
+      result.textContent = "FAIL · 系统设置检查失败";
+      document.querySelector("#error").textContent = reason.stack;
+    }
+  </script>
+</body>
+</html>
