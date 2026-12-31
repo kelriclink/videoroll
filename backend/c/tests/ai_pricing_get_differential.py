@@ -94,15 +94,13 @@ def main():
                             '{"models":{"a":-9223372036854775809}}',
                             '{"models":{"a":0.1234567890123456789}}',
                             '{"models":{},"ignored":1.2e308}'):
-                    reset(raw)
-                    rust, c = get()
-                    assert rust[0] == 200 and c[0] == 500 and c[2] == INTERNAL, (raw, rust, c)
+                    compare(200, raw)
                 reset('{"models":{}}')
                 fixture.sql(f"UPDATE app_settings SET value_json=jsonb_set(value_json,"
                             f"ARRAY['ignored'],to_jsonb(repeat('x',2097153))) WHERE key='{KEY}'")
                 rust, c = get()
                 assert rust[0] == 200 and c[0] == 500 and c[2] == INTERNAL, (rust, c)
-                print("PASS five conservative bounded holds", flush=True)
+                print("PASS four full-range number cases and one conservative size hold", flush=True)
 
                 rust, c = get(authenticated=False)
                 assert rust[0] == c[0] and rust[0] in (401, 403), (rust, c)
