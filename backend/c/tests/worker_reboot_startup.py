@@ -49,6 +49,7 @@ def seed(db, *, stage="subtitle", status="running", until=LIVE, boot=OLD, host=H
 def snapshot(db, job):
     return json.loads(db.sql(f"""SELECT jsonb_build_object(
       'job',to_jsonb(j),
+      'mirror',(SELECT to_jsonb(s) FROM subtitle_jobs s WHERE s.id=j.id),
       'events',(SELECT jsonb_agg(jsonb_build_array(kind,details) ORDER BY created_at,id)
                  FROM workflow_events WHERE job_id=j.id))
       FROM operation_inbox j WHERE j.id='{job}'"""))
@@ -99,6 +100,45 @@ def api_ready(port):
         return False
     finally:
         conn.close()
+
+
+def mirror_recovery(db, binary, env, log):
+    matching, unrelated, stale = (seed(db) for _ in range(3))
+    # The first periodic requeue must not undo the reboot hold, even if
+    # the main lease has expired. An ordinary row proves that tick ran.
+    foreign = seed(db, until=EXPIRED)
+    ordinary = seed(db, until=EXPIRED, host=None)
+    # A replacement claim has no previous-boot evidence for its new token.
+    # Even a matching mirror must not be cleared on the old event's authority.
+    db.sql(f"""
+      UPDATE operation_inbox SET lease_token=gen_random_uuid() WHERE id='{stale}';
+      INSERT INTO subtitle_jobs(id,task_id,status,operation_key,lease_owner,lease_until,heartbeat_at,updated_at)
+        SELECT id,task_id,'running',
+          CASE WHEN id='{unrelated}' THEN 'unrelated-key' ELSE operation_key END,
+          CASE WHEN id='{unrelated}' THEN 'other-live-worker'
+               WHEN id='{foreign}' THEN lease_owner ELSE lease_token::text END,
+          now()+interval '1 hour',now(),now()
+        FROM operation_inbox WHERE id IN ('{matching}','{foreign}','{unrelated}','{stale}');
+    """)
+    before = {j: snapshot(db, j) for j in (matching, foreign, unrelated, stale)}
+    with resident(binary, ROLE, env, log) as proc:
+        wait_for(proc, log, lambda: snapshot(db, ordinary)['job']['status'] == 'pending')
+        assert 'previous-boot recovery: 1' in log.read_text()
+        recovered = assert_refund(db, matching, before[matching])
+        mirror = recovered['mirror']
+        assert mirror == dict(before[matching]['mirror'], status='queued', lease_owner=None,
+                              lease_until=None, heartbeat_at=None, updated_at=mirror['updated_at'])
+        assert snapshot(db, stale) == before[stale]
+        for job in (foreign, unrelated):
+            prev = before[job]
+            event = ['job.reboot_held', {'stage': 'subtitle', 'reason': 'subtitle mirror ownership conflict',
+                                         'lease_token': prev['job']['lease_token']}]
+            assert snapshot(db, job) == dict(prev, events=prev['events'] + [event]), job
+        after = {j: snapshot(db, j) for j in before}
+    with resident(binary, ROLE, env, log) as proc:
+        wait_for(proc, log, lambda: 'previous-boot recovery: 0' in log.read_text())
+        assert {j: snapshot(db, j) for j in before} == after
+    print('PASS startup resets only token-owned subtitle mirrors, preserves live foreign leases and stale claims, audits once', flush=True)
 
 
 def exercise(db, binary):
@@ -210,6 +250,7 @@ def exercise(db, binary):
     assert db.sql("SELECT count(*) FROM assets") == "0"
     assert db.sql("SELECT count(*) FROM workflow_events WHERE kind='job.reboot_recovered'") == "4"
     print("PASS failed refund rolls back, next regular tick does not replay, restart recovers once; one-shot contract retained", flush=True)
+    mirror_recovery(db, binary, env, log)
 
 
 def main():

@@ -392,14 +392,43 @@ impl Scheduler {
                 .bind(flow)
                 .fetch_one(&mut *tx)
                 .await?;
-            let stage=sqlx::query_scalar::<_,String>("UPDATE operation_inbox j SET status='pending',attempt_count=GREATEST(0,attempt_count-1),lease_token=NULL,lease_owner=NULL,lease_until=NULL,available_at=now(),updated_at=now() FROM pipeline_runs w,tasks t
-              WHERE j.id=$1 AND j.lease_token=$2 AND j.status='running' AND j.runtime_engine='rust-v2' AND j.stage IN ('download','subtitle','render','dubbing')
-              AND w.id=j.workflow_id AND w.state='running' AND w.generation=j.generation AND t.id=j.task_id AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status RETURNING j.stage")
-              .bind(id).bind(token).fetch_optional(&mut *tx).await?;
+            let stage = sqlx::query_scalar::<_, String>("SELECT j.stage FROM vr2_jobs j
+              JOIN vr2_workflows w ON w.id=j.workflow_id AND w.task_id=j.task_id JOIN tasks t ON t.id=j.task_id
+              WHERE j.id=$1 AND j.lease_token=$2 AND j.task_id=$3 AND j.workflow_id=$4 AND j.state='running'
+              AND j.stage IN ('download','subtitle','render','dubbing') AND w.state='running' AND w.generation=j.generation
+              AND t.runtime_owner='rust' AND t.status<>'canceled' AND t.stopped_status IS NULL FOR UPDATE OF j")
+              .bind(id).bind(token).bind(task).bind(flow).fetch_optional(&mut *tx).await?;
             if let Some(stage) = stage {
                 if stage == "subtitle" {
-                    sqlx::query("UPDATE subtitle_jobs SET status='queued',lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,updated_at=now() WHERE id=$1 AND status::text='running'").bind(id).execute(&mut *tx).await?;
+                    // The mirror stores the token, not the operation's owner label.
+                    let mirror = sqlx::query_scalar::<_, String>("SELECT CASE
+                        WHEN s.task_id=j.task_id AND s.operation_key=j.operation_key AND s.status='running'
+                        AND s.lease_owner=j.lease_token::text THEN 'reset'
+                        WHEN s.task_id=j.task_id AND s.operation_key=j.operation_key AND s.status='queued'
+                        AND s.lease_owner IS NULL AND s.lease_until IS NULL THEN 'idle' ELSE 'hold' END
+                        FROM subtitle_jobs s JOIN vr2_jobs j ON j.id=s.id WHERE j.id=$1 FOR UPDATE OF s")
+                        .bind(id).fetch_optional(&mut *tx).await?;
+                    if mirror.as_deref() == Some("hold") {
+                        sqlx::query("INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)
+                            SELECT gen_random_uuid(),$1,$2,'job.reboot_held',jsonb_build_object('stage','subtitle',
+                            'reason','subtitle mirror ownership conflict','lease_token',$3::uuid::text)
+                            WHERE NOT EXISTS(SELECT FROM workflow_events WHERE workflow_id=$1 AND job_id=$2
+                            AND kind='job.reboot_held' AND details->>'lease_token'=$3::uuid::text)")
+                            .bind(flow).bind(id).bind(token).execute(&mut *tx).await?;
+                        tx.commit().await?;
+                        continue;
+                    }
+                    if mirror.as_deref() == Some("reset") {
+                        sqlx::query("UPDATE subtitle_jobs SET status='queued',lease_owner=NULL,lease_until=NULL,
+                            heartbeat_at=NULL,updated_at=now() WHERE id=$1 AND status='running'
+                            AND task_id=$2 AND lease_owner=$3::uuid::text RETURNING id")
+                            .bind(id).bind(task).bind(token).fetch_one(&mut *tx).await?;
+                    }
                 }
+                sqlx::query("UPDATE operation_inbox SET status='pending',attempt_count=GREATEST(0,attempt_count-1),
+                    lease_token=NULL,lease_owner=NULL,lease_until=NULL,available_at=now(),updated_at=now()
+                    WHERE id=$1 AND lease_token=$2 AND status='running' RETURNING id")
+                    .bind(id).bind(token).fetch_one(&mut *tx).await?;
                 Self::event(
                     &mut tx,
                     flow,
@@ -1553,6 +1582,8 @@ impl Scheduler {
     }
     /// Release expired subtitle leases even if every execution slot is busy.
     /// Fence the original operation and its UI projection in one transaction.
+    /// Skip live mirrors before LIMIT, then lock and recheck after locking
+    /// the operation so a heartbeat or reboot hold cannot be overwritten.
     pub async fn requeue_expired_subtitles(&self) -> AppResult<u64> {
         let mut tx = self.db.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('videoroll:v2:job-claim'))")
@@ -1566,11 +1597,14 @@ impl Scheduler {
                   AND j.lease_until<=clock_timestamp() AND j.attempt_count<j.max_attempts
                   AND w.state='running' AND w.generation=j.generation AND w.current_stage=j.stage
                   AND t.runtime_owner='rust' AND t.status<>'canceled'
+                  AND NOT EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=j.id AND s.lease_until>clock_timestamp())
                 ORDER BY j.lease_until,j.id LIMIT 100 FOR UPDATE OF j SKIP LOCKED
              ), reset AS (
                 UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_until=NULL,
                     available_at=now(),updated_at=now()
-                FROM candidates c WHERE j.id=c.id RETURNING j.id,j.operation_key
+                FROM candidates c WHERE j.id=c.id AND (NOT EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=c.id)
+                    OR EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=c.id AND (s.lease_until IS NULL
+                    OR s.lease_until<=clock_timestamp()) FOR UPDATE OF s SKIP LOCKED)) RETURNING j.id,j.operation_key
              ), mirrored AS (
                 UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,
                     heartbeat_at=NULL,updated_at=now()

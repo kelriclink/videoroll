@@ -1021,40 +1021,62 @@ static bool worker_reboot_one(vr_db_pool *database,const char *id,const char *ta
         1,(const char *const[]){flow},&row,error)) goto done;
     if (vr_db_result_rows(row)!=1U) goto missing;
     vr_db_result_free(row);row=NULL;
-    /* Original admission is a snapshot of the claimed event, then a
-     * parent-locked, exact lease-token recheck. Expiry is not required. */
+    /* Lock in producer order (task, workflow, operation, mirror). A claim
+     * may have crashed before mirror creation. If there is a running mirror,
+     * its owner is the old token, not the operation's lease_owner label. */
+    const char *identity[]={id,token,task,flow};
     if (!vr_db_transaction_query(tx,
-        "UPDATE operation_inbox j SET status='pending',attempt_count=GREATEST(0,attempt_count-1),lease_token=NULL,"
-        " lease_owner=NULL,lease_until=NULL,available_at=now(),updated_at=now() FROM pipeline_runs w,tasks t"
-        " WHERE j.id=$1::uuid AND j.lease_token=$2::uuid AND j.status='running' AND j.runtime_engine='rust-v2'"
+        "SELECT j.stage FROM vr2_jobs j JOIN vr2_workflows w ON w.id=j.workflow_id AND w.task_id=j.task_id"
+        " JOIN tasks t ON t.id=j.task_id WHERE j.id=$1::uuid AND j.lease_token=$2::uuid"
+        " AND j.task_id=$3::uuid AND j.workflow_id=$4::uuid AND j.state='running'"
         " AND j.stage IN ('download','subtitle','render','dubbing')"
-        " AND w.id=j.workflow_id AND w.state='running' AND w.generation=j.generation"
-        " AND t.id=j.task_id AND t.runtime_owner='rust' AND t.status<>'canceled'::task_status RETURNING j.stage",
-        2,(const char *const[]){id,token},&row,error)) goto done;
-    const size_t updated=vr_db_result_rows(row);
-    if (updated>1U) goto invalid;
-    if (updated==1U) {
-        const char *stage=vr_db_result_value(row,0,0,NULL);
-        if (!stage) goto invalid;
-        const bool subtitle=!strcmp(stage,"subtitle");
-        char stage_copy[32];
-        if (strlen(stage)>=sizeof(stage_copy)) goto invalid;
-        strcpy(stage_copy,stage);
+        " AND w.state='running' AND w.generation=j.generation AND t.runtime_owner='rust'"
+        " AND t.status<>'canceled' AND t.stopped_status IS NULL FOR UPDATE OF j",
+        4,identity,&row,error)) goto done;
+    if (!vr_db_result_rows(row)) {okay=true;goto done;}
+    char stage[32];
+    bool is_null=false;
+    if (!failure_cell_copy(row,0,0,stage,sizeof(stage),false,&is_null)) goto invalid;
+    vr_db_result_free(row);row=NULL;
+    if (!strcmp(stage,"subtitle")) {
+        if (!vr_db_transaction_query(tx,
+            "SELECT CASE WHEN s.task_id=j.task_id AND s.operation_key=j.operation_key THEN CASE"
+            " WHEN s.status='running' AND s.lease_owner=j.lease_token::text THEN 'reset'"
+            " WHEN s.status='queued' AND s.lease_owner IS NULL AND s.lease_until IS NULL THEN 'idle' END END"
+            " FROM subtitle_jobs s JOIN vr2_jobs j ON j.id=s.id WHERE j.id=$1::uuid FOR UPDATE OF s",
+            1,identity,&row,error)) goto done;
+        if (vr_db_result_rows(row) && vr_db_result_is_null(row,0,0)) {
+            /* Do not refund or clear either lease; repeated startup must not
+             * create duplicate audit entries for the same held claim. */
+            vr_db_result_free(row);row=NULL;
+            if (!download_settlement_command(tx,
+                "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+                " SELECT gen_random_uuid(),$3::uuid,$1::uuid,'job.reboot_held',"
+                " jsonb_build_object('stage','subtitle','reason','subtitle mirror ownership conflict','lease_token',$2::text)"
+                " WHERE NOT EXISTS(SELECT FROM workflow_events WHERE job_id=$1::uuid AND workflow_id=$3::uuid"
+                " AND kind='job.reboot_held' AND details->>'lease_token'=$2)",
+                3,(const char *const[]){id,token,flow},false,error)) goto done;
+            okay=vr_db_transaction_commit(tx,error);tx=NULL;goto done;
+        }
+        const bool reset=vr_db_result_rows(row) && !strcmp(vr_db_result_value(row,0,0,NULL),"reset");
         vr_db_result_free(row);row=NULL;
-        if (subtitle && !download_settlement_command(tx,
-            "UPDATE subtitle_jobs SET status='queued',lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,"
-            " updated_at=now() WHERE id=$1::uuid AND status::text='running'",
-            1,(const char *const[]){id},false,error)) goto done;
-        if (!download_settlement_command(tx,
-            "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
-            " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.reboot_recovered',"
-            " jsonb_build_object('stage',$3::text,'reason','previous host boot ended'))",
-            3,(const char *const[]){flow,id,stage_copy},true,error)) goto done;
-    } else {
-        vr_db_result_free(row);row=NULL;
+        if (reset && !download_settlement_command(tx,
+            "UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,heartbeat_at=NULL,"
+            " updated_at=now() FROM vr2_jobs j WHERE j.id=$1::uuid AND j.lease_token=$2::uuid AND s.id=j.id"
+            " AND s.task_id=j.task_id AND s.operation_key=j.operation_key AND s.lease_owner=j.lease_token::text"
+            " AND s.status='running'",2,identity,true,error)) goto done;
     }
+    if (!download_settlement_command(tx,
+        "UPDATE operation_inbox SET status='pending',attempt_count=GREATEST(0,attempt_count-1),lease_token=NULL,"
+        " lease_owner=NULL,lease_until=NULL,available_at=now(),updated_at=now() WHERE id=$1::uuid AND lease_token=$2::uuid"
+        " AND task_id=$3::uuid AND workflow_id=$4::uuid AND status='running' AND runtime_engine='rust-v2'",
+        4,identity,true,error) || !download_settlement_command(tx,
+        "INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)"
+        " VALUES(gen_random_uuid(),$1::uuid,$2::uuid,'job.reboot_recovered',"
+        " jsonb_build_object('stage',$3::text,'reason','previous host boot ended'))",
+        3,(const char *const[]){flow,id,stage},true,error)) goto done;
     okay=vr_db_transaction_commit(tx,error);tx=NULL;
-    if (okay) *changed=updated==1U;
+    *changed=okay;
     goto done;
 missing:
     vr_error_set(error,VR_ERROR_NOT_FOUND,"previous-boot recovery parent disappeared");
@@ -1159,11 +1181,17 @@ bool vr_worker_requeue_expired_subtitles(vr_db_pool *database,unsigned long *cha
         " AND j.lease_until<=clock_timestamp() AND j.attempt_count<j.max_attempts"
         " AND w.state='running' AND w.generation=j.generation AND w.current_stage=j.stage"
         " AND t.runtime_owner='rust' AND t.status<>'canceled'"
+        /* Do not immediately undo a reboot hold. Exclude live mirrors before
+         * the batch limit, then lock/recheck after the operation row in case
+         * a concurrent heartbeat extended the mirror lease. */
+        " AND NOT EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=j.id AND s.lease_until>clock_timestamp())"
         " ORDER BY j.lease_until,j.id LIMIT 100 FOR UPDATE OF j SKIP LOCKED"
         " ), reset AS ("
         " UPDATE operation_inbox j SET status='pending',lease_token=NULL,lease_until=NULL,"
         " available_at=now(),updated_at=now()"
-        " FROM candidates c WHERE j.id=c.id RETURNING j.id,j.operation_key"
+        " FROM candidates c WHERE j.id=c.id AND (NOT EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=c.id)"
+        " OR EXISTS(SELECT FROM subtitle_jobs s WHERE s.id=c.id AND (s.lease_until IS NULL"
+        " OR s.lease_until<=clock_timestamp()) FOR UPDATE OF s SKIP LOCKED)) RETURNING j.id,j.operation_key"
         " ), mirrored AS ("
         " UPDATE subtitle_jobs s SET status='queued',lease_owner=NULL,lease_until=NULL,"
         " heartbeat_at=NULL,updated_at=now()"

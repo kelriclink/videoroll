@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guarded original Worker startup versus explicit C local reboot recovery."""
+"""Guarded Rust Worker startup versus explicit C local reboot recovery."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
@@ -19,6 +19,7 @@ BOOT=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 OLD=str(uuid4())
 LIVE="'2099-01-01T00:00:00Z'"
 STAMP="'2001-01-01T00:00:00Z'"
+HELD_MIRRORS={"unrelated","foreign-owner","queued-leased"}
 
 def fixture():
     out={}
@@ -39,14 +40,23 @@ def fixture():
             event_flow=seed(source="local")[1] if foreign_flow else w
             sql(f"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details,created_at) VALUES(gen_random_uuid(),'{event_flow}','{j}',{lit(event_kind)},{lit(json.dumps(details))}::jsonb,{STAMP})")
         if mirror:
-            key=f"ordinary-test:{j}" if mirror!="unrelated" else "unrelated"
-            state_="queued" if mirror=="queued" else "running"
-            sql(f"INSERT INTO subtitle_jobs(id,task_id,status,operation_key,lease_owner,lease_until,heartbeat_at,updated_at) VALUES('{j}','{t}','{state_}','{key}','old',{LIVE},{STAMP},{STAMP})")
+            key=f"ordinary-test:{j}" if mirror!="unrelated" else f"unrelated:{j}"
+            state_="queued" if mirror in ("queued","queued-leased") else "running"
+            # A matching owner is the lease token, not the operation's 'old' label.
+            if mirror=="queued":
+                owner=until=heartbeat="NULL"
+            else:
+                owner=lit("old" if mirror=="foreign-owner" else token)
+                until,heartbeat=LIVE,STAMP
+            sql(f"INSERT INTO subtitle_jobs(id,task_id,status,operation_key,lease_owner,lease_until,heartbeat_at,updated_at) VALUES('{j}','{t}','{state_}','{key}',{owner},{until},{heartbeat},{STAMP})")
         out[label]=((t,w,j),expected,mirror)
     for stage in ("download","render","dubbing"):
         add(stage,True,opts={"stage":stage,"workflow_stage":stage})
     add("subtitle",True,mirror="matching")
-    add("unrelated-key",True,mirror="unrelated")
+    add("unrelated-key",False,mirror="unrelated")
+    add("foreign-owner",False,mirror="foreign-owner")
+    add("expired-main-live-foreign-owner",False,mirror="foreign-owner",opts={"until":STAMP})
+    add("queued-leased",False,mirror="queued-leased")
     add("queued-mirror",True,mirror="queued")
     add("current-stage-mismatch",True,opts={"workflow_stage":"render"})
     add("final-attempt-live",True,opts={"attempts":5})
@@ -59,7 +69,7 @@ def fixture():
     add("same-boot",False,event={"boot_id":BOOT})
     add("null-boot",False,event={"boot_id":None})
     add("missing-boot",False,event={"erase_boot":True})
-    add("old-token",False,event={"lease_token":str(uuid4())})
+    add("old-token",False,event={"lease_token":str(uuid4())},mirror="matching")
     add("no-event",False,event=False)
     add("paused",False,opts={"workflow_state":"paused"})
     add("generation",False,opts={"workflow_generation":2})
@@ -93,12 +103,16 @@ def verify(cases,old):
                        available_at=now["job"]["available_at"],updated_at=now["job"]["updated_at"])
             assert now["job"]==job,(label,now["job"],job)
             wanted=prev["mirror"]
-            if mirror in ("matching","unrelated"):
+            if mirror=="matching":
                 wanted=wanted.copy()
                 assert now["mirror"]["updated_at"]!=wanted["updated_at"]
                 wanted.update(status="queued",lease_owner=None,lease_until=None,heartbeat_at=None,updated_at=now["mirror"]["updated_at"])
             assert now["mirror"]==wanted,label
             assert now["events"]==prev["events"]+[["job.reboot_recovered",{"stage":job["stage"],"reason":"previous host boot ended"}]],label
+        elif mirror in HELD_MIRRORS:
+            held=["job.reboot_held",{"stage":"subtitle","reason":"subtitle mirror ownership conflict",
+                                    "lease_token":prev["job"]["lease_token"]}]
+            assert now==dict(prev,events=prev["events"]+[held]),(label,now,prev)
         else:
             assert now==prev,(label,now,prev)
         out[label]=(now["job"]["status"],now["job"]["attempt_count"],now["job"]["lease_token"] is None,
@@ -112,11 +126,17 @@ def run_c(env):
     return p.stdout.strip()
 def recovered():
     return int(sql("SELECT count(*) FROM workflow_events WHERE kind='job.reboot_recovered'"))
+def held():
+    return int(sql("SELECT count(*) FROM workflow_events WHERE kind='job.reboot_held'"))
 def seed_old():
-    item=seed(source="local",state="running",attempts=2,max_attempts=5,until=LIVE,stage="download",workflow_stage="download")
+    item=seed(source="local",state="running",attempts=2,max_attempts=5,until=LIVE,stage="subtitle",workflow_stage="subtitle")
     token=sql(f"SELECT lease_token::text FROM operation_inbox WHERE id='{item[2]}'")
     details=json.dumps({"host":HOST,"boot_id":OLD,"lease_token":token})
-    sql(f"INSERT INTO workflow_events(id,workflow_id,job_id,kind,details) VALUES(gen_random_uuid(),'{item[1]}','{item[2]}','job.claimed',{lit(details)}::jsonb)")
+    sql(f"""INSERT INTO workflow_events(id,workflow_id,job_id,kind,details)
+          VALUES(gen_random_uuid(),'{item[1]}','{item[2]}','job.claimed',{lit(details)}::jsonb);
+        INSERT INTO subtitle_jobs(id,task_id,status,operation_key,lease_owner,lease_until,heartbeat_at)
+          SELECT id,task_id,'running',operation_key,lease_token::text,lease_until,now()
+          FROM operation_inbox WHERE id='{item[2]}'""")
     return item
 
 # Test-only cardinality injection: a nonempty real candidate result is
@@ -162,11 +182,12 @@ def main():
                  GUARD_LOG=str(glog),RUST_LOG="warn")
         rust=fixture();prev={k:snapshot(v[0]) for k,v in rust.items()}
         n=sum(v[1] for v in rust.values())
+        conflicts=sum(v[2] in HELD_MIRRORS for v in rust.values())
         before_claims=sql("SELECT count(*) FROM workflow_events WHERE kind='job.claimed'")
         with (root/"rust-worker.log").open("wb") as stream:
             p=subprocess.Popen([str(f.RUST),"worker"],env=env,stdout=stream,stderr=stream)
             try:
-                wait(lambda:recovered()==n,seconds=30)
+                wait(lambda:recovered()==n and held()==conflicts,seconds=30)
                 assert p.poll() is None
             finally:stop(p)
         assert sql("SELECT count(*) FROM workflow_events WHERE kind='job.claimed'")==before_claims
@@ -179,10 +200,12 @@ def main():
         assert run_c(dict(env,VIDEOROLL_V2_WORKER_GATEWAY=" \u3000\u0085 "))==f"previous-boot recovery: {n}"
         assert recovered()==2*n and verify(c,prev)==reference
         assert run_c(env)=="previous-boot recovery: 0"
+        assert verify(c,prev)==reference
+        assert held()==2*conflicts
         assert sql("SELECT count(*) FROM workflow_events WHERE kind='job.claimed'")==before_claims
-        print("PASS actual Rust startup vs explicit C previous-boot recovery: 27 cases, exact refund/heartbeat/mirror/event/parent, gates and replay",flush=True)
+        print(f"PASS actual Rust startup vs explicit C previous-boot recovery: {len(c)} cases, exact refund/heartbeat/mirror/event/parent, gates and replay",flush=True)
         # Replace the lease while C blocks behind the original task lock.
-        item=seed_old()
+        item=seed_old();before=snapshot(item)
         with subprocess.Popen(["docker","exec","-i",f.CONTAINER,"psql","-U","postgres","-Atq","-v","ON_ERROR_STOP=1"],
                               text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=1) as holder:
             holder.stdin.write(f"BEGIN; SELECT id FROM tasks WHERE id='{item[0]}' FOR UPDATE;\n");holder.stdin.flush()
@@ -191,10 +214,12 @@ def main():
             try:
                 wait(lambda:sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE%'")=="1",seconds=10)
                 token=str(uuid4())
-                holder.stdin.write(f"UPDATE operation_inbox SET lease_token='{token}' WHERE id='{item[2]}'; COMMIT;\n");holder.stdin.flush()
+                holder.stdin.write(f"UPDATE operation_inbox SET lease_token='{token}' WHERE id='{item[2]}'; "
+                                   f"UPDATE subtitle_jobs SET lease_owner='{token}' WHERE id='{item[2]}'; COMMIT;\n");holder.stdin.flush()
                 stdout,stderr=p.communicate(timeout=20)
                 assert p.returncode==0 and stdout.strip()=="previous-boot recovery: 0",(stdout,stderr)
-                assert sql(f"SELECT lease_token::text FROM operation_inbox WHERE id='{item[2]}'")==token
+                before["job"]["lease_token"]=before["mirror"]["lease_owner"]=token
+                assert snapshot(item)==before
                 assert recovered()==2*n
             finally:
                 if p.poll() is None:stop(p)
