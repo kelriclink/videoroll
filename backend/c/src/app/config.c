@@ -24,7 +24,7 @@ const char *vr_config_sau_runtime_dir(void) {
 }
 
 const char *vr_config_sau_cookies_dir(void) {
-    return env_path("SAU_COOKIES_DIR", "/opt/social-auto-upload/cookies");
+    return env_path("SAU_COOKIES_DIR", "/opt/social-auto-upload-rust/cookies");
 }
 
 const char *vr_config_systemctl_path(void) {
