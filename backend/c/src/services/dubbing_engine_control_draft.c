@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "videoroll/dubbing_engine_control_draft.h"
 #include "videoroll/dubbing_batch_settings.h"
+#include "videoroll/config.h"
 #include "videoroll/crypto.h"
 #include <strings.h>
 #include "videoroll/dubbing_status.h"
@@ -27,7 +28,6 @@
 #define REV_CAP 256U
 #define ECHO_GATE "dubbing.index_echo.control"
 #define ECHO_UNIT "videoroll-index-echo.service"
-#define SYSTEMCTL "/usr/bin/systemctl"
 
 typedef struct {
     bool enabled,resident_set,resident,restart,model_set;
@@ -315,23 +315,24 @@ static int64_t ms_now(void){
 /* Only the fixed Index-Echo service is operated through systemd. The child
  * remains owned and unreaped until waitpid finishes. */
 static bool service_verb(bool start,const atomic_bool *cancel){
+    const char *systemctl=vr_config_systemctl_path();
     struct stat executable;
-    if(cancelled(cancel)||!trusted_entry(SYSTEMCTL,false,true)||
-       lstat(SYSTEMCTL,&executable)!=0||executable.st_uid!=0||
+    if(cancelled(cancel)||!trusted_entry(systemctl,false,true)||
+       lstat(systemctl,&executable)!=0||executable.st_uid!=0||
        !S_ISREG(executable.st_mode)||(executable.st_mode&0022U))return false;
     struct sigaction action;
     if(sigaction(SIGCHLD,NULL,&action)||action.sa_handler!=SIG_DFL||(action.sa_flags&SA_NOCLDWAIT))return false;
     int64_t now=ms_now();if(now<0)return false;int64_t deadline=now+100000LL;
     int null=open("/dev/null",O_RDWR|O_CLOEXEC);if(null<0)return false;
     if(null<3){int newfd=fcntl(null,F_DUPFD_CLOEXEC,3);close(null);if(newfd<0)return false;null=newfd;}
-    char *const start_argv[]={(char*)SYSTEMCTL,(char*)"--no-ask-password",(char*)"--no-block",(char*)"start",(char*)ECHO_UNIT,NULL};
-    char *const stop_argv[]={(char*)SYSTEMCTL,(char*)"--no-ask-password",(char*)"stop",(char*)ECHO_UNIT,NULL};
+    char *const start_argv[]={(char*)systemctl,(char*)"--no-ask-password",(char*)"--no-block",(char*)"start",(char*)ECHO_UNIT,NULL};
+    char *const stop_argv[]={(char*)systemctl,(char*)"--no-ask-password",(char*)"stop",(char*)ECHO_UNIT,NULL};
     char *const envp[]={NULL};pid_t parent=getpid();
     pid_t pid=_Fork();
     if(pid==0){
         if(prctl(PR_SET_PDEATHSIG,SIGKILL)||getppid()!=parent||
            dup2(null,0)<0||dup2(null,1)<0||dup2(null,2)<0||close_range(3U,UINT_MAX,0)!=0)_exit(126);
-        execve(SYSTEMCTL,start?start_argv:stop_argv,envp);_exit(127);
+        execve(systemctl,start?start_argv:stop_argv,envp);_exit(127);
     }
     close(null);if(pid<0)return false;
     int status=0;

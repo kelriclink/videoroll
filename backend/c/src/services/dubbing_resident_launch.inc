@@ -1,10 +1,10 @@
 /* Shared with the Rust worker. Keep this start lock through receipt
  * publication, and let the Python bridge take its own CUDA locks. */
+#include "videoroll/config.h"
 #include <pthread.h>
 #include <spawn.h>
 
 #define YD_RESIDENT_LOG "voxcpm-resident.log"
-#define YD_NVIDIA_SMI "/usr/bin/nvidia-smi"
 #define YD_GPU_DETAIL_CAP 128U
 
 static const char *yd_provider_name(yd_provider provider) {
@@ -74,9 +74,10 @@ static void yd_kill_child(pid_t pid, int pidfd) {
 }
 
 static bool yd_gpu_probe(int64_t *mib, const atomic_bool *cancel) {
+    const char *nvidia_smi = vr_config_nvidia_smi_path();
     struct stat st;
-    if (cancelled(cancel) || !yd_child_waitable() || !trusted_entry(YD_NVIDIA_SMI, false, true) ||
-            lstat(YD_NVIDIA_SMI, &st) || st.st_uid != 0 || (st.st_mode & 06022U)) return false;
+    if (cancelled(cancel) || !yd_child_waitable() || !trusted_entry(nvidia_smi, false, true) ||
+            lstat(nvidia_smi, &st) || st.st_uid != 0 || (st.st_mode & 06022U)) return false;
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC)) return false;
     pid_t pid = 0;
@@ -88,7 +89,7 @@ static bool yd_gpu_probe(int64_t *mib, const atomic_bool *cancel) {
         if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
         if (!rc) rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
         if (!rc) rc = posix_spawn_file_actions_addclosefrom_np(&actions, 3);
-        char *argv[] = {YD_NVIDIA_SMI, "--query-gpu=memory.free", "--format=csv,noheader,nounits", NULL};
+        char *argv[] = {(char *)nvidia_smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits", NULL};
         char *env[] = {"LC_ALL=C", NULL};
         if (!rc) rc = posix_spawn(&pid, argv[0], &actions, NULL, argv, env);
         (void)posix_spawn_file_actions_destroy(&actions);

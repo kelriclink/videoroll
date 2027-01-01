@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "videoroll/local_embedding_execution.h"
+#include "videoroll/config.h"
 #include "videoroll/crypto.h"
 #include "videoroll/management.h"
 #include "local_inference_transport.h"
@@ -22,7 +23,6 @@
 
 #define MODEL_PATH_MAX 4096U
 #define MODEL_NAME_MAX (96U * 4U)
-#define DEFAULT_MODEL_ROOT "/models/embeddings"
 
 static vr_embed_exec_outcome fail(vr_error *e, vr_error_code code, const char *message,
     vr_embed_exec_outcome outcome) {
@@ -169,10 +169,11 @@ vr_embed_exec_outcome vr_local_embedding_execute(const char *model_dir, const ch
     vr_json_value value = NULL;
     vr_embed_exec_outcome outcome = VR_EMBED_EXEC_FAILED;
     vr_error_set(e, VR_ERROR_UNAVAILABLE, "local model not downloaded or unavailable");
+    const char *model_root = vr_config_embedding_model_root();
     const char *trusted = getenv("SUBTITLE_RAG_EMBEDDING_MODEL_DIR");
-    root = canonical_directory(trusted ? trusted : DEFAULT_MODEL_ROOT);
+    root = canonical_directory(trusted ? trusted : model_root);
     if (!root || !strcmp(root, "/")) goto done;
-    dir = !strcmp(model_dir, DEFAULT_MODEL_ROOT) ? strdup(root) : canonical_directory(model_dir);
+    dir = !strcmp(model_dir, model_root) ? strdup(root) : canonical_directory(model_dir);
     if (!dir) goto done;
     size_t root_len = strlen(root);
     if (strncmp(dir, root, root_len) || (dir[root_len] && dir[root_len] != '/')) {
