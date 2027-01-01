@@ -27,7 +27,6 @@
 #define ENGINE_BODY_CAP (2U*1024U*1024U)
 #define REV_CAP 256U
 #define ECHO_GATE "dubbing.index_echo.control"
-#define ECHO_UNIT "videoroll-index-echo.service"
 
 typedef struct {
     bool enabled,resident_set,resident,restart,model_set;
@@ -223,8 +222,8 @@ static bool echo_installed(const char *runtime){
     return ok;
 }
 static bool export_installed(int model){
-    const char *path=model==MODEL_2B?"/4t/ai-models/Index-Echo-S2ST-2B":
-        model==MODEL_9B?"/4t/ai-models/Index-Echo-S2ST-9B":NULL;
+    const char *path=model==MODEL_2B?vr_config_index_echo_2b_model_dir():
+        model==MODEL_9B?vr_config_index_echo_9b_model_dir():NULL;
     if(!path)return false;
     int fd=trusted_dir(path,false);if(fd<0)return false;
     static const char *const files[]={"modeling_dubbing.py","config.json","SHA256SUMS.txt"};
@@ -312,10 +311,11 @@ static int64_t ms_now(void){
     struct timespec ts;
     return clock_gettime(CLOCK_MONOTONIC,&ts)==0?(int64_t)ts.tv_sec*1000LL+ts.tv_nsec/1000000LL:-1;
 }
-/* Only the fixed Index-Echo service is operated through systemd. The child
- * remains owned and unreaped until waitpid finishes. */
+/* Only the operator-configured Index-Echo service is operated through systemd.
+ * The child remains owned and unreaped until waitpid finishes. */
 static bool service_verb(bool start,const atomic_bool *cancel){
     const char *systemctl=vr_config_systemctl_path();
+    const char *unit=vr_config_index_echo_service_unit();
     struct stat executable;
     if(cancelled(cancel)||!trusted_entry(systemctl,false,true)||
        lstat(systemctl,&executable)!=0||executable.st_uid!=0||
@@ -325,8 +325,8 @@ static bool service_verb(bool start,const atomic_bool *cancel){
     int64_t now=ms_now();if(now<0)return false;int64_t deadline=now+100000LL;
     int null=open("/dev/null",O_RDWR|O_CLOEXEC);if(null<0)return false;
     if(null<3){int newfd=fcntl(null,F_DUPFD_CLOEXEC,3);close(null);if(newfd<0)return false;null=newfd;}
-    char *const start_argv[]={(char*)systemctl,(char*)"--no-ask-password",(char*)"--no-block",(char*)"start",(char*)ECHO_UNIT,NULL};
-    char *const stop_argv[]={(char*)systemctl,(char*)"--no-ask-password",(char*)"stop",(char*)ECHO_UNIT,NULL};
+    char *const start_argv[]={(char*)systemctl,(char*)"--no-ask-password",(char*)"--no-block",(char*)"start",(char*)unit,NULL};
+    char *const stop_argv[]={(char*)systemctl,(char*)"--no-ask-password",(char*)"stop",(char*)unit,NULL};
     char *const envp[]={NULL};pid_t parent=getpid();
     pid_t pid=_Fork();
     if(pid==0){

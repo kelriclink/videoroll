@@ -49,6 +49,9 @@ typedef struct {
     const char *systemctl_path;
     const char *nvidia_smi_path;
     const char *embedding_model_root;
+    const char *index_echo_2b_model_dir;
+    const char *index_echo_9b_model_dir;
+    const char *index_echo_service_unit;
     char bind_host[VR_CONFIG_HOST_CAPACITY];
     uint16_t bind_port;
     uint32_t worker_count;
@@ -94,6 +97,9 @@ const char *vr_config_sau_cookies_dir(void);
 const char *vr_config_systemctl_path(void);
 const char *vr_config_nvidia_smi_path(void);
 const char *vr_config_embedding_model_root(void);
+const char *vr_config_index_echo_2b_model_dir(void);
+const char *vr_config_index_echo_9b_model_dir(void);
+const char *vr_config_index_echo_service_unit(void);
 /* Copies SAU_EXECUTABLE or derives <SAU_RUNTIME_DIR>/.venv/bin/sau.
  * Reports an error rather than truncating when output_capacity is too small. */
 bool vr_config_sau_executable(char *output, size_t output_capacity, vr_error *error);

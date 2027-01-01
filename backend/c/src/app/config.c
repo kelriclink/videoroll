@@ -39,6 +39,18 @@ const char *vr_config_embedding_model_root(void) {
     return env_path("EMBEDDING_MODEL_ROOT", "/models/embeddings");
 }
 
+const char *vr_config_index_echo_2b_model_dir(void) {
+    return env_path("INDEX_ECHO_2B_MODEL_DIR", "/4t/ai-models/Index-Echo-S2ST-2B");
+}
+
+const char *vr_config_index_echo_9b_model_dir(void) {
+    return env_path("INDEX_ECHO_9B_MODEL_DIR", "/4t/ai-models/Index-Echo-S2ST-9B");
+}
+
+const char *vr_config_index_echo_service_unit(void) {
+    return env_path("INDEX_ECHO_SERVICE_UNIT", "videoroll-index-echo.service");
+}
+
 bool vr_config_sau_executable(char *output, size_t output_capacity, vr_error *error) {
     static const char suffix[] = "/.venv/bin/sau";
     if (!output || output_capacity == 0U) {
@@ -70,6 +82,9 @@ static bool load_paths(vr_config *config, vr_error *error) {
     config->systemctl_path = vr_config_systemctl_path();
     config->nvidia_smi_path = vr_config_nvidia_smi_path();
     config->embedding_model_root = vr_config_embedding_model_root();
+    config->index_echo_2b_model_dir = vr_config_index_echo_2b_model_dir();
+    config->index_echo_9b_model_dir = vr_config_index_echo_9b_model_dir();
+    config->index_echo_service_unit = vr_config_index_echo_service_unit();
     if (!vr_config_sau_executable(config->resolved_sau_executable,
                                  sizeof(config->resolved_sau_executable), error)) return false;
     config->sau_executable = config->resolved_sau_executable;
