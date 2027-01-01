@@ -2,10 +2,14 @@
 #include "videoroll/sau_check_process_draft.h"
 #include "videoroll/secret_compat.h"
 #include "videoroll/crypto.h"
+#include "videoroll/config.h"
 #include "sau_process_bridge_internal.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <limits.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,12 +20,51 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#define ROOT "/opt/social-auto-upload-rust"
-#define EXE ROOT "/.venv/bin/sau"
+struct sau_paths {
+    char root[PATH_MAX],cookies[PATH_MAX],executable[PATH_MAX];
+    char path_env[PATH_MAX+64],home_env[PATH_MAX+8],cookies_env[PATH_MAX+20];
+};
+static bool configured_directory(char *out,size_t cap,const char *path){
+    if(!path||path[0]!='/'||strlen(path)>=cap)return false;
+    for(const char *s=path;*s;){
+        while(*s=='/')s++;
+        const char *end=strchr(s,'/');size_t n=end?(size_t)(end-s):strlen(s);
+        if((n==1U&&s[0]=='.')||(n==2U&&s[0]=='.'&&s[1]=='.'))return false;
+        s+=n;
+    }
+    strcpy(out,path);size_t n=strlen(out);while(n>1U&&out[n-1U]=='/')out[--n]=0;return true;
+}
+static bool load_paths(struct sau_paths *p,vr_error *e){
+    if(!configured_directory(p->root,sizeof(p->root),vr_config_sau_runtime_dir())||
+       !configured_directory(p->cookies,sizeof(p->cookies),vr_config_sau_cookies_dir())||
+       !vr_config_sau_executable(p->executable,sizeof(p->executable),e)||p->executable[0]!='/')return false;
+    int a=snprintf(p->path_env,sizeof(p->path_env),"PATH=%s/.venv/bin:/usr/bin:/bin",p->root);
+    int b=snprintf(p->home_env,sizeof(p->home_env),"HOME=%s",p->root);
+    int c=snprintf(p->cookies_env,sizeof(p->cookies_env),"SAU_COOKIES_DIR=%s",p->cookies);
+    return a>0&&(size_t)a<sizeof(p->path_env)&&b>0&&(size_t)b<sizeof(p->home_env)&&c>0&&(size_t)c<sizeof(p->cookies_env);
+}
+/* Configuration selects paths, never authority: pin a real private service
+ * directory and compare its no-follow descriptor with both lstat and material. */
+static bool directory_path_same(const char *path,const struct stat *expected){
+    struct passwd pw,*user=NULL;struct group gr,*group=NULL;char pb[16384],gb[16384];
+    struct stat before,opened,after;
+    if(getpwnam_r("videoroll",&pw,pb,sizeof(pb),&user)||!user||
+       getgrnam_r("videoroll",&gr,gb,sizeof(gb),&group)||!group||
+       lstat(path,&before)||!S_ISDIR(before.st_mode)||before.st_uid!=pw.pw_uid||before.st_gid!=gr.gr_gid||
+       (before.st_mode&07777U)!=0700U)return false;
+    int fd=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return false;
+    bool ok=fstat(fd,&opened)==0&&lstat(path,&after)==0;
+    const struct stat *rows[]={&opened,&after,expected};
+    for(size_t i=0;ok&&i<3U;i++){const struct stat *s=rows[i];
+        ok=s&&S_ISDIR(s->st_mode)&&s->st_dev==before.st_dev&&s->st_ino==before.st_ino&&
+           s->st_uid==before.st_uid&&s->st_gid==before.st_gid&&s->st_mode==before.st_mode&&s->st_nlink==before.st_nlink;}
+    close(fd);return ok;
+}
 #define STATE_MAX (1024U*1024U)
 #define ENCODED_MAX (2U*STATE_MAX+11U)
 struct vr_sau_check_process {
     vr_sau_check_process_operator op;vr_sau_check_runtime rt;vr_db_pool *db;
+    struct sau_paths paths;
     char operation[37],account[37],platform[16],name[65],leaf[100],attempt[24],lease[96],rotation[96];
     char *old,*new_secret;size_t old_n,new_n;
     bool have_rotation,runtime_ready,uncertain,created,ready,terminal,committed,refreshed;
@@ -54,8 +97,8 @@ static bool fd_same(int fd,const struct stat *s,bool reg,bool content){struct st
 static bool path_same(const char *path,const struct stat *s,bool reg,bool content){struct stat a;return lstat(path,&a)==0&&same(&a,s,reg,content);}
 static bool runtime(vr_sau_check_process *p,vr_error *e){
     vr_sau_check_runtime *r=&p->rt;struct stat a;
-    return private_ns()&&p->op.current_runtime(p->op.context,r,e)&&fd_same(r->executable,&r->es,true,true)&&path_same(EXE,&r->es,true,true)&&
-        fd_same(r->cwd,&r->ds,false,false)&&path_same(ROOT,&r->ds,false,false)&&fd_same(r->cookies,&r->cs,false,false)&&path_same(ROOT "/cookies",&r->cs,false,false)&&
+    return private_ns()&&p->op.current_runtime(p->op.context,r,e)&&fd_same(r->executable,&r->es,true,true)&&path_same(p->paths.executable,&r->es,true,true)&&
+        fd_same(r->cwd,&r->ds,false,false)&&directory_path_same(p->paths.root,&r->ds)&&fd_same(r->cookies,&r->cs,false,false)&&directory_path_same(p->paths.cookies,&r->cs)&&
         fd_same(r->lock,&r->ls,true,true)&&fstatat(r->cookies,".videoroll-native-check.lock",&a,AT_SYMLINK_NOFOLLOW)==0&&same(&a,&r->ls,true,true)&&
         r->cs.st_uid==geteuid()&&!(r->cs.st_mode&0077)&&r->ls.st_uid==geteuid()&&r->ls.st_nlink==1;
 }
@@ -173,8 +216,8 @@ static void execute(vr_sau_check_process *p,int gate,int err,int nullfd,pid_t pa
 #endif
     if(fcntl(p->rt.executable,F_SETFD,0)!=0)failure(err);
     sigset_t empty;sigemptyset(&empty);if(sigprocmask(SIG_SETMASK,&empty,NULL)!=0)failure(err);
-    char *const argv[]={EXE,p->platform,"check","--account",p->name,NULL};
-    char *const env[]={"PATH=" ROOT "/.venv/bin:/usr/bin:/bin","HOME=" ROOT,"DISPLAY=:99","LANG=C.UTF-8",NULL};
+    char *const argv[]={p->paths.executable,p->platform,"check","--account",p->name,NULL};
+    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,"DISPLAY=:99","LANG=C.UTF-8",NULL};
 #ifdef SYS_execveat
     syscall(SYS_execveat,p->rt.executable,"",argv,env,AT_EMPTY_PATH);
 #endif
@@ -264,6 +307,7 @@ vr_sau_check_process_result vr_sau_check_process_tick_draft(vr_db_pool *db,const
     if(e)vr_error_set(e,VR_ERROR_CONFLICT,"SAU check private outcome not qualified");
     vr_error hidden={0};e=&hidden;
     vr_sau_check_process *p=calloc(1,sizeof(*p));if(!p)return VR_SAU_CHECK_HELD;p->op=*op;p->db=db;p->cookie=-1;
+    if(!load_paths(&p->paths,e)){free(p);return VR_SAU_CHECK_HELD;}
     p->rt.executable=p->rt.cwd=p->rt.cookies=p->rt.lock=-1;
     if(!op->prepare(op->context,&p->rt,e)){*out=p;return VR_SAU_CHECK_UNKNOWN_RETAINED;}
     p->runtime_ready=true;

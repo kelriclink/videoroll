@@ -3,12 +3,15 @@
 #include "sau_process_bridge_internal.h"
 #include "videoroll/sau_config_policy.h"
 #include "videoroll/crypto.h"
+#include "videoroll/config.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <signal.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,10 +28,49 @@
 #define META_MAX (2U*1024U*1024U)
 #define STATE_MAX (1024U*1024U)
 #define ARG_MAX_LOCAL 131072U
-#define RUNTIME "/opt/social-auto-upload-rust"
-#define EXECUTABLE RUNTIME "/.venv/bin/sau"
+struct sau_paths {
+    char root[PATH_MAX],cookies[PATH_MAX],executable[PATH_MAX];
+    char path_env[PATH_MAX+64],home_env[PATH_MAX+8],cookies_env[PATH_MAX+20];
+};
+static bool configured_directory(char *out,size_t cap,const char *path){
+    if(!path||path[0]!='/'||strlen(path)>=cap)return false;
+    for(const char *s=path;*s;){
+        while(*s=='/')s++;
+        const char *end=strchr(s,'/');size_t n=end?(size_t)(end-s):strlen(s);
+        if((n==1U&&s[0]=='.')||(n==2U&&s[0]=='.'&&s[1]=='.'))return false;
+        s+=n;
+    }
+    strcpy(out,path);size_t n=strlen(out);while(n>1U&&out[n-1U]=='/')out[--n]=0;return true;
+}
+static bool load_paths(struct sau_paths *p,vr_error *e){
+    if(!configured_directory(p->root,sizeof(p->root),vr_config_sau_runtime_dir())||
+       !configured_directory(p->cookies,sizeof(p->cookies),vr_config_sau_cookies_dir())||
+       !vr_config_sau_executable(p->executable,sizeof(p->executable),e)||p->executable[0]!='/')return false;
+    int a=snprintf(p->path_env,sizeof(p->path_env),"PATH=%s/.venv/bin:/usr/bin:/bin",p->root);
+    int b=snprintf(p->home_env,sizeof(p->home_env),"HOME=%s",p->root);
+    int c=snprintf(p->cookies_env,sizeof(p->cookies_env),"SAU_COOKIES_DIR=%s",p->cookies);
+    return a>0&&(size_t)a<sizeof(p->path_env)&&b>0&&(size_t)b<sizeof(p->home_env)&&c>0&&(size_t)c<sizeof(p->cookies_env);
+}
+/* Configuration selects paths, never authority: pin a real private service
+ * directory and compare its no-follow descriptor with both lstat and material. */
+static bool directory_path_same(const char *path,const struct stat *expected){
+    struct passwd pw,*user=NULL;struct group gr,*group=NULL;char pb[16384],gb[16384];
+    struct stat before,opened,after;
+    if(getpwnam_r("videoroll",&pw,pb,sizeof(pb),&user)||!user||
+       getgrnam_r("videoroll",&gr,gb,sizeof(gb),&group)||!group||
+       lstat(path,&before)||!S_ISDIR(before.st_mode)||before.st_uid!=pw.pw_uid||before.st_gid!=gr.gr_gid||
+       (before.st_mode&07777U)!=0700U)return false;
+    int fd=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return false;
+    bool ok=fstat(fd,&opened)==0&&lstat(path,&after)==0;
+    const struct stat *rows[]={&opened,&after,expected};
+    for(size_t i=0;ok&&i<3U;i++){const struct stat *s=rows[i];
+        ok=s&&S_ISDIR(s->st_mode)&&s->st_dev==before.st_dev&&s->st_ino==before.st_ino&&
+           s->st_uid==before.st_uid&&s->st_gid==before.st_gid&&s->st_mode==before.st_mode&&s->st_nlink==before.st_nlink;}
+    close(fd);return ok;
+}
 struct vr_sau_process_draft{
     vr_sau_process_operator op;
+    struct sau_paths paths;
     vr_sau_draft_work work;
     char meta_hash[65],name_hash[65],credential_hash[65],started[96],rotation[96];
     char account[65],cookie_name[100],cookie_hash[65],refresh_hash[65],video_path[96],cover_path[96];
@@ -167,7 +209,7 @@ static bool args(vr_sau_process_draft *p,const char *metadata,size_t n){
     char *tags=NULL,*schedule=trimmed(text(yyjson_obj_get(yyjson_obj_get(root,"platform_options"),"schedule")));
     if(!title||!*title||!desc||!schedule||!cover_key||!video_key||!*video_key||
        (!dy&&*cover_key&&p->cover<0)||!tag_list(yyjson_obj_get(m,"tags"),dy,&tags))goto done;
-    if(!arg(p,EXECUTABLE)||!arg(p,p->work.platform)||!arg(p,"upload-video")||!arg(p,"--account")||!arg(p,p->account)||
+    if(!arg(p,p->paths.executable)||!arg(p,p->work.platform)||!arg(p,"upload-video")||!arg(p,"--account")||!arg(p,p->account)||
        !arg(p,"--file")||!arg(p,p->video_path)||!arg(p,"--title")||!arg(p,title)||!arg(p,"--desc")||!arg(p,desc))goto done;
     if(tags&&(!arg(p,"--tags")||!arg(p,tags)))goto done;
     if(!dy&&*cover_key&&(!arg(p,"--thumbnail")||!arg(p,p->cover_path)))goto done;
@@ -206,17 +248,18 @@ static bool cookie_create(vr_sau_process_draft *p,const unsigned char *bytes,siz
     return fsync(fd)==0&&fsync(p->cookies)==0&&cookie_identity(p,NULL);
 }
 static bool handles(vr_sau_process_draft *p){
-    if(!private_mount()||!path_same(EXECUTABLE,&p->es,true)||!path_same(RUNTIME,&p->ds,false)||
+    if(!private_mount()||!path_same(p->paths.executable,&p->es,true)||!directory_path_same(p->paths.root,&p->ds)||
+       !directory_path_same(p->paths.cookies,&p->cs)||
        !fd_same(p->executable,&p->es,true)||!fd_same(p->cwd,&p->ds,false)||!fd_same(p->cookies,&p->cs,false)||
        !fd_same(p->video,&p->vs,true)||(p->cover>=0&&!fd_same(p->cover,&p->ts,true)))return false;
-    struct stat c;return fstatat(p->cwd,"cookies",&c,AT_SYMLINK_NOFOLLOW)==0&&same(&c,&p->cs,false)&&
-       c.st_uid==geteuid()&&!(c.st_mode&0077)&&cookie_identity(p,NULL);
+    return p->cs.st_uid==geteuid()&&!(p->cs.st_mode&0077)&&cookie_identity(p,NULL);
 }
 bool vr_sau_process_draft_new(const vr_sau_process_operator *op,vr_sau_process_draft **out,vr_error *e){
     if(!enabled()||!out||*out||!op||!op->prepare||!op->release_material||!op->authorize_started||!op->attach_child||
        !op->prove_cleanup||!op->claim_reaper||!op->check_reaper||!op->release_reaper||!private_mount())
         return hold(e,"SAU process operator not qualified");
     vr_sau_process_draft *p=calloc(1,sizeof(*p));if(!p)return hold(e,"SAU process proof allocation failed");
+    if(!load_paths(&p->paths,e)){free(p);return hold(e,"SAU configured paths not qualified");}
     p->op=*op;p->executable=p->cwd=p->cookies=p->video=p->cover=p->cookie=-1;*out=p;return true;
 }
 bool vr_sau_process_preflight_draft(void *context,const vr_sau_worker_claim_view *v,const atomic_bool *cancel,vr_error *e){
@@ -234,7 +277,8 @@ bool vr_sau_process_preflight_draft(void *context,const vr_sau_worker_claim_view
        !vr_sau_account_name(m.raw_account_name,strlen(m.raw_account_name),p->account)||
        !digest(m.stored_credential_sha256)||strcmp(m.stored_credential_sha256,v->stored_credential_sha256)||
        !m.timeout_seconds||m.timeout_seconds>14400U||m.video.st_size<=0||
-       (m.cover_fd>=0&&m.cover.st_size<=0)||!path_same(EXECUTABLE,&m.executable,true)||!path_same(RUNTIME,&m.cwd,false)||
+       (m.cover_fd>=0&&m.cover.st_size<=0)||!path_same(p->paths.executable,&m.executable,true)||
+       !directory_path_same(p->paths.root,&m.cwd)||!directory_path_same(p->paths.cookies,&m.cookies)||
        m.cookies.st_uid!=geteuid()||(m.cookies.st_mode&0077)||!state_shape(m.storage_state,m.storage_state_length,true))goto done;
     p->work=*v->work;memcpy(p->meta_hash,v->metadata_sha256,65);memcpy(p->name_hash,v->account_name_sha256,65);
     memcpy(p->credential_hash,v->stored_credential_sha256,65);if(v->rotated_at)memcpy(p->rotation,v->rotated_at,strlen(v->rotated_at)+1U);
@@ -242,7 +286,6 @@ bool vr_sau_process_preflight_draft(void *context,const vr_sau_worker_claim_view
     p->executable=dup_owned(m.executable_fd,&p->es,true);p->cwd=dup_owned(m.cwd_fd,&p->ds,false);p->cookies=dup_owned(m.cookies_fd,&p->cs,false);
     p->video=dup_owned(m.video_fd,&p->vs,true);if(m.cover_fd>=0)p->cover=dup_owned(m.cover_fd,&p->ts,true);
     if(p->executable<0||p->cwd<0||p->cookies<0||p->video<0||(m.cover_fd>=0&&p->cover<0))goto done;
-    struct stat dir;if(fstatat(p->cwd,"cookies",&dir,AT_SYMLINK_NOFOLLOW)!=0||!same(&dir,&p->cs,false))goto done;
     int a=snprintf(p->cookie_name,sizeof(p->cookie_name),"%s_%s.json",p->work.platform,p->account);
     int b=snprintf(p->video_path,sizeof(p->video_path),"/proc/%ld/fd/%d",(long)getpid(),p->video);
     int c=snprintf(p->cover_path,sizeof(p->cover_path),"/proc/%ld/fd/%d",(long)getpid(),p->cover);
@@ -277,7 +320,7 @@ static void child_exec(vr_sau_process_draft *p,int start,int err,int nullfd,pid_
 #endif
     if(fcntl(p->executable,F_SETFD,0)!=0)child_failure(err);
     sigset_t empty;sigemptyset(&empty);if(sigprocmask(SIG_SETMASK,&empty,NULL)!=0)child_failure(err);
-    char *const env[]={"PATH=" RUNTIME "/.venv/bin:/usr/bin:/bin","HOME=" RUNTIME,"DISPLAY=:99","LANG=C.UTF-8",NULL};
+    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,"DISPLAY=:99","LANG=C.UTF-8",NULL};
 #ifdef SYS_execveat
     syscall(SYS_execveat,p->executable,"",p->argv,env,AT_EMPTY_PATH);
 #endif
