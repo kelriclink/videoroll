@@ -10,6 +10,7 @@
 #define VR_CONFIG_HOST_CAPACITY 46U
 #define VR_CONFIG_NORMALIZED_DSN_CAPACITY 8192U
 #define VR_CONFIG_COOKIE_PATH_CAPACITY 4096U
+#define VR_CONFIG_EXECUTABLE_PATH_CAPACITY 4096U
 
 typedef struct {
     const char *database_url;
@@ -42,6 +43,12 @@ typedef struct {
     const char *playout_root;
     const char *trusted_proxy_cidrs;
     const char *trusted_proxy_hosts;
+    const char *sau_runtime_dir;
+    const char *sau_cookies_dir;
+    const char *sau_executable;
+    const char *systemctl_path;
+    const char *nvidia_smi_path;
+    const char *embedding_model_root;
     char bind_host[VR_CONFIG_HOST_CAPACITY];
     uint16_t bind_port;
     uint32_t worker_count;
@@ -72,11 +79,24 @@ typedef struct {
     char normalized_database_url[VR_CONFIG_NORMALIZED_DSN_CAPACITY];
     /* Backing storage when YOUTUBE_COOKIE_FILE has trailing whitespace. */
     char normalized_youtube_cookie_file[VR_CONFIG_COOKIE_PATH_CAPACITY];
+    /* Backing storage for explicit or runtime-derived SAU_EXECUTABLE. */
+    char resolved_sau_executable[VR_CONFIG_EXECUTABLE_PATH_CAPACITY];
 } vr_config;
 
 /* Environment strings are borrowed and must not be changed after load.
  * For a shallow copy, the originally loaded config must remain alive. */
 bool vr_config_load(vr_config *config, vr_error *error);
+/* Lightweight path accessors: no database, service token or filesystem access.
+ * Unset/empty values use deployment-compatible defaults. Returned strings are
+ * borrowed, so the environment must not change while callers use them. */
+const char *vr_config_sau_runtime_dir(void);
+const char *vr_config_sau_cookies_dir(void);
+const char *vr_config_systemctl_path(void);
+const char *vr_config_nvidia_smi_path(void);
+const char *vr_config_embedding_model_root(void);
+/* Copies SAU_EXECUTABLE or derives <SAU_RUNTIME_DIR>/.venv/bin/sau.
+ * Reports an error rather than truncating when output_capacity is too small. */
+bool vr_config_sau_executable(char *output, size_t output_capacity, vr_error *error);
 /* Lexical path validation only; actual owner/permissions checked at HTTP startup. */
 bool vr_config_socket_path_valid(const char *path);
 /* Standalone egress role has no orchestrator DB/storage/token dependency. */

@@ -14,6 +14,68 @@ static const char *env_nonempty(const char *name) {
     return value != NULL && value[0] != '\0' ? value : NULL;
 }
 
+static const char *env_path(const char *name, const char *fallback) {
+    const char *value = env_nonempty(name);
+    return value ? value : fallback;
+}
+
+const char *vr_config_sau_runtime_dir(void) {
+    return env_path("SAU_RUNTIME_DIR", "/opt/social-auto-upload-rust");
+}
+
+const char *vr_config_sau_cookies_dir(void) {
+    return env_path("SAU_COOKIES_DIR", "/opt/social-auto-upload/cookies");
+}
+
+const char *vr_config_systemctl_path(void) {
+    return env_path("SYSTEMCTL_PATH", "/usr/bin/systemctl");
+}
+
+const char *vr_config_nvidia_smi_path(void) {
+    return env_path("NVIDIA_SMI_PATH", "/usr/bin/nvidia-smi");
+}
+
+const char *vr_config_embedding_model_root(void) {
+    return env_path("EMBEDDING_MODEL_ROOT", "/models/embeddings");
+}
+
+bool vr_config_sau_executable(char *output, size_t output_capacity, vr_error *error) {
+    static const char suffix[] = "/.venv/bin/sau";
+    if (!output || output_capacity == 0U) {
+        vr_error_set(error, VR_ERROR_INVALID_ARGUMENT, "SAU executable output must not be empty");
+        return false;
+    }
+    output[0] = '\0';
+    const char *explicit_path = env_nonempty("SAU_EXECUTABLE");
+    const char *base = explicit_path ? explicit_path : vr_config_sau_runtime_dir();
+    size_t length = strlen(base);
+    /* Keep a single separator, including when the configured runtime is '/'. */
+    if (!explicit_path) while (length > 0U && base[length - 1U] == '/') --length;
+    const size_t suffix_length = explicit_path ? 0U : sizeof(suffix) - 1U;
+    if (length >= output_capacity || suffix_length >= output_capacity - length) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                     "SAU_EXECUTABLE or derived SAU runtime executable path is too long");
+        return false;
+    }
+    memcpy(output, base, length);
+    if (suffix_length) memcpy(output + length, suffix, suffix_length);
+    output[length + suffix_length] = '\0';
+    vr_error_clear(error);
+    return true;
+}
+
+static bool load_paths(vr_config *config, vr_error *error) {
+    config->sau_runtime_dir = vr_config_sau_runtime_dir();
+    config->sau_cookies_dir = vr_config_sau_cookies_dir();
+    config->systemctl_path = vr_config_systemctl_path();
+    config->nvidia_smi_path = vr_config_nvidia_smi_path();
+    config->embedding_model_root = vr_config_embedding_model_root();
+    if (!vr_config_sau_executable(config->resolved_sau_executable,
+                                 sizeof(config->resolved_sau_executable), error)) return false;
+    config->sau_executable = config->resolved_sau_executable;
+    return true;
+}
+
 static bool load_database_url(vr_config *config, vr_error *error) {
     static const char scheme[] = "postgresql://";
     static const char *const aliases[] = {
@@ -266,6 +328,7 @@ bool vr_config_load_desktop_authorizer(vr_config *config, vr_error *error) {
         return false;
     }
     memset(config, 0, sizeof(*config));
+    if (!load_paths(config, error)) return false;
     if (!load_database_url(config, error)) return false;
     config->legacy_internal_secret = env_nonempty("INTERNAL_API_SECRET");
     if (!config->legacy_internal_secret) {
@@ -294,6 +357,7 @@ bool vr_config_load_egress(vr_config *config, vr_error *error) {
         return false;
     }
     memset(config, 0, sizeof(*config));
+    if (!load_paths(config, error)) return false;
     config->legacy_internal_secret = env_nonempty("INTERNAL_API_SECRET");
     if (!vr_config_validate_internal_service(config, error)) return false;
     const char *bind = getenv("VIDEOROLL_V2_EGRESS_BIND");
@@ -323,6 +387,7 @@ bool vr_config_load_egress(vr_config *config, vr_error *error) {
 bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
     if(!config){vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"config output must not be NULL");return false;}
     memset(config,0,sizeof(*config));
+    if(!load_paths(config,error))return false;
     if(!load_database_url(config,error))return false;
     config->legacy_internal_secret=env_nonempty("INTERNAL_API_SECRET");
     if(!vr_config_validate_internal_service(config,error))return false;
@@ -416,6 +481,7 @@ bool vr_config_load(vr_config *config, vr_error *error) {
     memset(config, 0, sizeof(*config));
     vr_error_clear(error);
 
+    if (!load_paths(config, error)) return false;
     if (!load_database_url(config, error)) return false;
     config->storage_root = getenv("VIDEOROLL_V2_STORAGE_ROOT");
     if (config->storage_root == NULL) {
