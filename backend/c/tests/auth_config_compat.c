@@ -80,6 +80,91 @@ static void config_compat(void) {
     assert(strcmp(plain_token, padded_token) == 0);
 }
 
+static void config_path_defaults(void) {
+    char executable[VR_CONFIG_EXECUTABLE_PATH_CAPACITY];
+    vr_error error;
+    assert(strcmp(vr_config_sau_runtime_dir(), "/opt/social-auto-upload-rust") == 0);
+    assert(strcmp(vr_config_sau_cookies_dir(), "/opt/social-auto-upload-rust/cookies") == 0);
+    assert(strcmp(vr_config_systemctl_path(), "/usr/bin/systemctl") == 0);
+    assert(strcmp(vr_config_nvidia_smi_path(), "/usr/bin/nvidia-smi") == 0);
+    assert(strcmp(vr_config_embedding_model_root(), "/models/embeddings") == 0);
+    assert(vr_config_sau_executable(executable, sizeof(executable), &error));
+    assert(strcmp(executable, "/opt/social-auto-upload-rust/.venv/bin/sau") == 0);
+    assert(error.code == VR_ERROR_NONE);
+}
+
+static void config_path_fields(const vr_config *cfg) {
+    assert(strcmp(cfg->sau_runtime_dir, "/fixture/runtime with spaces///") == 0);
+    assert(strcmp(cfg->sau_cookies_dir, "/fixture/cookies") == 0);
+    assert(strcmp(cfg->sau_executable, "/fixture/runtime with spaces/.venv/bin/sau") == 0);
+    assert(strcmp(cfg->systemctl_path, "/fixture/systemctl") == 0);
+    assert(strcmp(cfg->nvidia_smi_path, "/fixture/nvidia-smi") == 0);
+    assert(strcmp(cfg->embedding_model_root, "/fixture/models") == 0);
+}
+
+static void config_paths(void) {
+    static const char *const keys[] = {"SAU_RUNTIME_DIR", "SAU_COOKIES_DIR", "SAU_EXECUTABLE",
+        "SYSTEMCTL_PATH", "NVIDIA_SMI_PATH", "EMBEDDING_MODEL_ROOT"};
+    char executable[VR_CONFIG_EXECUTABLE_PATH_CAPACITY];
+    vr_config cfg;
+    vr_error error;
+    /* Lightweight accessors work without any DB/storage/service credentials. */
+    env("DATABASE_URL", NULL);
+    env("VIDEOROLL_V2_STORAGE_ROOT", NULL);
+    env("VIDEOROLL_V2_INTERNAL_TOKEN", NULL);
+    env("INTERNAL_API_SECRET", NULL);
+    for (size_t i = 0U; i < sizeof(keys) / sizeof(keys[0]); ++i) env(keys[i], NULL);
+    config_path_defaults();
+    for (size_t i = 0U; i < sizeof(keys) / sizeof(keys[0]); ++i) env(keys[i], "");
+    config_path_defaults();
+    env("SAU_RUNTIME_DIR", "/fixture/runtime with spaces///");
+    env("SAU_COOKIES_DIR", "/fixture/cookies");
+    env("SYSTEMCTL_PATH", "/fixture/systemctl");
+    env("NVIDIA_SMI_PATH", "/fixture/nvidia-smi");
+    env("EMBEDDING_MODEL_ROOT", "/fixture/models");
+    assert(strcmp(vr_config_sau_runtime_dir(), "/fixture/runtime with spaces///") == 0);
+    assert(strcmp(vr_config_sau_cookies_dir(), "/fixture/cookies") == 0);
+    assert(strcmp(vr_config_systemctl_path(), "/fixture/systemctl") == 0);
+    assert(strcmp(vr_config_nvidia_smi_path(), "/fixture/nvidia-smi") == 0);
+    assert(strcmp(vr_config_embedding_model_root(), "/fixture/models") == 0);
+    env("DATABASE_URL", "postgresql://fixture@localhost/fixture");
+    env("VIDEOROLL_V2_STORAGE_ROOT", "/fixture/storage");
+    env("VIDEOROLL_V2_INTERNAL_TOKEN", "fixture-synthetic-internal-token-long-enough");
+    env("INTERNAL_API_SECRET", "fixture-synthetic-legacy-secret-long-enough");
+    env("VIDEOROLL_V2_EGRESS_BIND", NULL);
+    /* config_compat already established the isolated role/socket fixtures. */
+    assert(vr_config_load(&cfg, &error));
+    config_path_fields(&cfg);
+    assert(vr_config_load_sau_readonly(&cfg, &error));
+    config_path_fields(&cfg);
+    assert(vr_config_load_egress(&cfg, &error));
+    config_path_fields(&cfg);
+    assert(vr_config_load_desktop_authorizer(&cfg, &error));
+    config_path_fields(&cfg);
+    env("SAU_RUNTIME_DIR", "/");
+    assert(vr_config_sau_executable(executable, sizeof(executable), &error));
+    assert(strcmp(executable, "/.venv/bin/sau") == 0);
+    env("SAU_EXECUTABLE", "/custom/sau");
+    assert(vr_config_sau_executable(executable, sizeof("/custom/sau"), &error));
+    assert(strcmp(executable, "/custom/sau") == 0);
+    assert(vr_config_load(&cfg, &error) && strcmp(cfg.sau_executable, "/custom/sau") == 0);
+    assert(!vr_config_sau_executable(executable, sizeof("/custom/sau") - 1U, &error));
+    assert(error.code == VR_ERROR_INVALID_CONFIGURATION && executable[0] == '\0');
+    assert(!vr_config_sau_executable(NULL, sizeof(executable), &error));
+    assert(error.code == VR_ERROR_INVALID_ARGUMENT);
+    assert(!vr_config_sau_executable(executable, 0U, &error));
+    assert(error.code == VR_ERROR_INVALID_ARGUMENT);
+    char too_long[VR_CONFIG_EXECUTABLE_PATH_CAPACITY + 1U];
+    memset(too_long, 'x', sizeof(too_long) - 1U);
+    too_long[sizeof(too_long) - 1U] = '\0';
+    env("SAU_EXECUTABLE", too_long);
+    assert(!vr_config_load(&cfg, &error) && error.code == VR_ERROR_INVALID_CONFIGURATION);
+    env("SAU_EXECUTABLE", NULL);
+    env("SAU_RUNTIME_DIR", too_long);
+    assert(!vr_config_load_sau_readonly(&cfg, &error) && error.code == VR_ERROR_INVALID_CONFIGURATION);
+    for (size_t i = 0U; i < sizeof(keys) / sizeof(keys[0]); ++i) env(keys[i], NULL);
+}
+
 static void check_credential(const char *token, const char *expected, vr_error_code code) {
     vr_error error;
     char *plain = NULL;
@@ -134,6 +219,7 @@ static void admin_cookie_compat(void) {
 int main(void) {
     (void)umask(0077);
     config_compat();
+    config_paths();
     fernet_compat();
     admin_cookie_compat();
     puts("auth/config runtime compatibility: ok");
