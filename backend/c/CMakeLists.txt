@@ -8,28 +8,34 @@ set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-option(VR_WITH_SAU_LOGIN_DRAFT "Build noninstallable synthetic SAU login source draft" OFF)
-option(VR_WITH_SAU_ACCOUNT_WRITE_DRAFT "Build noninstallable synthetic SAU account source draft" OFF)
+# Compile independently buildable feature targets by default. Private variants
+# requiring reviewed dependency versions or provisioned endpoints remain opt-in;
+# enabling a target here does not install it or change runtime admission policy.
+option(VR_WITH_SAU_LOGIN_DRAFT "Build noninstallable synthetic SAU login source draft" ON)
+option(VR_WITH_SAU_ACCOUNT_WRITE_DRAFT "Build noninstallable synthetic SAU account source draft" ON)
+# SQLite cleanup is only consumed by the generated-root fixture below.
 option(VR_WITH_YOUDUB_CLEANUP_SOURCE "Build dormant noninstallable YouDub cleanup source with SQLite" OFF)
 option(VR_WITH_MAINTENANCE_CLEANUP_FIXTURE_TEST "Build noninstallable generated-root maintenance cleanup draft" OFF)
-option(VR_WITH_SAU_PUBLISH_LIFECYCLE_DRAFT "Build noninstallable synthetic standalone SAU publication draft" OFF)
-option(VR_WITH_BILI_TYPE_RECOMMEND_DRAFT "Build noninstallable synthetic Bili type recommendation draft" OFF)
-option(VR_WITH_PUBLISH_ALL_PREPARATION_DRAFT "Build noninstallable publish_all preparation source draft" OFF)
-option(VR_WITH_SAU_OBSERVED_WORKER_DRAFT "Build noninstallable observed SAU Worker source draft" OFF)
-option(VR_WITH_SOCIAL_REVIEW_DRAFT "Build noninstallable social publication review source smoke" OFF)
-option(VR_WITH_EXPLICIT_AFTER_RENDER_PUBLICATION_DRAFT "Build noninstallable automatic after_render upstream source smoke" OFF)
-option(VR_WITH_BILI_OBSERVED_WORKER_DRAFT "Build noninstallable observed Bili Worker draft" OFF)
-option(VR_WITH_DYNAMIC_PROFILE_PUBLICATION_DRAFT "Build noninstallable dynamic automatic publication source draft" OFF)
-option(VR_WITH_BILI_WIRE_DRAFT "Build noninstallable qualified Bili wire controller" OFF)
-option(VR_WITH_PUBLISH_MEDIA_EVIDENCE_DRAFT "Build noninstallable publication media evidence source draft" OFF)
-option(VR_WITH_SAU_PROCESS_DRAFT "Build noninstallable qualified SAU process source" OFF)
-option(VR_WITH_LOCKED_PUBLICATION_RECHECK_DRAFT "Build noninstallable locked publication proof source draft" OFF)
-option(VR_WITH_BILI_WIRE_BRIDGE_DRAFT "Build noninstallable Bili observed wire bridge" OFF)
-option(VR_WITH_BILI_SUBTITLE_CONTINUATION_DRAFT "Build noninstallable native subtitle continuation draft" OFF)
-option(VR_WITH_LOCKED_BILIBILI_DIRECT_DRAFT "Build noninstallable direct Bilibili locked publication source draft" OFF)
-option(VR_WITH_BILI_SUBTITLE_WIRE_ADAPTER_DRAFT "Build noninstallable Bili subtitle wire adapter" OFF)
-option(VR_WITH_BILI_COVER_SUBTITLE_BRIDGE_DRAFT "Build noninstallable cover and subtitle Worker continuation source" OFF)
-option(VR_WITH_H1_BROWSER_READ_DRAFT "Build dormant noninstallable raw H1 read adapter" OFF)
+option(VR_WITH_SAU_PUBLISH_LIFECYCLE_DRAFT "Build noninstallable synthetic standalone SAU publication draft" ON)
+option(VR_WITH_BILI_TYPE_RECOMMEND_DRAFT "Build noninstallable synthetic Bili type recommendation draft" ON)
+option(VR_WITH_PUBLISH_ALL_PREPARATION_DRAFT "Build noninstallable publish_all preparation source draft" ON)
+option(VR_WITH_SAU_OBSERVED_WORKER_DRAFT "Build noninstallable observed SAU Worker source draft" ON)
+option(VR_WITH_SOCIAL_REVIEW_DRAFT "Build noninstallable social publication review source smoke" ON)
+option(VR_WITH_EXPLICIT_AFTER_RENDER_PUBLICATION_DRAFT "Build noninstallable automatic after_render upstream source smoke" ON)
+option(VR_WITH_BILI_OBSERVED_WORKER_DRAFT "Build noninstallable observed Bili Worker draft" ON)
+option(VR_WITH_DYNAMIC_PROFILE_PUBLICATION_DRAFT "Build noninstallable dynamic automatic publication source draft" ON)
+option(VR_WITH_BILI_WIRE_DRAFT "Build noninstallable qualified Bili wire controller" ON)
+option(VR_WITH_PUBLISH_MEDIA_EVIDENCE_DRAFT "Build noninstallable publication media evidence source draft" ON)
+option(VR_WITH_SAU_PROCESS_DRAFT "Build noninstallable qualified SAU process source" ON)
+option(VR_WITH_LOCKED_PUBLICATION_RECHECK_DRAFT "Build noninstallable locked publication proof source draft" ON)
+option(VR_WITH_BILI_WIRE_BRIDGE_DRAFT "Build noninstallable Bili observed wire bridge" ON)
+option(VR_WITH_BILI_SUBTITLE_CONTINUATION_DRAFT "Build noninstallable native subtitle continuation draft" ON)
+option(VR_WITH_LOCKED_BILIBILI_DIRECT_DRAFT "Build noninstallable direct Bilibili locked publication source draft" ON)
+option(VR_WITH_BILI_SUBTITLE_WIRE_ADAPTER_DRAFT "Build noninstallable Bili subtitle wire adapter" ON)
+option(VR_WITH_BILI_COVER_SUBTITLE_BRIDGE_DRAFT "Build noninstallable cover and subtitle Worker continuation source" ON)
+option(VR_WITH_H1_BROWSER_READ_DRAFT "Build dormant noninstallable raw H1 read adapter" ON)
+# Raw private H1 owners require explicit exact libllhttp versions; fixed-core
+# recommendation additionally needs independently provisioned pins/endpoints.
 option(VR_WITH_PRIVATE_SAU_DISABLE_H1 "Build noninstallable standalone raw SAU account DELETE" OFF)
 option(VR_WITH_PRIVATE_SAU_IMPORT_PROXY "Build noninstalled private orchestrator raw SAU multipart proxy" OFF)
 option(VR_WITH_PRIVATE_SAU_DELETE_PROXY "Build noninstalled private orchestrator raw SAU DELETE proxy" OFF)
@@ -39,19 +45,20 @@ option(VR_WITH_H1_RECOMMEND_FIXED_CORE_DRAFT "Build independently provisioned pr
 option(VR_WITH_SAU_H1_IMPORT_PRIVATE "Build non-installed one-attempt native SAU account import listener" OFF)
 option(VR_WITH_PRIVATE_EMBEDDING_DELETE_H1 "Build noninstallable supervised embedding model DELETE" OFF)
 option(VR_WITH_PRIVATE_WHISPER_DOWNLOAD_H1 "Build noninstallable immutable Whisper snapshot POST" OFF)
-option(VR_WITH_SAU_PROCESS_BRIDGE_DRAFT "Build noninstallable SAU observed process bridge" OFF)
-option(VR_WITH_SAU_LOGIN_PROCESS_DRAFT "Build noninstallable SAU login process source" OFF)
-option(VR_WITH_SAU_CHECK_PROCESS_DRAFT "Build noninstallable SAU account check process source" OFF)
-option(VR_WITH_SAU_NATIVE_SCHEDULER_DRAFT "Build noninstallable SAU native scheduler source" OFF)
-option(VR_WITH_BILI_P2_WORKER_DRAFT "Build noninstallable durable Bilibili P2 Worker source" OFF)
-option(VR_WITH_BILI_P2_SUBTITLE_REOPEN_DRAFT "Build noninstallable P2 subtitle reopen source" OFF)
-option(VR_WITH_BILI_P2_RECOVERY_DRAFT "Build noninstallable explicit P2 recovery source" OFF)
-option(VR_WITH_SAU_RECEIPT_ATTEST_DRAFT "Build noninstallable SAU operator receipt source" OFF)
-option(VR_WITH_BILI_SUBTITLE_MANUAL_DRAFT "Build noninstallable native subtitle manual/read source" OFF)
+option(VR_WITH_SAU_PROCESS_BRIDGE_DRAFT "Build noninstallable SAU observed process bridge" ON)
+option(VR_WITH_SAU_LOGIN_PROCESS_DRAFT "Build noninstallable SAU login process source" ON)
+option(VR_WITH_SAU_CHECK_PROCESS_DRAFT "Build noninstallable SAU account check process source" ON)
+option(VR_WITH_SAU_NATIVE_SCHEDULER_DRAFT "Build noninstallable SAU native scheduler source" ON)
+option(VR_WITH_BILI_P2_WORKER_DRAFT "Build noninstallable durable Bilibili P2 Worker source" ON)
+option(VR_WITH_BILI_P2_SUBTITLE_REOPEN_DRAFT "Build noninstallable P2 subtitle reopen source" ON)
+option(VR_WITH_BILI_P2_RECOVERY_DRAFT "Build noninstallable explicit P2 recovery source" ON)
+option(VR_WITH_SAU_RECEIPT_ATTEST_DRAFT "Build noninstallable SAU operator receipt source" ON)
+option(VR_WITH_BILI_SUBTITLE_MANUAL_DRAFT "Build noninstallable native subtitle manual/read source" ON)
 option(VR_WITH_SAU_CHECK_PROXY "Enable orchestrator SAU recheck behind canonical ingress" ON)
 option(VR_WITH_SAU_LOGIN_PROXY "Enable orchestrator login proxy to a qualified local SAU owner" ON)
 option(VR_WITH_DESKTOP_PRIVATE_H1 "Build noninstalled fixture-only desktop issue H1 owner" OFF)
-option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" OFF)
+option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" ON)
+# Pure fixture/test switches stay opt-in and must not weaken production policy.
 option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
 if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     message(FATAL_ERROR "Model catalog loopback fixture is Debug-only and must not be installed")
@@ -1950,12 +1957,13 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_libraries(vr_model_proxy_direct_gate_test PRIVATE vr_services)
         target_compile_options(vr_model_proxy_direct_gate_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     endif()
-    option(VR_WITH_TRANSLATE_PROVIDER_TESTS "Enable authenticated translation diagnostics" OFF)
+    # These diagnostics are authenticated product features, not fixture builds.
+    option(VR_WITH_TRANSLATE_PROVIDER_TESTS "Enable authenticated translation diagnostics" ON)
     if(VR_WITH_TRANSLATE_PROVIDER_TESTS)
         target_compile_definitions(vr_http PRIVATE VR_WITH_TRANSLATE_PROVIDER_TESTS)
     endif()
-    option(VR_WITH_EMBEDDING_PROVIDER_TESTS "Enable authenticated embedding diagnostics" OFF)
-    option(VR_WITH_KNOWLEDGE_WRITES "Enable authenticated knowledge writes" OFF)
+    option(VR_WITH_EMBEDDING_PROVIDER_TESTS "Enable authenticated embedding diagnostics" ON)
+    option(VR_WITH_KNOWLEDGE_WRITES "Enable authenticated knowledge writes" ON)
     if(VR_WITH_KNOWLEDGE_WRITES)
         target_sources(vr_services PRIVATE src/services/knowledge_http.c)
         target_compile_definitions(vr_http PRIVATE VR_WITH_KNOWLEDGE_WRITES)
@@ -2056,6 +2064,33 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_system_resource_http_fixture EXCLUDE_FROM_ALL src/main.c src/services/system_resource_runtime.c)
     target_compile_definitions(vr_system_resource_http_fixture PRIVATE VR_HAVE_BACKEND_LIBRARIES VR_RESOURCE_RUNTIME_FIXTURE VR_VERSION="${PROJECT_VERSION}")
     target_link_libraries(vr_system_resource_http_fixture PRIVATE vr_http vr_contracts vr_app vr_json vr_external_deps)
+
+    # Feature options must compile their standalone targets in a plain build,
+    # rather than merely declare EXCLUDE_FROM_ALL targets. Keep their existing
+    # noninstallation/runtime isolation and leave unrelated fixtures opt-in.
+    foreach(feature_target IN ITEMS
+            vr_bili_observed_worker_draft vr_bili_wire_draft
+            vr_sau_login_process_draft vr_sau_process_draft
+            vr_bili_wire_bridge_draft vr_bili_subtitle_continuation_draft
+            vr_bili_subtitle_wire_adapter_draft vr_bili_cover_subtitle_bridge_draft
+            vr_sau_publish_lifecycle_draft vr_publish_all_prepare_draft
+            vr_sau_observed_worker_draft vr_social_review_draft
+            vr_dynamic_profile_publication_draft vr_publish_media_evidence_draft
+            vr_locked_bilibili_direct_draft vr_locked_publication_recheck_draft
+            vr_explicit_after_render_publication_draft vr_sau_receipt_attest_draft
+            vr_sau_private_canonical_draft vr_sau_process_bridge_draft
+            vr_sau_check_process_draft vr_sau_native_scheduler_draft
+            vr_bili_p2_recovery_draft vr_bili_subtitle_manual_draft
+            vr_bili_p2_subtitle_reopen_draft vr_bili_p2_worker_draft
+            vr_bili_type_recommend_draft vr_h1_browser_read_draft
+            vr_sau_login_draft vr_sau_account_write_draft
+            vr_whisper_snapshot_draft vr_embedding_download_draft
+            vr_remote_youtube_ingress_draft vr_cleanup_stage_draft
+            vr_stage_gateway_draft vr_system_overview_draft)
+        if(TARGET ${feature_target})
+            set_target_properties(${feature_target} PROPERTIES EXCLUDE_FROM_ALL FALSE)
+        endif()
+    endforeach()
 endif()
 target_compile_options(videoroll-c PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>
