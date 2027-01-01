@@ -622,7 +622,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     endif()
     if(VR_WITH_SAU_PUBLISH_LIFECYCLE_DRAFT)
         add_executable(vr_sau_publish_lifecycle_draft EXCLUDE_FROM_ALL
-            tests/sau_publish_lifecycle_draft.c src/services/sau_publish_lifecycle_draft.c)
+            tests/sau_publish_lifecycle_draft.c)
         target_link_libraries(vr_sau_publish_lifecycle_draft PRIVATE vr_services)
         target_compile_options(vr_sau_publish_lifecycle_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     endif()
