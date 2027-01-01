@@ -193,7 +193,7 @@ vr_embed_exec_outcome vr_local_embedding_execute(const char *model_dir, const ch
         !same_dir(dir, dir_fd < 0 ? root_fd : dir_fd) || !same_dir(path, model_fd)) goto done;
     request = request_json(path, device, text, length, &request_len);
     if (!request) goto done;
-    vr_native_reply status = vr_native_inference_request(request, request_len, deadline, cancel, &doc, &value, e);
+    vr_native_reply status = vr_embedding_inference_request(request, request_len, deadline, cancel, &doc, &value, e);
     if (status == VR_NATIVE_REPLY_UNREAPED) {
         /* Preserve model locks for the process lifetime if the child could
          * still hold the model. The shared transport refuses further starts. */

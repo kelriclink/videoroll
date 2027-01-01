@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
+[[ "${VIDEOROLL_ALLOW_LEGACY_RUST:-}" == 1 ]] || {
+  echo 'Rust backend retired; use deploy/c. Rollback requires VIDEOROLL_ALLOW_LEGACY_RUST=1.' >&2
+  exit 2
+}
 systemctl=${SYSTEMCTL_PATH:-systemctl}
 # Refuse coexistence with the known old application roles; never stop them
 # automatically. A manually launched broker consumer still requires operator
 # confirmation. ffplayout is deliberately not a conflict.
-for unit in videoroll.target videoroll@orchestrator.service videoroll@outbox-dispatcher.service videoroll@workflow-api.service videoroll@workflow-worker.service videoroll@subtitle-workflow-worker.service videoroll@subtitle-control-worker.service videoroll@publish-worker.service videoroll@render-worker.service videoroll@youtube-ingest.service videoroll@subtitle-service.service videoroll@bilibili-publisher.service videoroll@egress-gateway.service videoroll-social@api.service videoroll-social@worker.service videoroll-social@scheduler.service videoroll-web.service; do
+for unit in videoroll-c-api.service videoroll-c-bilibili-publisher.service videoroll-c-egress.service videoroll-c-social-publisher.service videoroll-c-subtitle-service.service videoroll-c-youtube-ingest.service videoroll-c-download-worker.service videoroll-c-subtitle-worker.service videoroll-c-render-worker.service videoroll-c-dubbing-worker.service videoroll-c-publish-worker.service videoroll.target videoroll@orchestrator.service videoroll@outbox-dispatcher.service videoroll@workflow-api.service videoroll@workflow-worker.service videoroll@subtitle-workflow-worker.service videoroll@subtitle-control-worker.service videoroll@publish-worker.service videoroll@render-worker.service videoroll@youtube-ingest.service videoroll@subtitle-service.service videoroll@bilibili-publisher.service videoroll@egress-gateway.service videoroll-social@api.service videoroll-social@worker.service videoroll-social@scheduler.service videoroll-web.service; do
   state=$("$systemctl" show "$unit" -p ActiveState --value)
   case "$state" in active|activating|reloading|deactivating) echo "old application role still active: $unit" >&2; exit 1;; esac
 done

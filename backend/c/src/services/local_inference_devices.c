@@ -107,7 +107,7 @@ static unsigned gpu_slots(void) {
 static bool config_load(device_config *cfg,bool devices) {
     const char *custom=getenv("VIDEOROLL_C_INFERENCE");
     if(devices)cfg->path=custom&&*custom?trusted_real(custom,true):realpath(vr_asr_native_path(),NULL);
-    else cfg->path=trusted_real(getenv("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE"),true);
+    else cfg->path=trusted_real(vr_embedding_inference_path(),true);
     char *ov=trusted_real(option("VIDEOROLL_V2_OPENVINO_RUNTIME","/opt/videoroll/runtime/openvino-2026.4.1"),false);
     char *vad=trusted_real(option("VIDEOROLL_V2_SILERO_RUNTIME","/opt/videoroll/runtime/silero-v6-ort-1.30.0"),false);
     char *tbb_path=ov?joined(ov,"runtime/3rdparty/tbb/lib"):NULL;
@@ -288,9 +288,23 @@ done:
     return status;
 }
 
-vr_native_reply vr_native_inference_request(const char *request,size_t length,
+vr_native_reply vr_embedding_inference_request(const char *request,size_t length,
     int64_t deadline,const atomic_bool *cancel,vr_json_document **result,
     vr_json_value *value,vr_error *error) {
+    *result=NULL;*value=NULL;
+    /* The retained compatibility binary also implements historical ASR/VAD.
+     * Do not let a new caller accidentally restore those retired paths. */
+    vr_json_document *doc=NULL;const char *kind=NULL;size_t kind_len=0;
+    bool embedding=request&&length&&length<=256U*1024U&&
+        vr_inference_depth_ok((const unsigned char *)request,length)&&
+        vr_json_parse(request,length,256U*1024U,&doc,error)&&
+        vr_json_root_is_object(doc)&&vr_json_object_key_count(doc,"kind")==1U&&
+        vr_json_object_string(doc,"kind",&kind,&kind_len)&&kind_len==9U&&!memcmp(kind,"embedding",9U);
+    vr_json_document_free(doc);
+    if(!embedding){
+        vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"compatibility adapter accepts embedding requests only");
+        return VR_NATIVE_REPLY_FAILED;
+    }
     return native_request(false,request,length,deadline,cancel,result,value,error);
 }
 

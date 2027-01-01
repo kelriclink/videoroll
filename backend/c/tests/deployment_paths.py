@@ -48,7 +48,8 @@ class DeploymentPaths(unittest.TestCase):
             binary.parent.mkdir()
             binary.write_text('#!/bin/sh\nprintf "%s|%s\\n" "$VIDEOROLL_V2_BIND" "$*"\n')
             binary.chmod(0o700)
-            env = dict(os.environ, VIDEOROLL_RELEASE_ROOT=tmp, VIDEOROLL_V2_API_BIND='127.0.0.1:29080')
+            env = dict(os.environ, VIDEOROLL_RELEASE_ROOT=tmp, VIDEOROLL_V2_API_BIND='127.0.0.1:29080',
+                       VIDEOROLL_ALLOW_LEGACY_RUST='1')
             result = subprocess.check_output(['bash', str(ROOT / 'deploy/rust-native/run-role.sh'), 'api'],
                                              env=env, text=True)
             self.assertEqual(result.strip(), '127.0.0.1:29080|api')

@@ -2,6 +2,8 @@
 
 适用于 PostgreSQL 18、已有 SQLx 43 条基线、API 与五个 C 消费者同机的部署。**不是空库初始化，也不安装外部运行时。** 从仓库根目录执行，任一步失败即停止。生产迁移、切流、解除暂停与投稿分别审批；保留上版完整目录、配置、单元及流量入口。
 
+C 是唯一生产后端；`deploy/rust-native` 中的后端组装/启动脚本已默认退役，仅显式回滚可启用。本地 embedding 兼容适配器与 C++ Whisper metrics bridge 是单独记录的保留依赖，不是恢复 Rust 服务的理由。历史 release 路径的安全迁移见[逐项退役记录](RUST_RETIREMENT.md)，不能删除仍用于 embedding 的程序或正在映射的库。
+
 ## 部署路径与操作配置
 
 路径扩展键集中列在 [paths.env.example](paths.env.example)；按需合并进现有 root 持有、`0600` 的服务 `EnvironmentFile`，不要覆盖密钥。C 后端通过启动环境读取这些文件中的配置，不会自动搜索或 source 任意 `.env`。命令行管理脚本使用相同环境；手动执行前可用 `set -a; . ./paths.env; set +a` 显式导出**可信**配置。

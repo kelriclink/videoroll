@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+[[ "${VIDEOROLL_ALLOW_LEGACY_RUST:-}" == 1 ]] || {
+  echo 'Rust backend retired; use deploy/c. Archived assembly requires VIDEOROLL_ALLOW_LEGACY_RUST=1.' >&2
+  exit 2
+}
 # Assemble only; no systemd installation, database changes or service start.
 if (( $# != 4 )); then
   echo 'usage: stage-release.sh NEW_ABSOLUTE_DIRECTORY CARGO_BIN_DIRECTORY NGINX_BINARY MIME_TYPES' >&2

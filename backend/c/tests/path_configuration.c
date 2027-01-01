@@ -5,6 +5,8 @@
 #include "videoroll/subtitle_embedding_models.h"
 #include "videoroll/subtitle_translate_settings.h"
 #include "videoroll/system_resource_probe.h"
+#include "subtitle_asr_paths.h"
+#include "local_inference_transport.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +21,37 @@ static void expect_root(const char *saved,const char *supplied,const char *expec
     assert(root&&!strcmp(root,expected));free(root);
 }
 int main(void) {
+    assert(!unsetenv("VIDEOROLL_C_EMBEDDING_INFERENCE"));
+    assert(!unsetenv("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE"));
+    assert(!strcmp(vr_embedding_inference_path(),""));
+    assert(!setenv("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE","/legacy/embedding",1));
+    assert(!strcmp(vr_embedding_inference_path(),"/legacy/embedding"));
+    assert(!setenv("VIDEOROLL_C_EMBEDDING_INFERENCE","/isolated/embedding",1));
+    assert(!strcmp(vr_embedding_inference_path(),"/isolated/embedding"));
+    assert(!setenv("VIDEOROLL_C_INFERENCE","/c/asr",1));
+    assert(!strcmp(vr_asr_native_path(),"/c/asr"));
+    assert(!strcmp(vr_embedding_inference_path(),"/isolated/embedding"));
+    assert(!setenv("VIDEOROLL_C_EMBEDDING_INFERENCE","relative",1));
+    assert(!strcmp(vr_embedding_inference_path(),""));
+    assert(!setenv("VIDEOROLL_C_EMBEDDING_INFERENCE","",1));
+    assert(!strcmp(vr_embedding_inference_path(),""));
+    const char *blocked[]={"{\"kind\":\"asr\"}","{\"kind\":\"vad\"}","{\"kind\":\"devices\"}","{}","null","invalid",
+        "{\"kind\":\"embedding\",\"kind\":\"asr\"}","{\"kind\":\"asr\",\"kind\":\"embedding\"}",
+        "{\"kind\":\"embedding\",\"k\\u0069nd\":\"vad\"}","{\"kind\":\"embedding\\u0000asr\"}"};
+    for(size_t i=0;i<sizeof(blocked)/sizeof(blocked[0]);++i){
+        vr_json_document *reply=NULL;vr_json_value value=NULL;vr_error e={0};
+        assert(vr_embedding_inference_request(blocked[i],strlen(blocked[i]),0,NULL,&reply,&value,&e)==VR_NATIVE_REPLY_FAILED);
+        assert(!reply&&!value&&strstr(e.message,"embedding requests only"));
+    }
+    const char accepted[]="{\"kind\":\"embedding\"}";
+    vr_json_document *reply=NULL;vr_json_value value=NULL;vr_error accepted_error={0};
+    /* Valid embedding reaches the ordinary expired-deadline path, not the
+     * kind guard; no executable or runtime is needed by this unit test. */
+    assert(vr_embedding_inference_request(accepted,sizeof(accepted)-1U,0,NULL,&reply,&value,&accepted_error)==VR_NATIVE_REPLY_FAILED);
+    assert(!reply&&!value&&!strstr(accepted_error.message,"embedding requests only"));
+    assert(!unsetenv("VIDEOROLL_C_EMBEDDING_INFERENCE"));
+    assert(!unsetenv("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE"));
+    assert(!unsetenv("VIDEOROLL_C_INFERENCE"));
     const char *custom="/configured models/with \"quotes\"";
     assert(!setenv("EMBEDDING_MODEL_ROOT",custom,1));
     expect_root(NULL,NULL,custom);
@@ -64,6 +97,6 @@ int main(void) {
     assert(vr_resource_probe_live_run(VR_PROBE_NVIDIA_GPU,NULL,NULL,&output,&length)==VR_PROBE_UNAVAILABLE);
     assert(!output&&!length);
     assert(!unlink(program)&&!rmdir(directory));
-    puts("PASS embedding defaults/precedence/JSON, configured systemctl/unit argv and unsafe probe path rejection");
+    puts("PASS embedding adapter separation/kind guard, defaults/precedence/JSON, configured systemctl/unit argv and unsafe probe path rejection");
     return 0;
 }

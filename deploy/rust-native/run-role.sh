@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Archived rollback only. C is the sole production backend/queue implementation.
+[[ "${VIDEOROLL_ALLOW_LEGACY_RUST:-}" == 1 ]] || {
+  echo 'Rust backend retired; use deploy/c. Rollback requires VIDEOROLL_ALLOW_LEGACY_RUST=1 and quiesced C roles.' >&2
+  exit 2
+}
 # Defaults remain internal; the web gateway is the only browser entry point.
 root=${VIDEOROLL_RELEASE_ROOT:-/opt/videoroll-rust/current}
 case "${1:-}" in

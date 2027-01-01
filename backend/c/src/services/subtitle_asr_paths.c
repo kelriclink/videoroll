@@ -20,6 +20,13 @@ const char *vr_asr_native_path(void){
     static _Thread_local char path[PATH_MAX];
     return sibling("VIDEOROLL_C_INFERENCE","videoroll-c-inference",path);
 }
+const char *vr_embedding_inference_path(void){
+    const char *value=getenv("VIDEOROLL_C_EMBEDDING_INFERENCE");
+    /* An explicitly empty/invalid override disables, rather than revives, the
+     * legacy adapter. Ownership and canonical path checks remain in transport. */
+    if(!value)value=getenv("VIDEOROLL_V2_LOCAL_INFERENCE_NATIVE");
+    return value&&*value=='/'?value:"";
+}
 const char *vr_asr_cuda_bridge(void){
     static _Thread_local char path[PATH_MAX];
     return sibling("VIDEOROLL_V2_CUDA_ASR_BRIDGE","scripts/native/cuda_asr.py",path);

@@ -2,6 +2,8 @@
 
 从仓库根目录执行下文命令。只查旧接口或检查配置，用最小构建；开发 HTTP、数据库或媒体任务，用完整构建。要验证一次下载到成片的流程，优先用[隔离测试](tests/README.md)，无需手动启动一组服务。
 
+**生产实现归属：C 是唯一生产后端和队列消费者实现。** `rust/src` 已 superseded，仅保留历史协议、差分测试/oracle 和回滚参考；不应重新部署或与 C 消费同一队列。此声明不表示每个历史接口都已通过等价验收：`contract-audit` 中的 partial / verified 状态仍须如实处理。ASR/VAD/设备枚举使用 C 推理程序；本地 embedding 暂保留独立的 Rust-tokenizers/OpenVINO 适配器，详见[退役边界与证据](../../deploy/c/RUST_RETIREMENT.md)。
+
 ## 最小构建：查路由，不启动服务
 
 需要 Make、C17 编译器和系统 C 库。JSON 解析器 yyjson 已随源码提供。
