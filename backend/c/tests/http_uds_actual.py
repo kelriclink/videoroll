@@ -3,7 +3,7 @@
 
 Only generated paths under /run/vr-c-uds-actual-* and numeric fixture
 identities are used. No host accounts, listeners or config are changed.
-Egress fetch stays held501; all traffic is local AF_UNIX. Backend runs
+Malformed egress fetch is rejected before execution; all traffic is local AF_UNIX. Backend runs
 in its own empty net namespace (including no direct TCP listener).
 """
 import errno
@@ -197,11 +197,11 @@ def main():
         a=config({"VIDEOROLL_V2_HTTP_SOCKET":str(leaf)});assert a.returncode==0 and b"exclusive filesystem socket" in a.stdout
         a=config({"VIDEOROLL_V2_HTTP_SOCKET":str(leaf),"VIDEOROLL_V2_BIND":"127.0.0.1:18080"})
         assert a.returncode==2
-        # SAU's config rejects conflicting bind and unported execution
-        # before any DB access; keep this role on read-only policy.
+        # SAU rejects conflicting bind and the still-unported legacy browser
+        # outbox before DB access. Native CHECK/LOGIN/PUBLISH are admission flags.
         sau_cmd=["unshare","--net",*ids(ROLE_UID,ROLE_GID),str(C),"service","social-publisher"]
         for extra,detail in (({"VIDEOROLL_V2_SAU_BIND":"127.0.0.1:18087"},b"filesystem"),
-                             ({"VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK":"true"},b"read-only")):
+                             ({"VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX":"true"},b"browser outbox")):
             result=subprocess.run(sau_cmd,env=env(root,leaf,dict(extra,DATABASE_URL="postgresql://unused@127.0.0.1:1/unused")),
                                   capture_output=True,timeout=6)
             assert result.returncode==2 and detail in result.stderr,(result.returncode,result.stderr)
@@ -252,7 +252,8 @@ def main():
             assert leaf.lstat().st_ino==st.st_ino
             assert request(leaf,method="POST",target="/fetch")== (401,{"detail":"internal service credentials required"})
             assert request(leaf,method="POST",target="/fetch",token="v1.wrong")== (403,{"detail":"invalid internal service credentials"})
-            assert request(leaf,method="POST",target="/fetch",token=TOKEN)== (501,{"detail":"C egress fetch is not migrated yet"})
+            malformed=request(leaf,method="POST",target="/fetch",token=TOKEN)
+            assert malformed[0]==400,malformed
             # UDS access control is NOT a raw-path admission policy;
             # trusted gate UID itself can still reach a normalized alias.
             assert request(leaf,target="/he%61lth")== (200,{"status":"ok"})
@@ -266,6 +267,6 @@ def main():
         proc=start(root,leaf);stop(proc,kill=True)
         st=leaf.lstat();invalid(root,leaf);assert leaf.lstat().st_ino==st.st_ino
         leaf.unlink()
-        print("PASS actual exclusive C egress UDS; owner/group0660, no TCP, unauthorized worker denied, auth/held501 unchanged, raw alias remains, startup/ACL/stale/lock/shutdown",flush=True)
+        print("PASS actual exclusive C egress UDS; owner/group0660, no TCP, unauthorized worker denied, auth/validation400, raw alias remains, startup/ACL/stale/lock/shutdown",flush=True)
 
 if __name__=="__main__":main()

@@ -99,7 +99,7 @@ done:
     return fail(status,detail,body);
 }
 
-/* Admission only. The dedicated Rust checker owns execution and recovery. */
+/* Admission only. A separately owned C/native-compatible checker executes it. */
 unsigned int vr_sau_native_recheck(vr_db_pool *db, const char *request_id,
                                    const atomic_bool *cancel, char **body) {
     vr_db_transaction *tx=NULL;

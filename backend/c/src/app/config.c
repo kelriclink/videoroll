@@ -406,33 +406,39 @@ bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
     if(!load_database_url(config,error))return false;
     config->legacy_internal_secret=env_nonempty("INTERNAL_API_SECRET");
     if(!vr_config_validate_internal_service(config,error))return false;
-    /* Login cancellation is a local inbox transition, independent of browser execution.
-     * Do not claim a healthy browser/check/login/publish runtime when
-     * the operator requested an unported mode. */
-    if(env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN")||
-       env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH")||
-       env_exact_true("VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX")){
-        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
-             "C SAU native login/publish and browser outbox are not migrated");
-        return false;
+    /* These flags enable the shared durable admission protocol, not a browser
+     * or publisher executor in this HTTP process. Keep the legacy browser
+     * outbox closed; the separately owned worker consumes operation_inbox. */
+    if(env_exact_true("VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX")){
+         vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
+              "C SAU browser outbox is not migrated");
+         return false;
     }
     const bool native_check=env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK");
+    const bool native_login=env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN");
+    const bool native_publish=env_exact_true("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH");
     const bool external_check=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_CHECKER");
-    if(native_check&&external_check){
-        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU native and external checker are mutually exclusive");
+    const bool external_login=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_LOGIN");
+    const bool external_publish=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_PUBLISHER");
+    if((native_check&&external_check)||(native_login&&external_login)||(native_publish&&external_publish)){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU native and external owners are mutually exclusive per operation");
+        return false;
+    }
+    if((native_login||native_publish)&&!native_check){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU native login/publish requires native check admission");
         return false;
     }
     /* The HTTP ingress uses the shared inbox for either executor. */
     config->sau_external_checker=native_check||external_check;
-    config->sau_external_publisher=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_PUBLISHER");
-    config->sau_external_login=env_exact_true("VIDEOROLL_C_SAU_EXTERNAL_LOGIN");
+    config->sau_external_publisher=native_publish||external_publish;
+    config->sau_external_login=native_login||external_login;
     config->sau_native_import=env_exact_true("VIDEOROLL_C_SAU_NATIVE_IMPORT");
     if(config->sau_native_import&&!config->sau_external_checker){
         vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"SAU account import requires a checker");
         return false;
     }
     config->sau_login_browser_url=getenv("SOCIAL_LOGIN_BROWSER_URL");
-    config->sau_login_cancel_allowed=env_exact_true("VIDEOROLL_C_SAU_LOGIN_CANCEL");
+    config->sau_login_cancel_allowed=native_login||env_exact_true("VIDEOROLL_C_SAU_LOGIN_CANCEL");
     const char *bind=getenv("VIDEOROLL_V2_SAU_BIND");
     if(!select_http_socket(config,bind,error)||!select_sau_account_delete_proxy(config,error))return false;
     if(config->http_socket_path){vr_error_clear(error);return true;}
@@ -551,6 +557,12 @@ bool vr_config_load(vr_config *config, vr_error *error) {
     config->legacy_orchestrator_url = env_nonempty("VIDEOROLL_V2_LEGACY_ORCHESTRATOR_URL");
     config->legacy_publish_allowed = env_exact_true("VIDEOROLL_V2_ENABLE_LEGACY_PUBLISH");
     config->social_publisher_url = env_nonempty_trimmed("VIDEOROLL_V2_SOCIAL_PUBLISHER_URL");
+    config->sau_delete_upstream_socket = getenv("VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET");
+    if(config->sau_delete_upstream_socket&&!vr_config_socket_path_valid(config->sau_delete_upstream_socket)){
+        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
+            "VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET requires an absolute safe filesystem .sock path");
+        return false;
+    }
     config->social_publish_allowed = env_exact_true("VIDEOROLL_V2_ENABLE_SAU_PUBLISH");
     config->social_storage_root = getenv("VIDEOROLL_V2_SAU_STORAGE_ROOT");
     config->native_bilibili_allowed = env_exact_true("VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI");

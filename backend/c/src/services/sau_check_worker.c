@@ -184,11 +184,23 @@ static enum child_result run_browser(const runtime *rt,const char *platform,cons
 static bool recover(vr_db_pool *db,vr_error *e) {
     vr_db_result *page=NULL,*r=NULL;
     vr_db_transaction *tx=NULL;
+    char ids[32][2][37];size_t count=0;
     bool ok=vr_db_query_params(db,"SELECT id," ACCOUNT_ID " FROM operation_inbox WHERE " ENGINE
         " AND status='processing' AND lease_until<=now() AND " ACCOUNT_ID " ~ " UUID_RE
         " ORDER BY lease_until,id LIMIT 32",0,NULL,&page,e);
-    for(size_t i=0;ok&&i<vr_db_result_rows(page)&&!stopping;i++){
-        const char *p[]={vr_db_result_value(page,i,0,NULL),vr_db_result_value(page,i,1,NULL)};
+    if(ok){
+        count=vr_db_result_rows(page);ok=count<=32U;
+        for(size_t i=0;ok&&i<count;++i)for(size_t j=0;ok&&j<2U;++j){
+            const char *id=vr_db_result_value(page,i,j,NULL);
+            ok=id&&strlen(id)==36U;
+            if(ok)memcpy(ids[i][j],id,37U);
+        }
+    }
+    /* Pool results retain their connection until freed. This worker has one
+     * connection: release the bounded page before beginning any transaction. */
+    vr_db_result_free(page);page=NULL;
+    for(size_t i=0;ok&&i<count&&!stopping;i++){
+        const char *p[]={ids[i][0],ids[i][1]};
         ok=begin(db,&tx,&r,e)&&query(tx,"SELECT id FROM accounts WHERE id=$1::uuid FOR UPDATE",1,p+1,&r,e)&&
             query(tx,"WITH expired AS (UPDATE operation_inbox SET status='completed',result_json='{\"status\":\"error\"}'::jsonb,"
                 " last_error='" INTERRUPTED "',completed_at=now(),updated_at=now(),"
@@ -213,7 +225,12 @@ static bool tick(vr_db_pool *db,const runtime *rt,bool *worked,vr_error *e) {
     if(!recover(db,e)||!vr_db_query_params(db,"SELECT id," ACCOUNT_ID " FROM operation_inbox WHERE " ENGINE
         " AND status='pending' AND " ACCOUNT_ID " ~ " UUID_RE " ORDER BY created_at,id LIMIT 1",0,NULL,&candidate,e))goto done;
     if(!vr_db_result_rows(candidate)||stopping){ok=true;goto done;}
+    char operation_id[37],account_id[37];
     const char *op=col(candidate,0),*id=col(candidate,1);
+    if(!op||!id||strlen(op)!=36U||strlen(id)!=36U)goto done;
+    memcpy(operation_id,op,37U);memcpy(account_id,id,37U);
+    vr_db_result_free(candidate);candidate=NULL;
+    op=operation_id;id=account_id;
     if(!begin(db,&tx,&r,e)||!query(tx,"SELECT platform::text,name,is_active,check_state,"
         " CASE WHEN octet_length(secrets_encrypted)<=2097163 THEN secrets_encrypted END"
         " FROM accounts WHERE id=$1::uuid FOR UPDATE",1,&id,&account,e)||

@@ -165,6 +165,50 @@ static void config_paths(void) {
     for (size_t i = 0U; i < sizeof(keys) / sizeof(keys[0]); ++i) env(keys[i], NULL);
 }
 
+static void sau_admission_gates(void) {
+    static const char *const gates[]={
+        "VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK","VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN",
+        "VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH","VIDEOROLL_C_SAU_EXTERNAL_CHECKER",
+        "VIDEOROLL_C_SAU_EXTERNAL_LOGIN","VIDEOROLL_C_SAU_EXTERNAL_PUBLISHER",
+        "VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX","VIDEOROLL_C_SAU_NATIVE_IMPORT",
+        "VIDEOROLL_C_SAU_LOGIN_CANCEL","VIDEOROLL_V2_SAU_BIND",
+        "VIDEOROLL_V2_HTTP_SOCKET","VIDEOROLL_C_SAU_DELETE_PROXY_UID",
+        "VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET"
+    };
+    vr_config cfg;vr_error error;
+    for(size_t i=0;i<sizeof(gates)/sizeof(gates[0]);++i)env(gates[i],NULL);
+    assert(vr_config_load_sau_readonly(&cfg,&error));
+    assert(!cfg.sau_external_checker&&!cfg.sau_external_login&&!cfg.sau_external_publisher&&!cfg.sau_login_cancel_allowed);
+    env(gates[1],"true");
+    assert(!vr_config_load_sau_readonly(&cfg,&error));
+    env(gates[1],NULL);env(gates[2],"true");
+    assert(!vr_config_load_sau_readonly(&cfg,&error));
+    env(gates[0],"true");env(gates[1],"true");env("VIDEOROLL_C_SAU_NATIVE_IMPORT","true");
+    assert(vr_config_load_sau_readonly(&cfg,&error));
+    assert(cfg.sau_external_checker&&cfg.sau_external_login&&cfg.sau_external_publisher&&cfg.sau_native_import&&cfg.sau_login_cancel_allowed);
+    for(size_t i=3;i<6;++i){
+        env(gates[i],"true");assert(!vr_config_load_sau_readonly(&cfg,&error));env(gates[i],NULL);
+    }
+    env("VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX","true");
+    assert(!vr_config_load_sau_readonly(&cfg,&error));
+    env("VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX",NULL);
+    env("VIDEOROLL_V2_SAU_BIND","0.0.0.0:18087");
+    env("VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND","true");
+    assert(!vr_config_load_sau_readonly(&cfg,&error));
+    env("VIDEOROLL_V2_SAU_BIND",NULL);env("VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND",NULL);
+    env("VIDEOROLL_V2_HTTP_SOCKET","/run/vr-fixture/sau.sock");
+    env("VIDEOROLL_C_SAU_DELETE_PROXY_UID","10001");
+    assert(vr_config_load_sau_readonly(&cfg,&error)&&cfg.sau_account_delete_proxy_uid==10001U);
+    env("VIDEOROLL_C_SAU_DELETE_PROXY_UID","0");
+    assert(!vr_config_load_sau_readonly(&cfg,&error));
+    env("VIDEOROLL_C_SAU_DELETE_PROXY_UID",NULL);env("VIDEOROLL_V2_HTTP_SOCKET",NULL);
+    env("VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET","/run/vr-fixture/sau.sock");
+    assert(vr_config_load(&cfg,&error)&&!strcmp(cfg.sau_delete_upstream_socket,"/run/vr-fixture/sau.sock"));
+    env("VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET","/run/../sau.sock");
+    assert(!vr_config_load(&cfg,&error));
+    for(size_t i=0;i<sizeof(gates)/sizeof(gates[0]);++i)env(gates[i],NULL);
+}
+
 static void check_credential(const char *token, const char *expected, vr_error_code code) {
     vr_error error;
     char *plain = NULL;
@@ -220,6 +264,7 @@ int main(void) {
     (void)umask(0077);
     config_compat();
     config_paths();
+    sau_admission_gates();
     fernet_compat();
     admin_cookie_compat();
     puts("auth/config runtime compatibility: ok");

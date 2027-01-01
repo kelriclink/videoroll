@@ -39,8 +39,11 @@ def run(rust, c):
         print(path, a, b)
         assert a == b and a[0] == 400, (a, b)
     path = f'settings/publish/social/accounts/{uuid4()}'
-    for suffix, method, reason in (('/check', 'POST', b'VR_WITH_SAU_CHECK_PROXY'),
-                                   ('', 'DELETE', b'trusted Unix ingress')):
+    # Check proxy ships in the normal backend now. With no SAU origin this is
+    # a real transport failure, not an unimplemented-handler response.
+    status, _, body = call(c, path + '/check', 'POST', None)
+    assert status == 502 and b'upstream temporarily unavailable' in body, (status, body)
+    for suffix, method, reason in (('', 'DELETE', b'trusted Unix ingress'),):
         status, _, body = call(c, path + suffix, method, None)
         assert status == 501 and reason in body, (status, body)
         print(method, status, body)

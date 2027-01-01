@@ -263,8 +263,8 @@ done:
     return status;
 }
 
-/* Rust login::cancel, typed transaction only. The raw HTTP mutation ingress
- * is not qualified: do not dispatch this function from any HTTP route. */
+/* Shared login::cancel transition. HTTP callers authenticate first and pass
+ * the canonical typed UUID only when the local cancellation gate is enabled. */
 unsigned int vr_sau_native_session_cancel(vr_db_pool *db,const char *id,const atomic_bool *cancelled,char **body){
     static const char lock[]="SELECT status FROM operation_inbox WHERE id=$1::uuid AND runtime_engine='rust-sau-login' FOR UPDATE";
     static const char pending[]="UPDATE operation_inbox SET status='completed',result_json='{\"state\":\"canceled\",\"message\":\"login canceled\"}'::jsonb,completed_at=now(),updated_at=now() WHERE id=$1::uuid";
@@ -412,8 +412,8 @@ static int bool_row(vr_db_result *r){
     return !v?-1:!strcmp(v,"t")?1:!strcmp(v,"f")?0:-1;
 }
 
-/* The Rust browser owner consumes this admission record. The caller passes
- * decoded strings and the separately configured external login setting. */
+/* A separately owned browser executor consumes this admission record. The
+ * caller passes decoded strings and the configured native/external admission gate. */
 unsigned int vr_sau_native_session_start(vr_db_pool *db,bool enabled,const char *raw_platform,const char *raw_name,
     const char *url,const atomic_bool *cancelled,char **body){
     static const char default_url[]="/social-login/vnc.html?autoconnect=1&resize=scale&path=/social-login/websockify";

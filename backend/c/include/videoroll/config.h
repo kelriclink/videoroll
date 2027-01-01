@@ -78,6 +78,8 @@ typedef struct {
     uint32_t desktop_proxy_uid;
     /* Zero disables both qualified SAU account DELETE routes. */
     uint32_t sau_account_delete_proxy_uid;
+    /* Optional API -> SAU DELETE hop. Never falls back to TCP on failure. */
+    const char *sau_delete_upstream_socket;
     /* Backing storage for database_url when translating a legacy URI scheme. */
     char normalized_database_url[VR_CONFIG_NORMALIZED_DSN_CAPACITY];
     /* Backing storage when YOUTUBE_COOKIE_FILE has trailing whitespace. */
@@ -107,7 +109,7 @@ bool vr_config_sau_executable(char *output, size_t output_capacity, vr_error *er
 bool vr_config_socket_path_valid(const char *path);
 /* Standalone egress role has no orchestrator DB/storage/token dependency. */
 bool vr_config_load_egress(vr_config *config, vr_error *error);
-/* Standalone read-only social publisher. No browser/check/login/publish. */
+/* Standalone SAU HTTP admission. Execution belongs to a separately owned worker. */
 bool vr_config_load_sau_readonly(vr_config *config, vr_error *error);
 /* Standalone noVNC authorization role. Requires a private filesystem socket. */
 bool vr_config_load_desktop_authorizer(vr_config *config, vr_error *error);

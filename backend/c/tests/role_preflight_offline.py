@@ -76,7 +76,10 @@ def cli(tmp):
     for role, (key, port) in roles.items():
         name = 'VIDEOROLL_V2_' + key
         bind = f'127.0.0.1:{port}'
-        assert f'{role}) export {name}={bind};' in script, role
+        # Launchers may expose a role-specific override while retaining the
+        # same loopback default. This does not alter the offline CLI contract.
+        assignment = re.escape(bind) + r'|\$\{[A-Z0-9_]+:-' + re.escape(bind) + r'\}'
+        assert re.search(re.escape(f'{role}) export {name}=') + '(?:' + assignment + ');', script), role
         alias = {'egress': 'egress-gateway', 'sau': 'social-publisher'}.get(role, role)
         command = 'api' if role == 'api' else 'service ' + alias
         check(command, 'HTTP service requires a build', {name: bind})
@@ -85,7 +88,7 @@ def cli(tmp):
     flags = {'VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK': 'true',
              'VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH': 'true'}
     check('config-check', 'configuration valid', flags, 0)
-    check('service social-publisher', 'not migrated', flags)
+    check('service social-publisher', 'HTTP service requires a build', flags)
     for role in sorted(MEDIA_WORKERS | BACKGROUND_WORKERS):
         check(role, 'requires a build with backend libraries')
     check('publish-batch-settle', 'TASK_ID BATCH_ID')
