@@ -49,6 +49,7 @@ option(VR_WITH_SAU_PROCESS_BRIDGE_DRAFT "Build noninstallable SAU observed proce
 option(VR_WITH_SAU_LOGIN_PROCESS_DRAFT "Build noninstallable SAU login process source" ON)
 option(VR_WITH_SAU_CHECK_PROCESS_DRAFT "Build noninstallable SAU account check process source" ON)
 option(VR_WITH_SAU_NATIVE_SCHEDULER_DRAFT "Build noninstallable SAU native scheduler source" ON)
+option(VR_WITH_SAU_NATIVE_EXECUTOR_E2E "Run isolated PG18/installed SAU/headed Chromium executor regression (root required)" OFF)
 option(VR_WITH_BILI_P2_WORKER_DRAFT "Build noninstallable durable Bilibili P2 Worker source" ON)
 option(VR_WITH_BILI_P2_SUBTITLE_REOPEN_DRAFT "Build noninstallable P2 subtitle reopen source" ON)
 option(VR_WITH_BILI_P2_RECOVERY_DRAFT "Build noninstallable explicit P2 recovery source" ON)
@@ -259,7 +260,16 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/sau_native_read.c
         src/services/sau_check_admission.c
         src/services/sau_check_worker.c
+        src/services/sau_native_runtime.c
+        src/services/sau_native_scheduler_draft.c
+        src/services/sau_login_process_draft.c
+        src/services/sau_check_process_draft.c
+        src/services/sau_process_draft.c
+        src/services/sau_process_claim_bridge.c
+        src/services/sau_publish_lifecycle_draft.c
+        src/services/sau_worker_observed_draft.c
         src/services/sau_canonical_policy.c
+        src/services/sau_config_policy.c
         src/services/sau_login_service.c
         src/services/sau_login_http.c
         src/services/publish_meta.c
@@ -446,6 +456,25 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/bilibili_prepared_credentials.c APPEND PROPERTY COMPILE_DEFINITIONS
         VR_WITH_BILI_NAMED_CHECK=1 VR_WITH_BILI_NAMED_CONTROL=1)
     target_compile_definitions(vr_services PRIVATE VR_BILI_PRODUCTION_WORKER=1)
+    target_compile_definitions(vr_services PRIVATE VR_SAU_NATIVE_RUNTIME=1
+        VR_ENABLE_QUALIFIED_SAU_NATIVE_SCHEDULER=1
+        VR_ENABLE_QUALIFIED_SAU_LOGIN_PROCESS_DRAFT=1
+        VR_ENABLE_QUALIFIED_SAU_CHECK_PROCESS_DRAFT=1
+        VR_ENABLE_QUALIFIED_SAU_PROCESS_DRAFT=1
+        VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE=1
+        VR_ENABLE_QUALIFIED_SAU_OBSERVED_WORKER=1
+        VR_ENABLE_QUALIFIED_SAU_BATCH_LIFECYCLE=1)
+    add_executable(vr_sau_native_authority_test tests/sau_native_authority.c)
+    target_compile_definitions(vr_sau_native_authority_test PRIVATE VR_SAU_NATIVE_RUNTIME=1)
+    target_compile_options(vr_sau_native_authority_test PRIVATE -UNDEBUG -Wall -Wextra)
+    target_link_libraries(vr_sau_native_authority_test PRIVATE vr_services)
+    add_test(NAME sau_native_authority COMMAND vr_sau_native_authority_test)
+    if(VR_WITH_SAU_NATIVE_EXECUTOR_E2E)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME sau_native_executor_e2e COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/sau_native_executor_e2e.py --binary $<TARGET_FILE:videoroll-c>)
+        set_tests_properties(sau_native_executor_e2e PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE LABELS "integration;sau;browser")
+    endif()
     target_include_directories(vr_services PUBLIC include)
     if(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK)
         target_compile_definitions(vr_services PRIVATE VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK=1)

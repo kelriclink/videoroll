@@ -4,6 +4,7 @@
 #include "publish_batch_reconcile_internal.h"
 #include "sau_receipt_attest_internal.h"
 #include "sau_receipt_reconcile.h"
+#include "sau_native_runtime.h"
 #include <yyjson.h>
 #include <stdint.h>
 #include <limits.h>
@@ -219,14 +220,17 @@ bool vr_publish_sau_receipt_reconcile(vr_db_transaction *tx, const char *task,
     return vr_publish_batch_reconcile_native(tx, task, batch, error);
 }
 
-/* The draft SAU worker entry is deliberately not a normal production transaction
- * API. B106 already owns the synthetic marker, Task and native ledgers.
- * The separate fixture gate + namespace + socket/marker are rechecked here
- * before any additional read or write, and normal B80 uses reconcile(true)
- * unchanged. Actual owned DB/container/no-route proof remains external. */
+/* This is not a general transaction API: production requires the dedicated
+ * worker's private runtime capability and actor marker. Offline fixtures keep
+ * their separate synthetic namespace/socket/DB marker checks. Both retain
+ * the original Task and native-ledger fences before any additional write. */
 static bool draft_distinct(const char *a,const char *b){
+#ifdef VR_SAU_NATIVE_RUNTIME
+    (void)a;(void)b;return vr_sau_runtime_current();
+#else
     char x[128],y[128];ssize_t n=readlink(a,x,sizeof(x)),m=readlink(b,y,sizeof(y));
     return n>0&&m>0&&n<(ssize_t)sizeof(x)&&m<(ssize_t)sizeof(y)&&(n!=m||memcmp(x,y,(size_t)n));
+#endif
 }
 static bool draft_uuid(const char *s){
     unsigned char b[16];if(!s||strlen(s)!=36U||!vr_agent_uuid_parse(s,36,b))return false;
@@ -250,7 +254,9 @@ static bool native_sau_batch_reconcile_core(vr_db_transaction *tx,
        !draft_distinct("/proc/self/ns/mnt","/proc/1/ns/mnt"))
         return conflict(e,"native SAU batch fixture not qualified");
     vr_db_result *r=NULL;
-    bool ok=vr_db_transaction_query(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL"
+    bool ok=vr_sau_runtime_current()?
+        (vr_sau_runtime_marker(marker)&&vr_db_transaction_query(tx,"SELECT inet_server_addr() IS NULL",0,NULL,&r,e)):
+        vr_db_transaction_query(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL"
         " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($1::text))",1,&marker,&r,e);
     bool owned=ok&&vr_db_result_rows(r)==1&&col_eq(r,0,0,"t");vr_db_result_free(r);r=NULL;
     if(!owned)return conflict(e,"native SAU batch fixture not qualified");

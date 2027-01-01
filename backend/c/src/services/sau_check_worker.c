@@ -5,6 +5,7 @@
 #include "videoroll/sau_canonical_policy.h"
 #include "videoroll/secret_compat.h"
 #include "videoroll/crypto.h"
+#include "sau_native_runtime.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -301,6 +302,10 @@ done:
 }
 
 int vr_sau_check_worker_main(bool resident) {
+    /* Existing deployments keep their resident role name. Enabling native
+     * login/publish switches it to the one shared, exclusively owned actor. */
+    if(flag("VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN")||flag("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH"))
+        return vr_sau_native_worker_main(resident);
     runtime rt={.cwd=-1,.cookies=-1,.lock=-1};
     vr_config cfg;vr_error e={0};vr_db_pool *db=NULL;
     int status=2;

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "videoroll/sau_process_draft.h"
 #include "sau_process_bridge_internal.h"
+#include "sau_native_runtime.h"
 #include "videoroll/sau_config_policy.h"
 #include "videoroll/crypto.h"
 #include "videoroll/config.h"
@@ -30,7 +31,7 @@
 #define ARG_MAX_LOCAL 131072U
 struct sau_paths {
     char root[PATH_MAX],cookies[PATH_MAX],executable[PATH_MAX];
-    char path_env[PATH_MAX+64],home_env[PATH_MAX+8],cookies_env[PATH_MAX+20];
+    char path_env[PATH_MAX+64],home_env[PATH_MAX+8],cookies_env[PATH_MAX+20],python_env[PATH_MAX+16];
 };
 static bool configured_directory(char *out,size_t cap,const char *path){
     if(!path||path[0]!='/'||strlen(path)>=cap)return false;
@@ -49,7 +50,8 @@ static bool load_paths(struct sau_paths *p,vr_error *e){
     int a=snprintf(p->path_env,sizeof(p->path_env),"PATH=%s/.venv/bin:/usr/bin:/bin",p->root);
     int b=snprintf(p->home_env,sizeof(p->home_env),"HOME=%s",p->root);
     int c=snprintf(p->cookies_env,sizeof(p->cookies_env),"SAU_COOKIES_DIR=%s",p->cookies);
-    return a>0&&(size_t)a<sizeof(p->path_env)&&b>0&&(size_t)b<sizeof(p->home_env)&&c>0&&(size_t)c<sizeof(p->cookies_env);
+    int d=snprintf(p->python_env,sizeof(p->python_env),"PYTHONPATH=%s",p->root);
+    return a>0&&(size_t)a<sizeof(p->path_env)&&b>0&&(size_t)b<sizeof(p->home_env)&&c>0&&(size_t)c<sizeof(p->cookies_env)&&d>0&&(size_t)d<sizeof(p->python_env);
 }
 /* Configuration selects paths, never authority: pin a real private service
  * directory and compare its no-follow descriptor with both lstat and material. */
@@ -65,7 +67,7 @@ static bool directory_path_same(const char *path,const struct stat *expected){
     const struct stat *rows[]={&opened,&after,expected};
     for(size_t i=0;ok&&i<3U;i++){const struct stat *s=rows[i];
         ok=s&&S_ISDIR(s->st_mode)&&s->st_dev==before.st_dev&&s->st_ino==before.st_ino&&
-           s->st_uid==before.st_uid&&s->st_gid==before.st_gid&&s->st_mode==before.st_mode&&s->st_nlink==before.st_nlink;}
+           s->st_uid==before.st_uid&&s->st_gid==before.st_gid&&s->st_mode==before.st_mode;}
     close(fd);return ok;
 }
 struct vr_sau_process_draft{
@@ -93,11 +95,15 @@ static bool enabled(void){
 static bool active(const atomic_bool *c){return !c||!atomic_load(c);}
 static bool hold(vr_error *e,const char *s){vr_error_set(e,VR_ERROR_CONFLICT,"%s",s);return false;}
 static bool private_mount(void){
+#ifdef VR_SAU_NATIVE_RUNTIME
+    return vr_sau_runtime_current();
+#else
     static const char *paths[][2]={{"/proc/self/ns/mnt","/proc/1/ns/mnt"},{"/proc/self/ns/net","/proc/1/ns/net"}};
     for(size_t i=0;i<2;i++){
         char a[128],b[128];ssize_t n=readlink(paths[i][0],a,sizeof(a)),m=readlink(paths[i][1],b,sizeof(b));
         if(n<=0||m<=0||n>=(ssize_t)sizeof(a)||m>=(ssize_t)sizeof(b)||(n==m&&!memcmp(a,b,(size_t)n)))return false;
     }return true;
+#endif
 }
 static bool hash(const void *p,size_t n,char out[65]){
     unsigned char d[32];if(!vr_crypto_sha256(p,n,d))return false;
@@ -111,7 +117,7 @@ static bool equals_hash(const void *p,size_t n,const char *expected){
     char out[65];return p&&digest(expected)&&hash(p,n,out)&&!strcmp(out,expected);
 }
 static bool same(const struct stat *a,const struct stat *b,bool regular){
-    return a&&b&&a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&a->st_mode==b->st_mode&&a->st_nlink==b->st_nlink&&
+    return a&&b&&a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&a->st_mode==b->st_mode&&(!regular||a->st_nlink==b->st_nlink)&&
        (regular?S_ISREG(a->st_mode)&&S_ISREG(b->st_mode)&&a->st_size==b->st_size&&
         a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
         a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec:
@@ -214,7 +220,8 @@ static bool args(vr_sau_process_draft *p,const char *metadata,size_t n){
     if(tags&&(!arg(p,"--tags")||!arg(p,tags)))goto done;
     if(!dy&&*cover_key&&(!arg(p,"--thumbnail")||!arg(p,p->cover_path)))goto done;
     if(*schedule&&(!schedule_ok(schedule)||!arg(p,"--schedule")||!arg(p,schedule)))goto done;
-    ok=arg(p,dy?"--headed":"--headless");
+    /* Dedicated native runtime owns Xvfb :99 for all supported platforms. */
+    ok=arg(p,"--headed");
 done:free(title);free(desc);free(tags);free(schedule);yyjson_doc_free(d);return ok;
 }
 
@@ -320,7 +327,7 @@ static void child_exec(vr_sau_process_draft *p,int start,int err,int nullfd,pid_
 #endif
     if(fcntl(p->executable,F_SETFD,0)!=0)child_failure(err);
     sigset_t empty;sigemptyset(&empty);if(sigprocmask(SIG_SETMASK,&empty,NULL)!=0)child_failure(err);
-    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,"DISPLAY=:99","LANG=C.UTF-8",NULL};
+    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,p->paths.python_env,"DISPLAY=:99","LANG=C.UTF-8","PYTHONDONTWRITEBYTECODE=1",NULL};
 #ifdef SYS_execveat
     syscall(SYS_execveat,p->executable,"",p->argv,env,AT_EMPTY_PATH);
 #endif
@@ -441,8 +448,8 @@ bool vr_sau_process_launch_draft(vr_sau_process_draft *p,const vr_sau_worker_cla
         if(!p->result.exit_code&&!refreshed(p,&p->result.refreshed_credential_available)){p->uncertain=true;goto retained;}
     }else if(WIFSIGNALED(status)){p->result.kind=VR_SAU_OBS_SIGNAL;p->result.signal=WTERMSIG(status);}
     else{p->uncertain=true;goto retained;}
-    /* Successful refresh is intentionally retained; B128/B133 holds the
-     * outcome until original conditional account credential update ports. */
+    /* Successful refresh remains owned until the exact conditional account
+     * update and terminal receipt transaction return a commit proof. */
     if(!p->result.refreshed_credential_available&&!cookie_cleanup(p)){p->uncertain=true;goto retained;}
     return true;
 before_spawn:
@@ -473,7 +480,7 @@ bool vr_sau_process_draft_close(vr_sau_process_draft **ref,vr_error *e){
     vr_crypto_clear(p,sizeof(*p));free(p);*ref=NULL;return true;
 }
 
-static bool process_refresh_authority(void){return false;}
+static bool process_refresh_authority(void){return vr_sau_runtime_current();}
 typedef struct {vr_sau_refresh_consumer use;void *context;} refresh_sink;
 static bool dbplain(void *context,const char *canonical,size_t n,vr_error *e){
     refresh_sink *s=context;static const char prefix[]="dbplain:v1:";

@@ -1,9 +1,11 @@
-# C SAU native admission and trusted DELETE ingress
+# C SAU native executor and trusted DELETE ingress
 
 This is an opt-in deployment recipe, **not** an installed production env or a
-claim that the C browser-login/publish executors are production-ready. The C
-HTTP role implements imports, account checks, login sessions/cancellation,
-account deletion and native publication admission. The durable protocol keeps
+claim of real-account/platform qualification. The C HTTP role implements
+imports, account checks, login sessions/cancellation, account deletion and
+native publication admission. A dedicated C native worker consumes the durable
+LOGIN/CHECK/PUBLISH queues and runs the installed SAU CLI. Native SAU here means
+Douyin, Xiaohongshu and Kuaishou, **not Bilibili**. The durable protocol keeps
 the existing `rust-sau-check`, `rust-sau-login`, `rust-sau-publish` engine labels
 for compatibility; those labels do not identify the language of an executor.
 
@@ -13,6 +15,7 @@ for compatibility; those labels do not identify the language of an executor.
 sh backend/c/tools/build-backend.sh /tmp/vr-c-build
 ctest --test-dir /tmp/vr-c-build --output-on-failure
 sudo python3 -B backend/c/tests/sau_native_migration_http.py --binary /tmp/vr-c-build/videoroll-c
+sudo python3 -B backend/c/tests/sau_native_executor_e2e.py --binary /tmp/vr-c-build/videoroll-c
 python3 -B backend/c/tests/role_preflight_offline.py
 python3 -B backend/c/tests/sau_process_paths.py
 ```
@@ -26,6 +29,17 @@ real C API -> real C SAU HTTP/DB paths, concurrent import deduplication, check
 settlement/cleanup, login/cancel, publication admission/replay, and the trusted
 Unix DELETE chain with hostile proofs/UIDs/body/query/path aliases rejected.
 It does not execute a real browser login or post to a platform.
+
+The separate executor E2E requires root, `unshare`, mount, `strace`, the
+`videoroll:videoroll` identity, installed SAU, Xvfb and Chromium. It runs the
+installed SAU entrypoint/parser with headed Chromium on private display `:99`.
+Only platform setup/check/upload responses are synthetic, fulfilled locally;
+the worker has no network egress and uses disposable PG18, synthetic accounts
+and owned fake media. It checks login credential persistence, CHECK, publication
+preflight/media hashing, one child execution, terminal receipts, credential
+refresh/cleanup and repeated-tick non-replay. This is not a real publication
+receipt. Optionally register it in CTest with
+`-DVR_WITH_SAU_NATIVE_EXECUTOR_E2E=ON` (default OFF).
 
 The standard backend build enables `VR_WITH_SAU_CHECK_PROXY` and
 `VR_WITH_SAU_LOGIN_PROXY`. Set either build-script environment variable to
@@ -67,18 +81,68 @@ For each operation, do not simultaneously set its
 Mutation listeners must be loopback or exclusive filesystem sockets; allowing
 container binds does not override that restriction.
 
-**Execution boundary:** these native flags enable the existing durable inbox
-admission, not a resident login/publish executor. A C check executor is provided
-by `videoroll-c sau-check-worker` (or one-shot `sau-check-tick`); run it as a
-dedicated nonroot account with the same native CHECK flag, trusted
-`SAU_EXECUTABLE`, `SAU_RUNTIME_DIR`, and private mode0700 `cookies` directory
-(`SAU_COOKIES_DIR` must identify that directory). It holds an exclusive lock.
-The C login/publish scheduler/process sources still have closed fixture-only
-authority. Keep one qualified compatible external owner for those inboxes,
-or finish/prove those executors before enabling live LOGIN/PUBLISH admission.
-Do not enable admission in an unattended deployment without its consumer;
-pending work does not mean a login or publication occurred. Do not run two
-different owners against the same runtime/cookie directory.
+## Native worker production prerequisites
+
+Run `videoroll-c sau-native-worker` (one-shot: `sau-native-tick`) as a separate
+supervised actor with the same native opt-ins. With native LOGIN or PUBLISH
+enabled, the legacy `sau-check-worker` / `sau-check-tick` names delegate to this
+shared actor; do not start an additional checker. A CHECK-only deployment may
+still use the older nonroot checker. HTTP admission alone does not execute work.
+
+* A **minimal root launcher must first enter private network and mount
+  namespaces**, both different from PID 1. It must not hide PID 1 behind a new
+  PID namespace. The worker compares namespace device/inode identities while
+  root because Linux commonly denies service-UID reads of `/proc/1/ns`.
+  Before opening the DB, credentials or media it clears supplementary groups,
+  drops to `videoroll:videoroll` with `setgid` / `setuid`, disables retained
+  capabilities and sets `NO_NEW_PRIVS`. Namespace-proof or identity failure is
+  fatal; neither an env flag nor a fixture marker grants execution authority.
+  Do not replace this with an unprivileged invocation that cannot inspect
+  PID 1. The existing admission service template is not this root launcher.
+* Provision independent absolute `SAU_RUNTIME_DIR` and `SAU_COOKIES_DIR`
+  directories, each owned by **videoroll:videoroll, mode 0700**, not symlinks or
+  shared writable paths. For example, provision a dedicated runtime and its
+  `cookies` child. The worker pins these directories, a trusted executable and
+  an exclusive cookie-directory flock. Never run two owners against them.
+  Do not install test `sitecustomize.py` or mock platform hooks in production.
+* Set `SAU_EXECUTABLE=/opt/social-auto-upload-rust/.venv/bin/sau`; install its
+  virtualenv, browser dependencies and executable so the dropped UID can read
+  and execute them. The entrypoint must be a regular executable not writable
+  by group/other. Child environment is explicitly bounded (runtime HOME,
+  PATH/PYTHONPATH, cookies, `DISPLAY=:99`, locale), not an inherited login shell.
+* Verify **SAU's effective `conf.BASE_DIR / cookies` equals `SAU_COOKIES_DIR`**.
+  Some installed SAU versions derive cookies from their Python base directory
+  rather than honoring the environment variable. Configure/qualify the actual
+  installed runtime; a matching env variable alone is insufficient. The
+  private runtime working directory must also resolve all SAU imports/assets.
+* Start **Xvfb on `:99` inside the worker's mount/network namespaces**, with its
+  Unix socket visible to the dropped UID. LOGIN and PUBLISH are headed. Use a
+  private X socket and appropriate access control; the isolated E2E's `-ac`
+  fixture is not a production authorization recipe. Install/qualify Chromium
+  under the sanitized child environment and `NO_NEW_PRIVS`.
+* Make PostgreSQL reachable by a filesystem Unix socket and configure
+  `DATABASE_URL` accordingly. The worker also verifies `inet_server_addr() IS
+  NULL`; TCP-only DB access is rejected. Set `VIDEOROLL_V2_SAU_STORAGE_ROOT`
+  (or `VIDEOROLL_V2_STORAGE_ROOT`) to the absolute owned storage root and give
+  the service UID traversal/read access to selected media. Asset kind, task
+  ownership, live object/ref, size and SHA256 must match before child launch.
+* The root launcher/operator must configure the private network's DNS/routes
+  and restricted platform egress for **real** use; `unshare --net --mount`
+  alone creates an offline namespace, suitable only for the synthetic E2E.
+  Keep the private PG socket and X display mounts accessible. No launcher or
+  network policy is installed by this patch.
+* Provision real credentials through import or interactive browser login;
+  **real credentials remain to be imported/qualified**. Do not copy test
+  credentials. Native scopes do not cover Bilibili. Configure bounded login,
+  check and publish timeouts (`SAU_ACCOUNT_LOGIN_TIMEOUT_SECONDS`,
+  `SAU_ACCOUNT_CHECK_TIMEOUT_SECONDS`, `SAU_PUBLISH_TIMEOUT_SECONDS`; legacy
+  `SOCIAL_LOGIN_TIMEOUT_SECONDS` / `SAU_UPLOAD_TIMEOUT_SECONDS` take priority).
+* Supervise the complete dedicated worker cgroup (`KillMode=control-group` or
+  equivalent), including SAU/browser descendants. On retained/unknown execution
+  evidence stop the actor and reconcile exact leases, cookie files and receipts
+  before restarting; never retry an unknown publish or erase its evidence.
+  An exited CLI with code 0 records `submitted` with `receipt_verified=false`,
+  not proof that a platform accepted or published the media.
 
 Actual account validity and successful platform publication require the user
 to import their own SAU storage_state/cookies or complete a browser login.

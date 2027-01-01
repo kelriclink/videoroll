@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_native_scheduler_draft.h"
 #include "videoroll/sau_publish_lifecycle_draft.h"
+#include "sau_native_runtime.h"
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
@@ -16,8 +17,7 @@ struct vr_sau_native_scheduler {
 };
 static bool authority(void){
 #if defined(VR_ENABLE_QUALIFIED_SAU_NATIVE_SCHEDULER) && VR_ENABLE_QUALIFIED_SAU_NATIVE_SCHEDULER == 1
-    /* Independent registry issuer remains deliberately absent. */
-    return false;
+    return vr_sau_runtime_current();
 #else
     return false;
 #endif
@@ -30,8 +30,12 @@ static bool uuid(const char *s){
     return true;
 }
 static bool distinct(const char *a,const char *b){
+#ifdef VR_SAU_NATIVE_RUNTIME
+    (void)a;(void)b;return vr_sau_runtime_current();
+#else
     char x[128],y[128];ssize_t n=readlink(a,x,sizeof(x)),m=readlink(b,y,sizeof(y));
     return n>0&&m>0&&n<(ssize_t)sizeof(x)&&m<(ssize_t)sizeof(y)&&(n!=m||memcmp(x,y,(size_t)n));
+#endif
 }
 static bool owned(vr_sau_native_scheduler *s,vr_error *e){
     return authority()&&s&&s->runtime&&distinct("/proc/self/ns/net","/proc/1/ns/net")&&distinct("/proc/self/ns/mnt","/proc/1/ns/mnt")&&
@@ -54,14 +58,15 @@ static bool recover_checks(vr_sau_native_scheduler *s,const atomic_bool *cancel,
             *attempt=vr_db_result_value(rows,i,2,NULL),*lease=vr_db_result_value(rows,i,3,NULL),*owner=vr_db_result_value(rows,i,4,NULL);
         /* Unknown historical owner or malformed identity is held, never
          * replaced with a new claim. A later reconciliation is required. */
-        if(!owned(s,e)||!active(cancel)||!uuid(id)||!uuid(account)||!attempt||!lease||!owner||strcmp(owner,"rust-sau-check"))goto out;
+        if(!owned(s,e)||!active(cancel)||!uuid(id)||!uuid(account)||!attempt||!lease||!owner||
+            (strcmp(owner,"rust-sau-check")&&strcmp(owner,"c-sau-check")))goto out;
         vr_db_transaction *tx=NULL;vr_db_result *r=NULL;unsigned long changed=0,account_changed=0;bool step=false;
         if(begin(s->db,&tx,&r,e)&&q(tx,"SELECT id FROM accounts WHERE id=$1::uuid FOR UPDATE",1,(const char *const[]){account},&r,e)&&vr_db_result_rows(r)<=1&&
             q(tx,"UPDATE operation_inbox SET status='completed',result_json='{\"status\":\"error\"}'::jsonb,"
             " last_error='SAU check interrupted; verify stale cookie file before retry',completed_at=now(),lease_owner=NULL,lease_until=NULL,updated_at=now()"
-            " WHERE id=$1::uuid AND runtime_engine='rust-sau-check' AND status='processing' AND lease_owner='rust-sau-check'"
+            " WHERE id=$1::uuid AND runtime_engine='rust-sau-check' AND status='processing' AND lease_owner=$5::text"
             " AND attempt_count=$2::integer AND lease_until=$3::timestamptz AND lease_until<=now() AND request_json->>'account_id'=$4",
-            4,(const char *const[]){id,attempt,lease,account},&r,e)&&vr_db_result_affected_rows(r,&changed)&&changed<=1){
+            5,(const char *const[]){id,attempt,lease,account,owner},&r,e)&&vr_db_result_affected_rows(r,&changed)&&changed<=1){
             step=!changed||(q(tx,"UPDATE accounts SET check_state='error',last_checked_at=now(),"
                 " last_check_message='SAU check interrupted; verify stale cookie file before retry' WHERE id=$1::uuid AND check_state='checking'",
                 1,(const char *const[]){account},&r,e)&&vr_db_result_affected_rows(r,&account_changed)&&account_changed<=1);

@@ -1427,6 +1427,9 @@ int main(int argc, char **argv) {
         return social_reconcile(!strcmp(argv[1], "social-reconcile-worker"));
     }
 #ifdef VR_HAVE_BACKEND_LIBRARIES
+    if (argc == 2 && (!strcmp(argv[1], "sau-native-worker") || !strcmp(argv[1], "sau-native-tick"))) {
+        return vr_sau_native_worker_main(!strcmp(argv[1], "sau-native-worker"));
+    }
     if (argc == 2 && (!strcmp(argv[1], "sau-check-worker") || !strcmp(argv[1], "sau-check-tick"))) {
         return vr_sau_check_worker_main(!strcmp(argv[1], "sau-check-worker"));
     }

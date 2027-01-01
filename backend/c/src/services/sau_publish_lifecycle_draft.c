@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_publish_lifecycle_draft.h"
 #include "sau_process_bridge_internal.h"
+#include "sau_native_runtime.h"
 #include "videoroll/sau_direct_admission.h"
 #include "videoroll/publish_cancel_reconcile.h"
 #include "videoroll/storage.h"
@@ -25,8 +26,12 @@ static bool batch_enabled(void){
 #endif
 }
 static bool distinct(const char *self,const char *init){
+#ifdef VR_SAU_NATIVE_RUNTIME
+    (void)self;(void)init;return vr_sau_runtime_current();
+#else
     char a[128],b[128];ssize_t n=readlink(self,a,sizeof(a)),m=readlink(init,b,sizeof(b));
     return n>0&&m>0&&n<(ssize_t)sizeof(a)&&m<(ssize_t)sizeof(b)&&(n!=m||memcmp(a,b,(size_t)n));
+#endif
 }
 static bool isolated(const char *marker){
     char id[37];return marker&&vr_subtitle_uuid(marker,strlen(marker),id)&&!strcmp(marker,id)&&
@@ -53,8 +58,12 @@ static bool changed(vr_db_transaction *tx,const char *sql,int n,const char *cons
     unsigned long count=0;return query(tx,sql,n,p,r,e)&&vr_db_result_affected_rows(*r,&count)&&count==1UL;
 }
 static bool marker_tx(vr_db_transaction *tx,const char *m,vr_db_result **r,vr_error *e){
+#ifdef VR_SAU_NATIVE_RUNTIME
+        bool yes=false;return vr_sau_runtime_marker(m)&&pred(tx,"SELECT inet_server_addr() IS NULL",0,NULL,r,&yes,e)&&yes;
+#else
     bool yes=false;return pred(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS("
       "SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($1::text))",1,&m,r,&yes,e)&&yes;
+#endif
 }
 static bool begin(vr_db_pool *db,const char *m,const atomic_bool *cancel,vr_db_transaction **tx,vr_db_result **r,vr_error *e){
     if(!active(cancel)||!isolated(m))return hold(e,"SAU publication fixture not qualified");
@@ -101,7 +110,7 @@ static bool lock_ledgers(vr_db_transaction *tx,const vr_sau_draft_work *w,vr_db_
         query(tx,"SELECT id FROM operation_inbox WHERE operation_key=$1 FOR UPDATE",1,(const char *const[]){w->key},r,e)&&vr_db_result_rows(*r)==1U;
 }
 #if defined(VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE) && VR_ENABLE_QUALIFIED_SAU_PROCESS_BRIDGE == 1
-static bool claim_registry_authority(void){return false;}
+static bool claim_registry_authority(void){return vr_sau_runtime_current();}
 #endif
 static bool claim_impl(vr_db_pool *db,bool enabled,const char *m,unsigned timeout,const atomic_bool *cancel,
     vr_sau_draft_claim_result *result,vr_sau_draft_work *w,vr_sau_claim_capture_hook capture,void *context,vr_error *e){

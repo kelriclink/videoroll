@@ -5,6 +5,7 @@
 #include "videoroll/crypto.h"
 #include "videoroll/secret_compat.h"
 #include "sau_process_bridge_internal.h"
+#include "sau_native_runtime.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -14,7 +15,7 @@
 #include <unistd.h>
 #include <yyjson.h>
 #define META_MAX (2U*1024U*1024U)
-#define SECRET_MAX (16U*1024U)
+#define SECRET_MAX (2U*1024U*1024U+11U)
 #define STATE_MAX (1024U*1024U)
 typedef struct vr_sau_process_bridge_retained {
     vr_db_pool *db;const vr_config *cfg;char marker[37];unsigned timeout;
@@ -26,7 +27,7 @@ typedef struct vr_sau_process_bridge_retained {
     bool preflight_called,preflight_ok,material_prepared,refresh_written,runtime_attempted;
     vr_sau_draft_outcome before;vr_sau_observed_exit observed;
 } bridge;
-static bool registry_authority(void){return false;}
+static bool registry_authority(void){return vr_sau_runtime_current();}
 static bool native_flags(void){
     const char *check=getenv("VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK"),*pub=getenv("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH"),
        *legacy=getenv("VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX");
@@ -48,10 +49,15 @@ static bool hash(const void *p,size_t n,const char *expected){
 static bool uuid(const char *s){unsigned char b[16];return s&&strlen(s)==36U&&vr_agent_uuid_parse(s,36,b);}
 static bool owned_scope(const char *marker){
     if(!enabled()||!uuid(marker))return false;
+#ifdef VR_SAU_NATIVE_RUNTIME
+    return vr_sau_runtime_marker(marker);
+#else
+    if(vr_sau_runtime_current()&&!vr_sau_runtime_marker(marker))return false;
     static const char *paths[][2]={{"/proc/self/ns/net","/proc/1/ns/net"},{"/proc/self/ns/mnt","/proc/1/ns/mnt"}};
     for(size_t i=0;i<2;i++){char a[128],b[128];ssize_t n=readlink(paths[i][0],a,sizeof(a)),m=readlink(paths[i][1],b,sizeof(b));
        if(n<=0||m<=0||n>=(ssize_t)sizeof(a)||m>=(ssize_t)sizeof(b)||(n==m&&!memcmp(a,b,(size_t)n)))return false;}
     return true;
+#endif
 }
 static bool key_owner(const char *task,const char *key){
     if(!uuid(task)||!key||strlen(key)>1024U||strncmp(key,"v2/",3)||!vr_storage_key_valid(key,strlen(key)))return false;
@@ -76,10 +82,14 @@ static bool current(bridge *b,const vr_sau_worker_claim_view *v,const char *star
     vr_db_result *r=NULL;bool ok=false;
     static const char sql[]="SELECT CASE WHEN $14::timestamptz IS NULL AND octet_length(j.meta_json::text)<=2097152 THEN j.meta_json::text END,"
        " CASE WHEN $14::timestamptz IS NULL AND octet_length(a.name)<=1024 THEN a.name END,"
-       " CASE WHEN $14::timestamptz IS NULL AND octet_length(a.secrets_encrypted) BETWEEN 1 AND 16384 THEN a.secrets_encrypted END"
+        " CASE WHEN $14::timestamptz IS NULL AND octet_length(a.secrets_encrypted) BETWEEN 1 AND 2097163 THEN a.secrets_encrypted END"
        " FROM tasks t JOIN accounts a ON a.id=$2::uuid JOIN publish_jobs j ON j.task_id=t.id AND j.account_id=a.id"
        " JOIN operation_inbox i ON i.operation_key=j.operation_key JOIN outbox_events o ON o.operation_key=j.operation_key"
-       " WHERE current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS(SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($15::text))"
+#ifdef VR_SAU_NATIVE_RUNTIME
+        " WHERE inet_server_addr() IS NULL AND $15::text IS NOT NULL"
+#else
+        " WHERE current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS(SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($15::text))"
+#endif
        " AND t.id=$1::uuid AND t.runtime_owner='rust' AND t.source_license::text<>'unknown' AND t.status::text<>'canceled' AND t.stopped_status IS NULL AND t.restart_generation=$8::integer"
        " AND a.platform::text=$5::text AND a.is_active AND a.check_state='valid' AND encode(sha256(convert_to(a.name,'UTF8')),'hex')=$11::text"
        " AND encode(sha256(convert_to(a.secrets_encrypted,'UTF8')),'hex')=$12::text AND a.rotated_at IS NOT DISTINCT FROM $13::timestamptz"
@@ -232,9 +242,11 @@ vr_sau_process_bridge_result vr_sau_process_claim_bridge_draft(vr_db_pool *db,co
     b->db=db;b->cfg=cfg;memcpy(b->marker,marker,37U);b->timeout=timeout;b->owned_ops=*ops;b->ops=&b->owned_ops;b->cancel=cancel;
     b->video=b->cover=-1;b->runtime=(vr_sau_private_runtime){.executable_fd=-1,.cwd_fd=-1,.cookies_fd=-1};
     vr_sau_process_operator proc={prepare,release_material,authorize_started,attach_child,claim_reaper,check_reaper,release_reaper,prove_cleanup,b};
+    const char *phase="construct process";
     vr_sau_process_bridge_result result=VR_SAU_BRIDGE_HELD;vr_sau_draft_claim_result got;vr_sau_draft_work work;
     vr_sau_refresh_commit_proof *ticket=NULL;vr_sau_worker_claim_view snapshot={0};const char *started=NULL;
     if(!vr_sau_process_draft_new(&proc,&b->process,e))goto done;
+    phase="claim and capture immutable ledger proof";
     if(!vr_sau_publish_claim_with_capture_draft(db,true,marker,timeout,cancel,&got,&work,capture,b,e)){
         result=VR_SAU_BRIDGE_UNKNOWN_RETAINED;goto done;}
     if(got==VR_SAU_DRAFT_EMPTY){result=VR_SAU_BRIDGE_EMPTY;goto done;}
@@ -245,7 +257,9 @@ vr_sau_process_bridge_result vr_sau_process_claim_bridge_draft(vr_db_pool *db,co
         else result=VR_SAU_BRIDGE_UNKNOWN_RETAINED;goto done;
     }
     if(!b->claim){result=VR_SAU_BRIDGE_UNKNOWN_RETAINED;goto done;}
+    phase="preflight and durable start marker";
     if(!vr_sau_worker_mark_started_draft(db,marker,b->claim,timeout,preflight,b,cancel,e)){
+        if(vr_sau_runtime_current())fprintf(stderr,"SAU publication preflight called=%d prepared=%d material=%d category=%u\n",b->preflight_called,b->preflight_ok,b->material_prepared,(unsigned)b->before);
         /* Successful preflight may have crossed marker commit. If the
          * actual material was prepared but B150 failed argv/exclusive-cookie
          * validation, exact before error category is not yet qualified;
@@ -255,14 +269,19 @@ vr_sau_process_bridge_result vr_sau_process_claim_bridge_draft(vr_db_pool *db,co
            vr_sau_publish_finish_draft(db,marker,&work,b->preflight_called?b->before:VR_SAU_DRAFT_BEFORE_FENCE,cancel,e))result=VR_SAU_BRIDGE_BEFORE_SETTLED;
         else result=VR_SAU_BRIDGE_UNKNOWN_RETAINED;goto done;
     }
-    if(!vr_sau_worker_started_snapshot_draft(b->claim,&snapshot,&started,e)||!vr_sau_process_launch_draft(b->process,&snapshot,started,cancel,e)||
-       !vr_sau_worker_finish_with_refresh_draft(db,marker,b->claim,observe,b,refresh,b,&ticket,cancel,e)){
-        result=VR_SAU_BRIDGE_UNKNOWN_RETAINED;goto done;
-    }
+    phase="committed start snapshot";
+    if(!vr_sau_worker_started_snapshot_draft(b->claim,&snapshot,&started,e)){result=VR_SAU_BRIDGE_UNKNOWN_RETAINED;goto done;}
+    phase="child execution and exact cleanup";
+    if(!vr_sau_process_launch_draft(b->process,&snapshot,started,cancel,e)){result=VR_SAU_BRIDGE_UNKNOWN_RETAINED;goto done;}
+    phase="terminal receipt and credential refresh transaction";
+    if(!vr_sau_worker_finish_with_refresh_draft(db,marker,b->claim,observe,b,refresh,b,&ticket,cancel,e)){result=VR_SAU_BRIDGE_UNKNOWN_RETAINED;goto done;}
     result=VR_SAU_BRIDGE_OBSERVED_SETTLED;
+    phase="committed credential cleanup";
     if(b->observed.refreshed_credential_available&&(!ticket||!b->refresh_written||
        !vr_sau_process_refresh_committed_draft(b->process,&snapshot,started,ticket,e)))result=VR_SAU_BRIDGE_SETTLED_CLEANUP_RETAINED;
 done:
+    if(vr_sau_runtime_current()&&(result==VR_SAU_BRIDGE_UNKNOWN_RETAINED||result==VR_SAU_BRIDGE_SETTLED_CLEANUP_RETAINED))
+        fprintf(stderr,"SAU publication evidence retained at %s\n",phase);
     vr_sau_worker_refresh_commit_free(ticket);
     if(b->process&&!vr_sau_process_draft_close(&b->process,e)){
         /* Preserve heap owner + process context, no dangling stack

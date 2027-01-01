@@ -218,7 +218,8 @@ def admission(binary, root, db, stack):
     executable.chmod(0o700)
     os.chown(executable, SAU_UID, SAU_UID)
     env = dict(native.env, SAU_RUNTIME_DIR=str(runtime), SAU_COOKIES_DIR=str(cookies),
-               SAU_EXECUTABLE=str(executable), HOME=str(runtime))
+               SAU_EXECUTABLE=str(executable), HOME=str(runtime),
+               VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN="false", VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH="false")
     trace = runtime / "worker.trace"
     result = subprocess.run(["strace", "-ff", "-qq", "-s", "256", "-e", "trace=connect,execve,execveat",
                              "-o", str(trace), str(binary), "sau-check-tick"], env=env, user=SAU_UID, group=SAU_UID,

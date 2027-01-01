@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/sau_worker_observed_draft.h"
 #include "sau_process_bridge_internal.h"
+#include "sau_native_runtime.h"
 #include "videoroll/publish_cancel_reconcile.h"
 #include "videoroll/crypto.h"
 #include "videoroll/agent_verification.h"
@@ -38,8 +39,12 @@ static bool batch_enabled(void){
 static bool hold(vr_error *e,const char *s){vr_error_set(e,VR_ERROR_CONFLICT,"%s",s);return false;}
 static bool active(const atomic_bool *cancel){return !cancel||!atomic_load(cancel);}
 static bool distinct(const char *a,const char *b){
+#ifdef VR_SAU_NATIVE_RUNTIME
+    (void)a;(void)b;return vr_sau_runtime_current();
+#else
     char x[128],y[128];ssize_t n=readlink(a,x,sizeof(x)),m=readlink(b,y,sizeof(y));
     return n>0&&m>0&&n<(ssize_t)sizeof(x)&&m<(ssize_t)sizeof(y)&&(n!=m||memcmp(x,y,(size_t)n));
+#endif
 }
 static bool uuid(const char *s){
     unsigned char b[16];if(!s||strlen(s)!=36U||!vr_agent_uuid_parse(s,36,b))return false;
@@ -76,8 +81,12 @@ static bool copy(vr_db_result *r,size_t col,char *out,size_t cap,bool nullable){
     memcpy(out,v,n);out[n]=0;return true;
 }
 static bool marker_tx(vr_db_transaction *tx,const char *m,vr_db_result **r,vr_error *e){
+#ifdef VR_SAU_NATIVE_RUNTIME
+    return vr_sau_runtime_marker(m)&&query(tx,"SELECT inet_server_addr() IS NULL",0,NULL,r,e)&&yes(*r);
+#else
     return query(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS("
       "SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($1::text))",1,&m,r,e)&&yes(*r);
+#endif
 }
 static bool begin(vr_db_pool *db,const char *m,const atomic_bool *cancel,vr_db_transaction **tx,vr_db_result **r,vr_error *e){
     return enabled()&&db&&active(cancel)&&isolated(m)&&vr_db_transaction_begin(db,tx,e)&&
@@ -114,7 +123,7 @@ bool vr_sau_worker_claim_capture_draft(vr_db_transaction *tx,const char *m,const
       " AND j.operation_key=$6::text AND j.batch_id IS NOT DISTINCT FROM $9::uuid AND j.state::text='submitting' AND j.lease_owner=$7::text"
       " AND ($9::uuid IS NULL OR EXISTS(SELECT 1 FROM publish_batches b WHERE b.id=$9::uuid AND b.task_id=j.task_id))"
       " AND t.runtime_owner='rust' AND t.source_license::text<>'unknown' AND t.status::text<>'canceled' AND t.stopped_status IS NULL AND t.restart_generation=$8::integer"
-      " AND a.is_active AND a.check_state='valid' AND a.platform::text=$5::text AND octet_length(a.secrets_encrypted) BETWEEN 1 AND 16384"
+       " AND a.is_active AND a.check_state='valid' AND a.platform::text=$5::text AND octet_length(a.secrets_encrypted) BETWEEN 1 AND 2097163"
       " AND (a.rotated_at IS NULL OR (isfinite(a.rotated_at) AND extract(year FROM a.rotated_at AT TIME ZONE 'UTC') BETWEEN 1 AND 9999))"
       " AND octet_length(j.meta_json::text)<=2097152 AND j.started_at IS NULL AND j.finished_at IS NULL"
       " AND COALESCE(j.external_id,'')='' AND COALESCE(j.external_url,'')='' AND COALESCE(j.bvid,'')='' AND COALESCE(j.aid,'')=''"
@@ -359,7 +368,7 @@ static bool observed_visible(vr_db_pool *db,const char *m,const vr_sau_worker_cl
     bool ok=begin(db,m,cancel,&tx,&r,e)&&observed_fence(tx,p,&r,e);
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);return ok;
 }
-static bool refresh_registry_authority(void){return false;}
+static bool refresh_registry_authority(void){return vr_sau_runtime_current();}
 static bool finish_impl(vr_db_pool *db,const char *m,
     vr_sau_worker_claim_proof *p,vr_sau_worker_observer observer,void *context,
     vr_sau_refresh_write_hook refresh,void *refresh_context,vr_sau_refresh_commit_proof **committed,const atomic_bool *cancel,vr_error *e){
@@ -374,15 +383,18 @@ static bool finish_impl(vr_db_pool *db,const char *m,
         return hold(e,"SAU observed process result not qualified");
     const vr_sau_draft_work *w=&p->work;vr_db_transaction *tx=NULL;vr_db_result *r=NULL;bool ok=false;
     vr_sau_refresh_commit_proof *ticket=NULL;
+    const char *phase="allocate refresh commit proof";
     if(observed.refreshed_credential_available){
         if(!committed||*committed||(ticket=calloc(1,sizeof(*ticket)))==NULL)goto done;
         ticket->work=*w;memcpy(ticket->metadata,p->metadata,65U);memcpy(ticket->name,p->name,65U);
         memcpy(ticket->old_credential,p->credential,65U);memcpy(ticket->rotation,p->rotation,sizeof(ticket->rotation));
         memcpy(ticket->started,p->started_at,sizeof(ticket->started));
     }
+    phase="begin receipt transaction";
     if(!begin(db,m,cancel,&tx,&r,e))goto done;
     /* Original Task->Account->job->event->inbox order. Parent may now
      * have changed; old receipt still settles, but task update is fenced. */
+    phase="lock ledgers and recheck execution fence";
     if(!query(tx,"SELECT id FROM tasks WHERE id=$1::uuid FOR UPDATE",1,(const char *const[]){w->task},&r,e)||!row(r)||
        !query(tx,"SELECT id FROM accounts WHERE id=$1::uuid FOR UPDATE",1,(const char *const[]){w->account},&r,e)||
        !query(tx,"SELECT id FROM publish_jobs WHERE id=$1::uuid FOR UPDATE",1,(const char *const[]){w->job},&r,e)||!row(r)||
@@ -391,6 +403,7 @@ static bool finish_impl(vr_db_pool *db,const char *m,
        !observed_fence(tx,p,&r,e))goto done;
     const char *j[]={w->job,w->owner,result.state,result.code,result.timed_out?"true":"false",result.message,
       w->task,w->account,w->key,w->platform,p->started_at,*w->batch?w->batch:NULL};
+    phase="write publication receipt";
     if(!active(cancel)||!changed(tx,"WITH receipt AS MATERIALIZED (SELECT jsonb_build_object('driver','sau','runtime','rust','returncode',$4::integer,"
        "'timed_out',$5::boolean,'started',true,'message',$6::text,'receipt_verified',false) value)"
        " UPDATE publish_jobs SET state=$3::publish_state,response_json=CASE WHEN response_json IS NULL THEN receipt.value"
@@ -403,18 +416,22 @@ static bool finish_impl(vr_db_pool *db,const char *m,
     /* Original finalize conditional credential update after publication
      * receipt and before inbox/outbox/batch, same transaction. Hook
      * owns process cookie, original credential CAS, no raw DTO. */
+    phase="conditional credential refresh";
     if(observed.refreshed_credential_available&&(!refresh_registry_authority()||!refresh||
        !refresh(refresh_context,tx,&snapshot,p->started_at,e)))goto done;
     const char *i[]={w->key,w->owner,result.state,w->job};
+    phase="settle inbox";
     if(!changed(tx,"WITH receipt AS MATERIALIZED (SELECT jsonb_build_object('status',$3::text,'job_id',$4::text) value)"
        " UPDATE operation_inbox SET status='completed',result_json=CASE WHEN result_json IS NULL THEN receipt.value"
        " ELSE receipt.value||jsonb_build_object('previous_result',result_json) END,completed_at=COALESCE(completed_at,now()),"
        " updated_at=now(),lease_owner=NULL,lease_until=NULL FROM receipt WHERE operation_key=$1::text AND lease_owner=$2::text"
        " AND runtime_engine='" ENGINE "' AND status='processing' AND lease_token IS NULL AND request_json->>'job_id'=$4::text",4,i,&r,e))goto done;
     const char *o[]={w->event,w->owner,w->key,w->job};
+    phase="settle outbox";
     if(!changed(tx,"UPDATE outbox_events SET status='native_completed',delivered_at=now(),updated_at=now(),lease_owner=NULL,lease_until=NULL"
        " WHERE id=$1::uuid AND lease_owner=$2::text AND status='native_running' AND operation_key=$3::text AND aggregate_type='publish_job'"
        " AND aggregate_id=$4::text AND event_type='publish.dispatch' AND task_name='social_publisher.process_job' AND args_json->'args'=jsonb_build_array($4::text)",4,o,&r,e))goto done;
+    phase="reconcile parent task or batch";
     const char *parent[]={w->task,w->generation};
     if(!query(tx,"SELECT runtime_owner='rust' AND stopped_status IS NULL AND status::text<>'canceled' AND restart_generation=$2::integer FROM tasks WHERE id=$1::uuid",2,parent,&r,e)||!row(r))goto done;
     const char *valid=vr_db_result_value(r,0,0,NULL);
@@ -427,9 +444,11 @@ static bool finish_impl(vr_db_pool *db,const char *m,
         if(!query(tx,"UPDATE tasks SET status='publishing'::task_status,error_code=$2::text,error_message=$3::text,updated_at=now()"
            " WHERE id=$1::uuid AND status::text NOT IN ('published','canceled')",3,task,&r,e))goto done;
     }
+    phase="commit receipt transaction";
     if(!active(cancel)||!marker_tx(tx,m,&r,e)||!commit(&tx,e))goto done;
     if(ticket){*committed=ticket;ticket=NULL;}ok=true;
 done:
+    if(!ok&&vr_sau_runtime_current())fprintf(stderr,"SAU publication finalization held at %s\n",phase);
     vr_sau_worker_refresh_commit_free(ticket);
     vr_db_result_free(r);if(tx)vr_db_transaction_rollback(tx);
     return ok?true:hold(e,"SAU observed receipt transaction could not be confirmed");

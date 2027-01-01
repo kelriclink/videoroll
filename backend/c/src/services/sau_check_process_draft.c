@@ -4,6 +4,7 @@
 #include "videoroll/crypto.h"
 #include "videoroll/config.h"
 #include "sau_process_bridge_internal.h"
+#include "sau_native_runtime.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -22,7 +23,7 @@
 #include <unistd.h>
 struct sau_paths {
     char root[PATH_MAX],cookies[PATH_MAX],executable[PATH_MAX];
-    char path_env[PATH_MAX+64],home_env[PATH_MAX+8],cookies_env[PATH_MAX+20];
+    char path_env[PATH_MAX+64],home_env[PATH_MAX+8],cookies_env[PATH_MAX+20],python_env[PATH_MAX+16];
 };
 static bool configured_directory(char *out,size_t cap,const char *path){
     if(!path||path[0]!='/'||strlen(path)>=cap)return false;
@@ -41,7 +42,8 @@ static bool load_paths(struct sau_paths *p,vr_error *e){
     int a=snprintf(p->path_env,sizeof(p->path_env),"PATH=%s/.venv/bin:/usr/bin:/bin",p->root);
     int b=snprintf(p->home_env,sizeof(p->home_env),"HOME=%s",p->root);
     int c=snprintf(p->cookies_env,sizeof(p->cookies_env),"SAU_COOKIES_DIR=%s",p->cookies);
-    return a>0&&(size_t)a<sizeof(p->path_env)&&b>0&&(size_t)b<sizeof(p->home_env)&&c>0&&(size_t)c<sizeof(p->cookies_env);
+    int d=snprintf(p->python_env,sizeof(p->python_env),"PYTHONPATH=%s",p->root);
+    return a>0&&(size_t)a<sizeof(p->path_env)&&b>0&&(size_t)b<sizeof(p->home_env)&&c>0&&(size_t)c<sizeof(p->cookies_env)&&d>0&&(size_t)d<sizeof(p->python_env);
 }
 /* Configuration selects paths, never authority: pin a real private service
  * directory and compare its no-follow descriptor with both lstat and material. */
@@ -57,7 +59,7 @@ static bool directory_path_same(const char *path,const struct stat *expected){
     const struct stat *rows[]={&opened,&after,expected};
     for(size_t i=0;ok&&i<3U;i++){const struct stat *s=rows[i];
         ok=s&&S_ISDIR(s->st_mode)&&s->st_dev==before.st_dev&&s->st_ino==before.st_ino&&
-           s->st_uid==before.st_uid&&s->st_gid==before.st_gid&&s->st_mode==before.st_mode&&s->st_nlink==before.st_nlink;}
+           s->st_uid==before.st_uid&&s->st_gid==before.st_gid&&s->st_mode==before.st_mode;}
     close(fd);return ok;
 }
 #define STATE_MAX (1024U*1024U)
@@ -70,7 +72,7 @@ struct vr_sau_check_process {
     bool have_rotation,runtime_ready,uncertain,created,ready,terminal,committed,refreshed;
     int cookie;struct stat ks;pid_t child;void *reaper;
 };
-static bool authority(void){return false;} /* no production registry issuer */
+static bool authority(void){return vr_sau_runtime_current();}
 static bool active(const atomic_bool *c){return !c||!atomic_load(c);}
 static bool platform(const char *s){return s&&(!strcmp(s,"douyin")||!strcmp(s,"xiaohongshu")||!strcmp(s,"kuaishou"));}
 static bool name(const char *s){
@@ -86,11 +88,15 @@ static bool uuid(const char *s){
 }
 static bool copy(char *d,size_t cap,const char *s){if(!s||!*s||strlen(s)>=cap)return false;memcpy(d,s,strlen(s)+1);return true;}
 static bool private_ns(void){
+#ifdef VR_SAU_NATIVE_RUNTIME
+    return vr_sau_runtime_current();
+#else
     struct stat a,b;return stat("/proc/self/ns/mnt",&a)==0&&stat("/proc/1/ns/mnt",&b)==0&&(a.st_dev!=b.st_dev||a.st_ino!=b.st_ino)&&
         stat("/proc/self/ns/net",&a)==0&&stat("/proc/1/ns/net",&b)==0&&(a.st_dev!=b.st_dev||a.st_ino!=b.st_ino);
+#endif
 }
 static bool same(const struct stat *a,const struct stat *b,bool reg,bool content){
-    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&a->st_mode==b->st_mode&&a->st_nlink==b->st_nlink&&
+    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&a->st_mode==b->st_mode&&(!reg||a->st_nlink==b->st_nlink)&&
         (reg?S_ISREG(a->st_mode):S_ISDIR(a->st_mode))&&(!content||(a->st_size==b->st_size&&a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec&&a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec));
 }
 static bool fd_same(int fd,const struct stat *s,bool reg,bool content){struct stat a;return fd>=3&&fstat(fd,&a)==0&&same(&a,s,reg,content);}
@@ -217,7 +223,7 @@ static void execute(vr_sau_check_process *p,int gate,int err,int nullfd,pid_t pa
     if(fcntl(p->rt.executable,F_SETFD,0)!=0)failure(err);
     sigset_t empty;sigemptyset(&empty);if(sigprocmask(SIG_SETMASK,&empty,NULL)!=0)failure(err);
     char *const argv[]={p->paths.executable,p->platform,"check","--account",p->name,NULL};
-    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,"DISPLAY=:99","LANG=C.UTF-8",NULL};
+    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,p->paths.python_env,"DISPLAY=:99","LANG=C.UTF-8","PYTHONDONTWRITEBYTECODE=1",NULL};
 #ifdef SYS_execveat
     syscall(SYS_execveat,p->rt.executable,"",argv,env,AT_EMPTY_PATH);
 #endif
