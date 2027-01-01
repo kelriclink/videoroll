@@ -528,6 +528,11 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_embedding_root_select_test tests/embedding_root_select_core.c)
     target_link_libraries(vr_embedding_root_select_test PRIVATE vr_services)
     target_compile_options(vr_embedding_root_select_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
+    add_executable(vr_path_configuration_test tests/path_configuration.c)
+    target_link_libraries(vr_path_configuration_test PRIVATE vr_services)
+    target_compile_options(vr_path_configuration_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+    add_test(NAME vr_path_configuration_test COMMAND vr_path_configuration_test)
+    add_test(NAME vr_deployment_paths_test COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/deployment_paths.py)
     add_executable(vr_auth_config_compat_test tests/auth_config_compat.c)
     target_link_libraries(vr_auth_config_compat_test PRIVATE vr_auth vr_app)
     target_compile_options(vr_auth_config_compat_test PRIVATE
@@ -1691,12 +1696,12 @@ if(VR_WITH_BACKEND_LIBRARIES)
     # Synthetic bounded host-command adapter: not linked to live server.
     add_executable(vr_system_resource_probe_test tests/system_resource_probe.c src/services/system_resource_probe.c)
     target_include_directories(vr_system_resource_probe_test PRIVATE include)
-    target_link_libraries(vr_system_resource_probe_test PRIVATE PkgConfig::ICU_UC Threads::Threads vr_crypto)
+    target_link_libraries(vr_system_resource_probe_test PRIVATE vr_app PkgConfig::ICU_UC Threads::Threads vr_crypto)
     target_compile_options(vr_system_resource_probe_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     # Synthetic-only GPU DTO projections; no host GPU/command access.
     add_executable(vr_system_resource_gpu_test tests/system_resource_gpu_projection.c src/services/system_resource_gpu_projection.c src/services/system_resource_probe.c)
     target_include_directories(vr_system_resource_gpu_test PRIVATE include)
-    target_link_libraries(vr_system_resource_gpu_test PRIVATE vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
+    target_link_libraries(vr_system_resource_gpu_test PRIVATE vr_app vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
     target_compile_options(vr_system_resource_gpu_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     # Synthetic-only CUDA readiness and Intel setting key projection.
     add_executable(vr_system_resource_readiness_test tests/system_resource_readiness.c src/services/system_resource_readiness.c)
@@ -1719,7 +1724,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/system_resource_local.c src/services/system_resource_gpu_projection.c
         src/services/system_resource_probe.c src/services/system_resource_readiness.c)
     target_include_directories(vr_system_resource_cached_envelope_test PRIVATE include)
-    target_link_libraries(vr_system_resource_cached_envelope_test PRIVATE vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
+    target_link_libraries(vr_system_resource_cached_envelope_test PRIVATE vr_app vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
     target_compile_options(vr_system_resource_cached_envelope_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     # Synthetic DTO envelope + shared cache, not a live resource route.
     add_executable(vr_system_resource_envelope_test tests/system_resource_envelope.c tests/system_resource_fixture.c
@@ -1727,7 +1732,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/system_resource_gpu_projection.c src/services/system_resource_probe.c
         src/services/system_resource_readiness.c src/services/system_resource_cache.c)
     target_include_directories(vr_system_resource_envelope_test PRIVATE include)
-    target_link_libraries(vr_system_resource_envelope_test PRIVATE vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
+    target_link_libraries(vr_system_resource_envelope_test PRIVATE vr_app vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
     target_compile_options(vr_system_resource_envelope_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     # Separate synthetic LWS listener only in private loopback namespace.
     # Never link to videoroll-c or expose production resource routes.
@@ -1736,7 +1741,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/system_resource_gpu_projection.c src/services/system_resource_probe.c
         src/services/system_resource_readiness.c src/services/system_resource_cache.c)
     target_include_directories(vr_system_resource_api_fixture_test PRIVATE include)
-    target_link_libraries(vr_system_resource_api_fixture_test PRIVATE vr_yyjson PkgConfig::ICU_UC Threads::Threads vr_external_deps m)
+    target_link_libraries(vr_system_resource_api_fixture_test PRIVATE vr_app vr_yyjson PkgConfig::ICU_UC Threads::Threads vr_external_deps m)
     target_compile_options(vr_system_resource_api_fixture_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     # Trusted kernel FD provider; only private namespace identity tests.
     add_executable(vr_system_resource_kernel_fd_test tests/system_resource_kernel_fd.c src/services/system_resource_kernel_fd.c)
@@ -1770,7 +1775,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/system_resource_envelope.c src/services/system_resource_gpu_projection.c
         src/services/system_resource_probe.c)
     target_include_directories(vr_system_resource_full_sampler_test PRIVATE include)
-    target_link_libraries(vr_system_resource_full_sampler_test PRIVATE vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
+    target_link_libraries(vr_system_resource_full_sampler_test PRIVATE vr_app vr_yyjson PkgConfig::ICU_UC Threads::Threads m)
     target_link_options(vr_system_resource_full_sampler_test PRIVATE -Wl,--wrap=read)
     target_compile_options(vr_system_resource_full_sampler_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     # Private DB settings loader and cache integration, no live metrics.

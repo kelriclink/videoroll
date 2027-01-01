@@ -147,8 +147,10 @@ bool vr_render_memory_sample(const char *value,size_t length,struct timespec mod
 }
 
 static bool read_memory_sample(const char *pci,uint64_t *total,uint64_t *used) {
-    char path[128],value[128];
-    if (snprintf(path,sizeof(path),"/run/videoroll-gpu-memory/%s",pci)>=(int)sizeof(path)) return false;
+    char path[4096],value[128];
+    const char *root=getenv("GPU_MEMORY_SAMPLE_DIR");
+    if(!root||!*root)root="/run/videoroll-gpu-memory";
+    if (root[0]!='/' || snprintf(path,sizeof(path),"%s/%s",root,pci)>=(int)sizeof(path)) return false;
     int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if (fd<0) return false;
     struct stat meta;

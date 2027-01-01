@@ -289,9 +289,11 @@ bool vr_dubbing_runtime_ready(const vr_config *config) {
     if (!config) return false;
     const char *root=config->youdub_runtime;
     const char *backend=getenv("VIDEOROLL_V2_DUBBING_BACKEND");
+    const char *shared=getenv("YOUDUB_SHARED_RUNTIME_DIR");
+    if(!shared||!*shared)shared="/DATA/youdub-runtime";
     struct stat st;
     if (backend&&strcmp(backend,"youdub")) return false;
-    if (config->worker_gateway||!root||root[0]!='/'||!root[1]||!strcmp(root,"/DATA/youdub-runtime")||
+    if (config->worker_gateway||!root||root[0]!='/'||!root[1]||!strcmp(root,shared)||
         !config->youdub_python||!*config->youdub_python||!config->youdub_bridge||!*config->youdub_bridge||
         !config->ffprobe_binary||!config->ffmpeg_binary||!config->storage_root||config->job_lease_seconds<5||
         stat(root,&st)||!S_ISDIR(st.st_mode)) return false;

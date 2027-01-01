@@ -163,7 +163,10 @@ bool vr_dub_timeline(vr_dubbing *d,vr_error *error) {
     if (!primary_srt(yyjson_doc_get_root(doc),d->video.digest,&srt,&size,error)||
         !vr_subtitle_hash(srt,size,srt_hash)) goto done;
     proof=proof_json(key,hash,srt_hash);
-    path=strdup("/tmp/videoroll-tts-XXXXXX");
+    const char *temporary=getenv("VIDEOROLL_TEMP_DIR");
+    if(!temporary||!*temporary)temporary=getenv("TMPDIR");
+    if(!temporary||!*temporary)temporary="/tmp";
+    if(temporary[0]!='/' || asprintf(&path,"%s/videoroll-tts-XXXXXX",temporary)<0)path=NULL;
     if (!proof||!path||!private_srt(path,srt,size,error)) goto done;
     d->tts_path=path;d->tts_proof=proof;ok=true;
 done:

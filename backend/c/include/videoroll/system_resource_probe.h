@@ -23,8 +23,9 @@ typedef vr_resource_probe_stream_step (*vr_resource_probe_stream_consumer)(void 
 vr_resource_probe_result vr_resource_probe_test_pmu_stream(const char *fixture_bin,
     const char *mount_namespace,const char *device,const atomic_bool *cancelled,
     vr_resource_probe_stream_consumer consume,void *arg);
-/* Fixed /usr/bin read-only live adapters. Off-loop only; no caller-selected
- * program, shell, PATH search, or credential environment. */
+/* Configured absolute read-only tools (DF_PATH / NVIDIA_SMI_PATH /
+ * INTEL_GPU_TOP_PATH), with root-owned nonwritable ancestors and executable.
+ * Off-loop only; no request-selected program, shell, PATH search or credentials. */
 vr_resource_probe_result vr_resource_probe_live_run(vr_resource_probe_kind,const char *path,
     const atomic_bool *cancelled,char **output,size_t *length);
 vr_resource_probe_result vr_resource_probe_live_pmu_stream(const char *device,const atomic_bool *cancelled,

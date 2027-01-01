@@ -4,9 +4,15 @@
 set -eu
 python=${VIDEOROLL_GPU_PROBE_PYTHON:-/DATA/youdub-runtime/venv/bin/python}
 account=${VIDEOROLL_GPU_PROBE_USER:-videoroll}
-state=/run/videoroll-gpu-readiness.json
+state=${GPU_READINESS_PATH:-/run/videoroll-gpu-readiness.json}
+modprobe=${MODPROBE_PATH:-/usr/sbin/modprobe}
+nvidia_modprobe=${NVIDIA_MODPROBE_PATH:-/usr/bin/nvidia-modprobe}
+nvidia_smi=${NVIDIA_SMI_PATH:-/usr/bin/nvidia-smi}
+timeout=${TIMEOUT_PATH:-/usr/bin/timeout}
+runuser=${RUNUSER_PATH:-/usr/sbin/runuser}
+case "$state" in /*) ;; *) echo 'GPU_READINESS_PATH must be absolute' >&2; exit 2;; esac
 publish() {
-    temp=$(mktemp /run/.videoroll-gpu-readiness.XXXXXX)
+    temp=$(mktemp "${state}.XXXXXX")
     printf '{"ready":%s,"reason":"%s","sampled_at_unix":%s}\n' "$1" "$2" "$(date +%s)" > "$temp"
     chmod 0644 "$temp"
     mv -f "$temp" "$state"
@@ -23,10 +29,10 @@ create_missing() {
     fi
 }
 repair_nodes() {
-    /usr/sbin/modprobe nvidia || :
-    /usr/sbin/modprobe nvidia_uvm || :
-    /usr/bin/nvidia-modprobe -c 0 || :
-    /usr/bin/nvidia-modprobe -u || :
+    "$modprobe" nvidia || :
+    "$modprobe" nvidia_uvm || :
+    "$nvidia_modprobe" -c 0 || :
+    "$nvidia_modprobe" -u || :
     core=$(awk '$2=="nvidia-frontend" || $2=="nvidia" {print $1; exit}' /proc/devices)
     uvm=$(awk '$2=="nvidia-uvm" {print $1; exit}' /proc/devices)
     # Only create GPU 0 when the loaded NVIDIA driver reports minor 0.
@@ -42,10 +48,10 @@ for attempt in $(seq 1 5); do
     nodes_ready || repair_nodes
     if nodes_ready; then
         reason=nvml_unavailable
-        if /usr/bin/timeout 5 /usr/bin/nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits >/dev/null 2>&1; then
+        if "$timeout" 5 "$nvidia_smi" --query-gpu=memory.total,memory.free --format=csv,noheader,nounits >/dev/null 2>&1; then
             # Don't allocate a new CUDA context while another compute process
             # owns the GPU. Retain the last real probe, not a fabricated ready.
-            if apps=$(/usr/bin/timeout 5 /usr/bin/nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null); then
+            if apps=$("$timeout" 5 "$nvidia_smi" --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null); then
                 if [ -n "$apps" ]; then
                     echo "CUDA probe deferred: GPU compute process active"
                     exit 0
@@ -54,7 +60,7 @@ for attempt in $(seq 1 5); do
             reason=probe_runtime_missing
             if [ -x "$python" ] && id "$account" >/dev/null 2>&1; then
                 reason=cuda_compute_failed
-                if /usr/bin/timeout 15 /usr/sbin/runuser -u "$account" -- "$python" -c 'import torch; assert torch.version.cuda and torch.cuda.is_available(); x=torch.ones(1,device="cuda"); assert (x+1).item()==2; torch.cuda.synchronize()'; then
+                if "$timeout" 15 "$runuser" -u "$account" -- "$python" -c 'import torch; assert torch.version.cuda and torch.cuda.is_available(); x=torch.ones(1,device="cuda"); assert (x+1).item()==2; torch.cuda.synchronize()'; then
                     publish true cuda_compute_ok
                     echo "NVIDIA CUDA compute ready (attempt $attempt)"
                     exit 0

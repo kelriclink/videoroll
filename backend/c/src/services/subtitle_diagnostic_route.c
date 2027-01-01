@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/subtitle_diagnostic_route.h"
+#include "videoroll/config.h"
 #include <stdlib.h>
 /* No private registered provider or process owner. Hard false even if
  * all experimental flags manually defined; before input/DB/secret/IO. */
@@ -298,7 +299,7 @@ static bool embedding_selected(vr_db_pool *db,pthread_mutex_t *lane,const vr_dia
        !trimmed_same(str(m,"rag_embedding_model","text-embedding-3-small",true),o->model,false))goto release;
     *local=same(o->mode,"local");
     if(*local){
-        if(!o->local_process_scope||!same(str(m,"rag_embedding_model_dir","/models/embeddings",true),o->model_dir)||
+        if(!o->local_process_scope||!same(str(m,"rag_embedding_model_dir",vr_config_embedding_model_root(),true),o->model_dir)||
            !same(str(m,"rag_embedding_device","openvino:CPU",true),o->device)||!vr_local_native_binding_ready())goto release;
         ready=true;goto release;
     }

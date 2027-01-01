@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "videoroll/index_echo_status.h"
 #include "videoroll/curl_runtime.h"
+#include "videoroll/config.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -160,13 +161,15 @@ static char *unit_show(char *const argv[],int64_t timeout,size_t output_limit,bo
 }
 
 static char *service_state(const atomic_bool *flag) {
-    char *const argv[]={"/usr/bin/systemctl","show","videoroll-index-echo.service","--property=ActiveState","--value",NULL};
+    const char *unit=vr_config_index_echo_service_unit();
+    char *const argv[]={(char *)vr_config_systemctl_path(),"show",(char *)unit,"--property=ActiveState","--value",NULL};
     return unit_show(argv,3000,STATE_LIMIT,false,flag);
 }
 
 char *vr_worker_unit_state(bool alternate,const atomic_bool *flag) {
-    char *const argv[]={"/usr/bin/systemctl","show",
-        alternate?"videoroll-rust@worker.service":"videoroll-rust-worker.service",
+    const char *unit=getenv(alternate?"WORKER_ALTERNATE_SERVICE_UNIT":"WORKER_SERVICE_UNIT");
+    if(!unit||!*unit)unit=alternate?"videoroll-rust@worker.service":"videoroll-rust-worker.service";
+    char *const argv[]={(char *)vr_config_systemctl_path(),"show",(char *)unit,
         "-p","LoadState","-p","ActiveState",NULL};
     return unit_show(argv,2000,128U*1024U,true,flag);
 }

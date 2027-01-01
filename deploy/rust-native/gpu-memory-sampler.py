@@ -5,7 +5,9 @@ import pathlib
 import re
 import time
 
-ROOT = pathlib.Path('/run/videoroll-gpu-memory')
+ROOT = pathlib.Path(os.getenv('GPU_MEMORY_SAMPLE_DIR') or '/run/videoroll-gpu-memory')
+if not ROOT.is_absolute():
+    raise ValueError('GPU_MEMORY_SAMPLE_DIR must be absolute')
 CARD = re.compile(r'card([0-9]+)\Z')
 LOCAL = re.compile(r'(?m)^local0:[^\n]*\n((?:[ \t][^\n]*\n)+)')
 

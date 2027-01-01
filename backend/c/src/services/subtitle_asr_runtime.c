@@ -84,7 +84,7 @@ static bool environment(child_env *env,bool cuda,const char *storage){
         if(!root){
             /* Share the established fence when dubbing is installed. Standalone
              * ASR installations can use the worker's own storage directory. */
-            root="/DATA/videoroll-rust-youdub";
+            root=setting("ASR_GPU_LOCK_ROOT","/DATA/videoroll-rust-youdub");
             if(access(root,F_OK)&&errno==ENOENT)root=storage;
         }
         const char *models=setting("SUBTITLE_WHISPER_MODEL_DIR","/models/whisper");

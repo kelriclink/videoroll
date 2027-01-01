@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "videoroll/subtitle_diagnostic_execution.h"
+#include "videoroll/config.h"
 #include "videoroll/embedding_snapshot_execution.h"
 #include "videoroll/local_embedding_execution.h"
 #include <stdio.h>
@@ -165,7 +166,7 @@ static bool embedding_load(const vr_embedding_test_input *in,yyjson_val *raw,
     memset(s,0,sizeof(*s));bool ok=false;
     const char *provider=stored_string(raw,"rag_embedding_provider","openai");
     const char *model=stored_string(raw,"rag_embedding_model","text-embedding-3-small");
-    const char *dir=stored_string(raw,"rag_embedding_model_dir","/models/embeddings");
+    const char *dir=stored_string(raw,"rag_embedding_model_dir",vr_config_embedding_model_root());
     const char *device=stored_string(raw,"rag_embedding_device","openvino:CPU");
     if(!provider||!model||!dir||!device)goto hold;
     s->provider=trimmed(provider,strlen(provider),true);s->model=trimmed(model,strlen(model),false);

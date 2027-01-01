@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "videoroll/system_resource_probe.h"
+#include "videoroll/config.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -78,12 +79,19 @@ static int reap_group(pid_t child){
 static bool set_pipe_nonblocking(int fd){
     int flags=fcntl(fd,F_GETFL);return flags>=0&&fcntl(fd,F_SETFL,flags|O_NONBLOCK)==0;
 }
-/* Fixed trusted executable directory for the actual read-only host adapter.
- * The unprivileged service cannot alter any component; no PATH search or
- * caller-selected executable. Root package changes are outside this trust boundary. */
-static bool trusted_bin(void){
-    const char *names[]={"/","/usr","/usr/bin"};
-    for(size_t i=0;i<3U;++i){struct stat st;if(lstat(names[i],&st)||!S_ISDIR(st.st_mode)||st.st_uid!=0||(st.st_mode&0022U))return false;}
+/* Configurable absolute binaries retain the original root-owned, nonwritable
+ * ancestor policy. No PATH search, symlinks or caller-supplied executable. */
+static bool trusted_parent(const char *program){
+    if(!program||program[0]!='/'||strlen(program)>4096U)return false;
+    char path[4097];strcpy(path,program);
+    for(char *p=path+1;;++p){
+        if(*p!='/'&&*p)continue;
+        if(!*p)break;
+        *p=0;struct stat st;
+        bool ok=!lstat(path,&st)&&S_ISDIR(st.st_mode)&&st.st_uid==0&&!(st.st_mode&0022U);
+        *p='/';if(!ok)return false;
+    }
+    struct stat st;if(lstat("/",&st)||!S_ISDIR(st.st_mode)||st.st_uid!=0||(st.st_mode&0022U))return false;
     return true;
 }
 static vr_resource_probe_result probe_run(bool live,const char *dir,const char *ns,
@@ -92,8 +100,7 @@ static vr_resource_probe_result probe_run(bool live,const char *dir,const char *
     if(!output||!length)return VR_PROBE_UNAVAILABLE;
     *output=NULL;*length=0;
     if(stopped(cancelled))return VR_PROBE_CANCELLED;
-    if(live){if(!trusted_bin())return VR_PROBE_UNAVAILABLE;dir="/usr/bin";}
-    else if(!test_fixture(dir,ns))return VR_PROBE_UNAVAILABLE;
+    if(!live&&!test_fixture(dir,ns))return VR_PROBE_UNAVAILABLE;
     struct sigaction current;
     if(sigaction(SIGCHLD,NULL,&current)||current.sa_handler!=SIG_DFL||
        (current.sa_flags&SA_NOCLDWAIT))return VR_PROBE_UNAVAILABLE;
@@ -120,7 +127,15 @@ static vr_resource_probe_result probe_run(bool live,const char *dir,const char *
     default:return VR_PROBE_UNAVAILABLE;
     }
     char *program=NULL;
-    if(asprintf(&program,"%s/%s",dir,name)<0)return VR_PROBE_UNAVAILABLE;
+    if(live){
+        const char *selected=NULL;
+        if(kind==VR_PROBE_NVIDIA_GPU||kind==VR_PROBE_NVIDIA_PROCESSES)selected=vr_config_nvidia_smi_path();
+        else selected=getenv(kind==VR_PROBE_DF?"DF_PATH":"INTEL_GPU_TOP_PATH");
+        if(!selected||!*selected)selected=kind==VR_PROBE_DF?"/usr/bin/df":"/usr/bin/intel_gpu_top";
+        if(!trusted_parent(selected))return VR_PROBE_UNAVAILABLE;
+        program=strdup(selected);
+    }else if(asprintf(&program,"%s/%s",dir,name)<0)return VR_PROBE_UNAVAILABLE;
+    if(!program)return VR_PROBE_UNAVAILABLE;
     struct stat st;
     if(lstat(program,&st)||!S_ISREG(st.st_mode)||(st.st_mode&0111)==0||
        (live&&(st.st_uid!=0||(st.st_mode&06022U)))){free(program);return VR_PROBE_UNAVAILABLE;}

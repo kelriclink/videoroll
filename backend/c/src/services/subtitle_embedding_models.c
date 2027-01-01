@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "videoroll/subtitle_embedding_models.h"
+#include "videoroll/config.h"
 #include "videoroll/subtitle_translate_settings.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
@@ -233,7 +234,7 @@ int vr_subtitle_embedding_root_select(const char *configured,size_t configured_l
     if(supplied&&vr_management_trim_unicode_space(supplied,supplied_len,&start,&trimmed)&&trimmed){
         selected=supplied;length=supplied_len;
     }else if(!configured||!vr_management_trim_unicode_space(configured,configured_len,&start,&trimmed)||!trimmed){
-        selected="/models/embeddings";length=strlen(selected);
+        selected=vr_config_embedding_model_root();length=strlen(selected);
     }
     /* Rust PathBuf::exists returns false for NUL in either selected
      * directory. Reject before any C string conversion or filesystem call. */

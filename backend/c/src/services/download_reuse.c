@@ -1423,7 +1423,8 @@ bool vr_download_local_tick(vr_db_pool *database, const vr_config *config,
     vr_local_raw raw={.stop=stop};
     bool settled=false;
     if (!database || !config || !stop || !processed || !error || config->remote_renderer_enabled ||
-        config->worker_gateway || !config->ffprobe_binary || strcmp(config->ffprobe_binary,"/usr/bin/ffprobe")) {
+        config->worker_gateway || !config->ffprobe_binary || config->ffprobe_binary[0]!='/' ||
+        access(config->ffprobe_binary,X_OK)!=0) {
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,"invalid ordinary local worker configuration");
         return false;
     }

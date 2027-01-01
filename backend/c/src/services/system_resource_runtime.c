@@ -207,11 +207,17 @@ static blob readiness(vr_resource_runtime *r,int64_t deadline,const atomic_bool 
     return fixed_child(r->fixture,"readiness",4096U,deadline,cancel);
 #else
     (void)r;
-    int dir=nofollow(AT_FDCWD,"/run",O_PATH|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    const char *configured=getenv("GPU_READINESS_PATH");
+    if(!configured||!*configured)configured="/run/videoroll-gpu-readiness.json";
+    if(configured[0]!='/'||strlen(configured)>4096U)return (blob){0};
+    char path[4097];strcpy(path,configured);char *name=strrchr(path,'/');
+    if(!name||!name[1])return (blob){0};
+    *name++=0;
+    int dir=nofollow(AT_FDCWD,*path?path:"/",O_PATH|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     if(dir<0)return (blob){0};
     struct stat st;int fd=-1;
     if(!fstat(dir,&st)&&st.st_uid==0&&!(st.st_mode&0022U))
-        fd=nofollow(dir,"videoroll-gpu-readiness.json",O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+        fd=nofollow(dir,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     close(dir);blob b={0};
     if(fd>=0){if(!fstat(fd,&st)&&st.st_uid==0&&!(st.st_mode&0022U)&&S_ISREG(st.st_mode))
         b=read_bounded(fd,4096U,deadline,cancel);close(fd);}

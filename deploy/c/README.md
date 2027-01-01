@@ -2,6 +2,28 @@
 
 适用于 PostgreSQL 18、已有 SQLx 43 条基线、API 与五个 C 消费者同机的部署。**不是空库初始化，也不安装外部运行时。** 从仓库根目录执行，任一步失败即停止。生产迁移、切流、解除暂停与投稿分别审批；保留上版完整目录、配置、单元及流量入口。
 
+## 部署路径与操作配置
+
+路径扩展键集中列在 [paths.env.example](paths.env.example)；按需合并进现有 root 持有、`0600` 的服务 `EnvironmentFile`，不要覆盖密钥。C 后端通过启动环境读取这些文件中的配置，不会自动搜索或 source 任意 `.env`。命令行管理脚本使用相同环境；手动执行前可用 `set -a; . ./paths.env; set +a` 显式导出**可信**配置。
+
+- 普通本地下载 Worker 不再强制 `/usr/bin/ffprobe`，使用 `VIDEOROLL_V2_FFPROBE`；该角色仍要求显式绝对可执行路径。
+- `EMBEDDING_MODEL_ROOT` 是未保存模型目录时的统一默认，已有数据库 `rag_embedding_model_dir` 或用户显式模型目录仍优先；改目录不会移动模型或改写数据库。
+- `GPU_MEMORY_SAMPLE_DIR` / `GPU_READINESS_PATH` 必须同时配置采样器/初始化脚本与 C 读端。同步调整 systemd 的 `RuntimeDirectory` / `ReadWritePaths`；保留 root 拥有、不可被其他用户写入的权限。
+- 临时字幕和 TTS 文件使用 `VIDEOROLL_TEMP_DIR` → `TMPDIR` → `/tmp`，仍由 `mkdtemp` / `mkstemp` 创建私有唯一文件；目录须已存在且为绝对路径。
+- systemd 单元、Nginx、udev、样例 `.env` **本身就是部署配置文件**，其中路径应按主机修改；不能把所有指令机械改成 `${VAR}`，systemd 不会在 `WorkingDirectory`、`EnvironmentFile` 等位置展开它。脚本和 C 程序中的部署依赖才需要配置读取入口。
+- API 路由、对象存储相对键/文件名、Linux `/proc`/`/sys`/`/dev` ABI、受隔离测试夹具的固定前缀和净化子进程环境保留代码常量：它们是接口或安全契约，不是机器安装目录。不要借路径配置放宽目录所有权、命名空间或 FD pin 校验。
+
+### 可复现硬编码盘点
+
+[完整逐条对照 CSV](../../backend/c/contracts/path_configuration_audit.csv) 以 `cd910a8d` 为改造前基线，记录原文件/行、字面路径、配置键或保留理由、负责模块及当前源码位置。覆盖 C 源码、部署脚本、单元/代理配置和环境样例；包含路由、JSON pointer、结构后缀等易误报项，不把它们冒充部署路径。`CONFIGURED` 是配置链映射，`CONFIG-FILE` 表示值本来就在部署配置文件，`KEEP-*` 均有保留理由；没有运行时密钥或数据库内容。
+
+```sh
+python3 backend/c/tools/audit-config-paths.py --base cd910a8d \
+  --output backend/c/contracts/path_configuration_audit.csv
+```
+
+[扫描工具](../../backend/c/tools/audit-config-paths.py) 是可重复的字面量清单，不是完整 C/shell 语法分析或任意数据流证明；新增未映射安装路径返回失败，合并改动后重跑可刷新当前行号。相对目录需结合调用参数/对象存储契约审查，超时预算、协议字段和安全边界不能因为“去硬编码”而盲目外置。
+
 ## 1. 构建和运行身份预检
 
 ```sh

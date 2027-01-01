@@ -665,16 +665,14 @@ static int download_local_worker(bool pool) {
     vr_error error={0};
     const char *enabled=getenv("VIDEOROLL_C_ENABLE_ORDINARY_LOCAL_WORKER");
     const char *backend=getenv("VIDEOROLL_V2_DUBBING_BACKEND");
-    const char *probe=getenv("VIDEOROLL_V2_FFPROBE");
     if (!enabled || strcmp(enabled,"true") || !vr_config_load(&config,&error) ||
         config.remote_renderer_enabled || config.worker_gateway ||
-        (backend && !strcmp(backend,"index-echo")) || (probe && strcmp(probe,"/usr/bin/ffprobe")) ||
-        access("/usr/bin/ffprobe",X_OK)!=0) {
+        (backend && !strcmp(backend,"index-echo")) || !config.ffprobe_binary ||
+        config.ffprobe_binary[0]!='/' || access(config.ffprobe_binary,X_OK)!=0) {
         (void)fprintf(stderr,"ordinary local worker: disabled or unsupported configuration\n");
         return 2;
     }
     if (pool) return vr_download_local_pool_main(config.worker_count);
-    config.ffprobe_binary="/usr/bin/ffprobe";
     sigset_t signals;
     if (!worker_signals(&signals)) {perror("ordinary local worker signals");return 1;}
     while (!maintenance_stopping) {

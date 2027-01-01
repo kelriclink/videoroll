@@ -7,7 +7,7 @@
 
 bool vr_youtube_caption_fetch(vr_db_pool *db,const vr_config *config,const char *source,const char *target,
     const char *mode,vr_storage_digest_guard guard,void *ctx,char **selection,char **cues,vr_error *e){
-    char id[12],url[80],dir[]="/tmp/vr-captions-XXXXXX",output[128],track[100],pattern[70];
+    char id[12],url[80],dir[4096],output[4096],track[100],pattern[70];
     *selection=NULL;*cues=NULL;
     if(!source||!vr_youtube_video_id_from_url(source,id,e))return false;
     snprintf(url,sizeof(url),"https://www.youtube.com/watch?v=%s",id);
@@ -33,10 +33,16 @@ bool vr_youtube_caption_fetch(vr_db_pool *db,const vr_config *config,const char 
     chosen=yyjson_read(*selection,strlen(*selection),0);
     const char *language=yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(chosen),"language"));
     const char *type=yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(chosen),"source"));
-    if(!language||!type||strlen(language)>64||!mkdtemp(dir))goto done;
+    const char *temporary_root=getenv("VIDEOROLL_TEMP_DIR");
+    if(!temporary_root||!*temporary_root)temporary_root=getenv("TMPDIR");
+    if(!temporary_root||!*temporary_root)temporary_root="/tmp";
+    int dn=snprintf(dir,sizeof(dir),"%s/vr-captions-XXXXXX",temporary_root);
+    if(!language||!type||strlen(language)>64||temporary_root[0]!='/'||dn<0||
+       (size_t)dn>=sizeof(dir)||!mkdtemp(dir))goto done;
     created=true;
     if(strspn(language,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")!=strlen(language))goto done;
-    snprintf(output,sizeof(output),"%s/track.%%(ext)s",dir);
+    int on=snprintf(output,sizeof(output),"%s/track.%%(ext)s",dir);
+    if(on<0||(size_t)on>=sizeof(output))goto done;
     snprintf(track,sizeof(track),"track.%s.srt",language);
     snprintf(pattern,sizeof(pattern),"^%s$",language);
     if(!vr_settings_youtube_runtime_input_json(config,db,&cookies,&cn,&proxy,&pn,&enabled,&compat,e)||

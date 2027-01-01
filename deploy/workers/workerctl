@@ -2,6 +2,10 @@
 # For the single-host Docker postgres deployment. No pause/queue writes.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+systemctl=${SYSTEMCTL_PATH:-systemctl}
+systemd_analyze=${SYSTEMD_ANALYZE_PATH:-systemd-analyze}
+unit_dir=${SYSTEMD_UNIT_DIR:-/etc/systemd/system}
+docker=${DOCKER_PATH:-docker}
 roles='download subtitle render dubbing publish'
 usage() {
     echo 'workerctl status | verify | install | stop ROLE | disable ROLE | start ROLE --reviewed | enable ROLE --reviewed' >&2
@@ -12,21 +16,21 @@ case ${1:-status} in
         [ $# = 1 ] || usage
         action=$1; shift
         for r in $roles; do set -- "$@" "$here/../systemd/videoroll-c-$r-worker.service"; done
-        systemd-analyze verify "$@"
+        "$systemd_analyze" verify "$@"
         if [ "$action" = install ]; then
-            install -m 0644 -o root -g root "$@" /etc/systemd/system/
-            systemctl daemon-reload
+            install -m 0644 -o root -g root "$@" "$unit_dir/"
+            "$systemctl" daemon-reload
         fi
         exit 0;;
     status)
         echo 'HTTP services (not consumers):'
         for r in api youtube-ingest subtitle-service bilibili-publisher social-publisher egress; do
-            printf '%s: ' "$r"; systemctl is-active "videoroll-c-$r.service" || :
+            printf '%s: ' "$r"; "$systemctl" is-active "videoroll-c-$r.service" || :
         done
         echo 'Queue consumers:'
         failed=0
         for r in $roles; do
-            printf '%s: ' "$r"; systemctl is-active "videoroll-c-$r-worker.service" || failed=1
+            printf '%s: ' "$r"; "$systemctl" is-active "videoroll-c-$r-worker.service" || failed=1
         done
         exit "$failed";;
     start|enable|stop|disable) ;;
@@ -38,13 +42,13 @@ case $1 in
     start|enable)
         [ "$#" = 3 ] && [ "$3" = --reviewed ] || usage
         for old in videoroll-rust-worker videoroll@render-worker videoroll@dubbing-workflow-worker; do
-            state=$(systemctl show -p ActiveState --value "$old.service")
+            state=$("$systemctl" show -p ActiveState --value "$old.service")
             case $state in inactive|failed) ;; *) echo "Check $old: $state" >&2; exit 1;; esac
         done
-        paused=$(docker exec postgres psql -XqAt -v ON_ERROR_STOP=1 -U videoroll -d videoroll \
+        paused=$("$docker" exec "${POSTGRES_CONTAINER:-postgres}" psql -XqAt -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-videoroll}" -d "${POSTGRES_DB:-videoroll}" \
             -c "BEGIN READ ONLY; SELECT value_json->'paused'='true'::jsonb FROM app_settings WHERE key='workflow.global_pause'; COMMIT;")
         [ "$paused" = t ] || { echo 'Require explicit global pause for deployment' >&2; exit 1; }
         ;;
     *) [ "$#" = 2 ] || usage;;
 esac
-exec systemctl "$1" "$unit"
+exec "$systemctl" "$1" "$unit"

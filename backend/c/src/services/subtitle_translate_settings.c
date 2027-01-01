@@ -1,4 +1,5 @@
 #include "videoroll/subtitle_translate_settings.h"
+#include "videoroll/config.h"
 #include "videoroll/json.h"
 #include "videoroll/management.h"
 #include "videoroll/model_provider.h"
@@ -55,7 +56,7 @@ static const char defaults[] =
     "\"rag_embedding_provider\":\"openai\","
     "\"rag_embedding_model\":\"text-embedding-3-small\","
     "\"rag_embedding_dimensions\":1536,"
-    "\"rag_embedding_model_dir\":\"/models/embeddings\","
+    "\"rag_embedding_model_dir\":\"\","
     "\"rag_embedding_device\":\"openvino:CPU\","
     "\"rag_embedding_api_key_set\":false,"
     "\"rag_embedding_base_url\":\"https://api.openai.com/v1\","
@@ -82,6 +83,12 @@ static const char defaults[] =
     "\"rag_agent_skills_enabled\":false,"
     "\"rag_agent_builtin_skills_enabled\":true,"
     "\"rag_agent_user_skills_enabled\":true}";
+
+static bool load_defaults(vr_json_document **out,vr_error *e) {
+    const char *root=vr_config_embedding_model_root();
+    return vr_json_parse(defaults,strlen(defaults),SETTINGS_MAX,out,e) &&
+        vr_json_object_set_string(*out,"rag_embedding_model_dir",root,strlen(root),e);
+}
 
 static vr_json_value field(const vr_json_document *d,vr_json_value v,const char *k) {
     return vr_json_object_get_value(d,v,k);
@@ -328,7 +335,7 @@ bool vr_subtitle_translate_base_view_json(const char *raw,size_t length,char **r
     vr_json_document *in=NULL,*out=NULL;
     *response=NULL;size_t n;
     bool okay=vr_json_parse(raw,length,SETTINGS_MAX,&in,e) &&
-        vr_json_parse(defaults,strlen(defaults),SETTINGS_MAX,&out,e) &&
+        load_defaults(&out,e) &&
         base_view(out,in,false,e) && vr_json_write(out,response,&n,e);
     vr_json_document_free(in);vr_json_document_free(out);return okay;
 }
@@ -366,7 +373,7 @@ int vr_subtitle_translate_settings_read(vr_db_pool *db,char **response,const cha
         code=400; *detail="invalid input: provider catalog exceeds configured limit";goto done;
     }
     size_t n;
-    if (vr_json_parse(defaults,strlen(defaults),SETTINGS_MAX,&out,e) &&
+    if (load_defaults(&out,e) &&
         get_real_defaults(out,e) && base_view(out,in[0],true,e) && selected_view(out,in[1],in[2],e) &&
         vr_json_write(out,response,&n,e)) code=200;
 done:
@@ -634,7 +641,7 @@ int vr_subtitle_translate_settings_write(vr_db_pool *db,const char *body,size_t 
         code=400;*detail="invalid input: provider catalog exceeds configured limit";goto done;
     }
     size_t n;
-    if(vr_json_parse(defaults,strlen(defaults),SETTINGS_MAX,&out,e)&&base_view(out,view_inputs[0],false,e)&&
+    if(load_defaults(&out,e)&&base_view(out,view_inputs[0],false,e)&&
        selected_view(out,view_inputs[1],view_inputs[2],e)&&vr_json_write(out,response,&n,e))code=200;
 done:
     vr_db_result_free(res);if(tx)vr_db_transaction_rollback(tx);
