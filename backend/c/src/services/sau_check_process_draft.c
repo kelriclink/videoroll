@@ -73,14 +73,7 @@ static bool uuid(const char *s){
     return true;
 }
 static bool copy(char *d,size_t cap,const char *s){if(!s||!*s||strlen(s)>=cap)return false;memcpy(d,s,strlen(s)+1);return true;}
-static bool private_ns(void){
-#ifdef VR_SAU_NATIVE_RUNTIME
-    return vr_sau_runtime_current();
-#else
-    struct stat a,b;return stat("/proc/self/ns/mnt",&a)==0&&stat("/proc/1/ns/mnt",&b)==0&&(a.st_dev!=b.st_dev||a.st_ino!=b.st_ino)&&
-        stat("/proc/self/ns/net",&a)==0&&stat("/proc/1/ns/net",&b)==0&&(a.st_dev!=b.st_dev||a.st_ino!=b.st_ino);
-#endif
-}
+static bool private_ns(void){return vr_sau_runtime_current();}
 static bool same(const struct stat *a,const struct stat *b,bool reg,bool content){
     return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&a->st_mode==b->st_mode&&(!reg||a->st_nlink==b->st_nlink)&&
         (reg?S_ISREG(a->st_mode):S_ISDIR(a->st_mode))&&(!content||(a->st_size==b->st_size&&a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec&&a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec));

@@ -25,17 +25,9 @@ static bool batch_enabled(void){
     return false;
 #endif
 }
-static bool distinct(const char *self,const char *init){
-#ifdef VR_SAU_NATIVE_RUNTIME
-    (void)self;(void)init;return vr_sau_runtime_current();
-#else
-    char a[128],b[128];ssize_t n=readlink(self,a,sizeof(a)),m=readlink(init,b,sizeof(b));
-    return n>0&&m>0&&n<(ssize_t)sizeof(a)&&m<(ssize_t)sizeof(b)&&(n!=m||memcmp(a,b,(size_t)n));
-#endif
-}
 static bool isolated(const char *marker){
     char id[37];return marker&&vr_subtitle_uuid(marker,strlen(marker),id)&&!strcmp(marker,id)&&
-       distinct("/proc/self/ns/net","/proc/1/ns/net")&&distinct("/proc/self/ns/mnt","/proc/1/ns/mnt");
+       vr_sau_runtime_current();
 }
 static bool query(vr_db_transaction *tx,const char *sql,int n,const char *const p[],vr_db_result **r,vr_error *e){
     vr_db_result_free(*r);*r=NULL;return vr_db_transaction_query(tx,sql,n,p,r,e);
@@ -58,12 +50,7 @@ static bool changed(vr_db_transaction *tx,const char *sql,int n,const char *cons
     unsigned long count=0;return query(tx,sql,n,p,r,e)&&vr_db_result_affected_rows(*r,&count)&&count==1UL;
 }
 static bool marker_tx(vr_db_transaction *tx,const char *m,vr_db_result **r,vr_error *e){
-#ifdef VR_SAU_NATIVE_RUNTIME
     (void)tx;(void)r;(void)e;return vr_sau_runtime_marker(m);
-#else
-    bool yes=false;return pred(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS("
-      "SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($1::text))",1,&m,r,&yes,e)&&yes;
-#endif
 }
 static bool begin(vr_db_pool *db,const char *m,const atomic_bool *cancel,vr_db_transaction **tx,vr_db_result **r,vr_error *e){
     if(!active(cancel)||!isolated(m))return hold(e,"SAU publication fixture not qualified");

@@ -220,18 +220,8 @@ bool vr_publish_sau_receipt_reconcile(vr_db_transaction *tx, const char *task,
     return vr_publish_batch_reconcile_native(tx, task, batch, error);
 }
 
-/* This is not a general transaction API: production requires the dedicated
- * worker's private runtime capability and actor marker. Offline fixtures keep
- * their separate synthetic namespace/socket/DB marker checks. Both retain
- * the original Task and native-ledger fences before any additional write. */
-static bool draft_distinct(const char *a,const char *b){
-#ifdef VR_SAU_NATIVE_RUNTIME
-    (void)a;(void)b;return vr_sau_runtime_current();
-#else
-    char x[128],y[128];ssize_t n=readlink(a,x,sizeof(x)),m=readlink(b,y,sizeof(y));
-    return n>0&&m>0&&n<(ssize_t)sizeof(x)&&m<(ssize_t)sizeof(y)&&(n!=m||memcmp(x,y,(size_t)n));
-#endif
-}
+/* Native SAU reconciliation requires the dedicated worker runtime and actor
+ * marker, plus the original Task and native-ledger fences below. */
 static bool draft_uuid(const char *s){
     unsigned char b[16];if(!s||strlen(s)!=36U||!vr_agent_uuid_parse(s,36,b))return false;
     char canonical[37];const char hex[]="0123456789abcdef";size_t at=0;
@@ -250,17 +240,10 @@ static bool native_sau_batch_reconcile_core(vr_db_transaction *tx,
     if(started_at&&(!*started_at||strlen(started_at)>95U||!generation||!*generation))
         return conflict(e,"native SAU observed batch proof is not qualified");
     if(!tx||!draft_uuid(task)||!draft_uuid(batch)||!draft_uuid(job)||!draft_uuid(event)||!draft_uuid(marker)||
-       !draft_distinct("/proc/self/ns/net","/proc/1/ns/net")||
-       !draft_distinct("/proc/self/ns/mnt","/proc/1/ns/mnt"))
+       !vr_sau_runtime_current())
         return conflict(e,"native SAU batch fixture not qualified");
     vr_db_result *r=NULL;
-    bool owned=vr_sau_runtime_marker(marker);
-    if(!vr_sau_runtime_current()){
-        bool ok=vr_db_transaction_query(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL"
-            " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($1::text))",1,&marker,&r,e);
-        owned=ok&&vr_db_result_rows(r)==1&&col_eq(r,0,0,"t");vr_db_result_free(r);r=NULL;
-    }
-    if(!owned)return conflict(e,"native SAU batch fixture not qualified");
+    if(!vr_sau_runtime_marker(marker))return conflict(e,"native SAU batch fixture not qualified");
     /* Recheck exact terminal receipt ledgers from this transaction.
      * No arbitrary batch/verified claim or stale parent. B124 is unchanged;
      * B128 can supply only its exact stored observed unverified result.

@@ -1190,13 +1190,8 @@ static bool dictionary_owner_current(const vr_dictionary_import_owner *o,vr_db_p
     if(named>=0)close(named);return ok;
 }
 static bool dictionary_db_identity(const vr_dictionary_import_owner *o,vr_db_transaction *tx,vr_error *e){
-    if(!o||!tx||!dictionary_owner_current(o,o->db,o->lane))return false;
-    vr_db_result *r=NULL;const char *p[]={o->system_id,o->marker};
-    bool ok=vr_db_transaction_query(tx,"SELECT current_database()='postgres' AND current_user='postgres' AND inet_server_addr() IS NULL"
-      " AND (SELECT system_identifier::text FROM pg_control_system())=$1"
-      " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b194.synthetic.dictionary' AND value_json=to_jsonb($2::text))",2,p,&r,e);
-    const char *v=ok&&vr_db_result_rows(r)==1U?vr_db_result_value(r,0,0,NULL):NULL;
-    ok=v&&!strcmp(v,"t");vr_db_result_free(r);return ok;
+    (void)o;(void)tx;
+    vr_error_set(e,VR_ERROR_CONFLICT,"dictionary owner import is not qualified");return false;
 }
 /* Preflight the exact generated ancestor chain before the existing
  * no-replace writer opens anything. Missing suffix is safe only under

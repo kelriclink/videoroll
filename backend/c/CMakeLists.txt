@@ -12,12 +12,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 # requiring reviewed dependency versions or provisioned endpoints remain opt-in;
 # enabling a target here does not install it or change runtime admission policy.
 option(VR_WITH_SAU_LOGIN_DRAFT "Build noninstallable synthetic SAU login source draft" ON)
-option(VR_WITH_SAU_ACCOUNT_WRITE_DRAFT "Build noninstallable synthetic SAU account source draft" ON)
-# SQLite cleanup is only consumed by the generated-root fixture below.
-option(VR_WITH_YOUDUB_CLEANUP_SOURCE "Build dormant noninstallable YouDub cleanup source with SQLite" OFF)
-option(VR_WITH_MAINTENANCE_CLEANUP_FIXTURE_TEST "Build noninstallable generated-root maintenance cleanup draft" OFF)
 option(VR_WITH_SAU_PUBLISH_LIFECYCLE_DRAFT "Build noninstallable synthetic standalone SAU publication draft" ON)
-option(VR_WITH_BILI_TYPE_RECOMMEND_DRAFT "Build noninstallable synthetic Bili type recommendation draft" ON)
 option(VR_WITH_PUBLISH_ALL_PREPARATION_DRAFT "Build noninstallable publish_all preparation source draft" ON)
 option(VR_WITH_SAU_OBSERVED_WORKER_DRAFT "Build noninstallable observed SAU Worker source draft" ON)
 option(VR_WITH_SOCIAL_REVIEW_DRAFT "Build noninstallable social publication review source smoke" ON)
@@ -42,7 +37,6 @@ option(VR_WITH_BILI_P2_WORKER_DRAFT "Build noninstallable durable Bilibili P2 Wo
 option(VR_WITH_BILI_P2_SUBTITLE_REOPEN_DRAFT "Build noninstallable P2 subtitle reopen source" ON)
 option(VR_WITH_BILI_P2_RECOVERY_DRAFT "Build noninstallable explicit P2 recovery source" ON)
 option(VR_WITH_SAU_RECEIPT_ATTEST_DRAFT "Build noninstallable SAU operator receipt source" ON)
-option(VR_WITH_BILI_SUBTITLE_MANUAL_DRAFT "Build noninstallable native subtitle manual/read source" ON)
 option(VR_WITH_SAU_CHECK_PROXY "Enable orchestrator SAU recheck behind canonical ingress" ON)
 option(VR_WITH_SAU_LOGIN_PROXY "Enable orchestrator login proxy to a qualified local SAU owner" ON)
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" ON)
@@ -569,21 +563,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_subtitle_import_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_import_test PRIVATE -UNDEBUG -Wall -Wextra)
     add_test(NAME vr_subtitle_import_test COMMAND vr_subtitle_import_test)
-    if(VR_WITH_MAINTENANCE_CLEANUP_FIXTURE_TEST)
-        add_executable(vr_maintenance_cleanup_fixture EXCLUDE_FROM_ALL
-            tests/maintenance_cleanup_fixture.c
-            src/services/terminal_cleanup_plan_fixture.c
-            src/services/maintenance_cleanup_fs_fixture.c
-            src/services/workdir_cleanup_receipt_fixture.c
-            src/services/maintenance_request_draft.c)
-        target_link_libraries(vr_maintenance_cleanup_fixture PRIVATE vr_services vr_yyjson)
-        if(VR_WITH_YOUDUB_CLEANUP_SOURCE)
-            find_package(SQLite3 REQUIRED)
-            target_sources(vr_maintenance_cleanup_fixture PRIVATE src/services/youdub_cleanup_draft.c)
-            target_link_libraries(vr_maintenance_cleanup_fixture PRIVATE SQLite::SQLite3)
-        endif()
-        target_compile_options(vr_maintenance_cleanup_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes;-UNDEBUG>)
-    endif()
     if(VR_WITH_SAU_PUBLISH_LIFECYCLE_DRAFT)
         add_executable(vr_sau_publish_lifecycle_draft EXCLUDE_FROM_ALL
             tests/sau_publish_lifecycle_draft.c)
@@ -682,11 +661,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
         add_library(vr_bili_p2_recovery_draft STATIC EXCLUDE_FROM_ALL src/services/bili_p2_recovery_draft.c)
         target_link_libraries(vr_bili_p2_recovery_draft PRIVATE vr_services vr_yyjson PkgConfig::ICU_UC)
         target_compile_options(vr_bili_p2_recovery_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
-    endif()
-    if(VR_WITH_BILI_SUBTITLE_MANUAL_DRAFT)
-        add_library(vr_bili_subtitle_manual_draft STATIC EXCLUDE_FROM_ALL src/services/bili_subtitle_manual_draft.c)
-        target_link_libraries(vr_bili_subtitle_manual_draft PRIVATE vr_services vr_yyjson PkgConfig::ICU_UC)
-        target_compile_options(vr_bili_subtitle_manual_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
     endif()
     if(VR_WITH_BILI_P2_SUBTITLE_REOPEN_DRAFT)
         add_library(vr_bili_p2_subtitle_reopen_draft STATIC EXCLUDE_FROM_ALL src/services/bili_p2_subtitle_reopen_draft.c)
@@ -817,12 +791,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
     add_executable(vr_bilibili_direct_core_test tests/bilibili_direct_core.c)
     target_link_libraries(vr_bilibili_direct_core_test PRIVATE vr_services)
     target_compile_options(vr_bilibili_direct_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    if(VR_WITH_BILI_TYPE_RECOMMEND_DRAFT)
-        add_executable(vr_bili_type_recommend_draft EXCLUDE_FROM_ALL
-            tests/bilibili_type_recommend_draft.c src/services/bilibili_type_recommend_draft.c)
-        target_link_libraries(vr_bili_type_recommend_draft PRIVATE vr_services vr_yyjson vr_external_deps)
-        target_compile_options(vr_bili_type_recommend_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
-    endif()
     add_executable(vr_bilibili_type_core_test tests/bilibili_type_core.c)
     target_link_libraries(vr_bilibili_type_core_test PRIVATE vr_services)
     target_compile_options(vr_bilibili_type_core_test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
@@ -1215,9 +1183,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_include_directories(vr_local_render_policy PUBLIC include)
         target_link_libraries(vr_local_render_policy PUBLIC vr_yyjson vr_app)
         target_compile_options(vr_local_render_policy PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-        add_library(vr_local_device_profiles_draft STATIC EXCLUDE_FROM_ALL src/services/local_device_profiles_draft.c)
-        target_link_libraries(vr_local_device_profiles_draft PUBLIC vr_services vr_local_render_policy)
-        target_compile_options(vr_local_device_profiles_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
         add_executable(vr_local_render_policy_fixture EXCLUDE_FROM_ALL tests/local_render_policy_fixture.c)
         target_link_libraries(vr_local_render_policy_fixture PRIVATE vr_local_render_policy)
         target_compile_options(vr_local_render_policy_fixture PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
@@ -1434,17 +1399,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_compile_definitions(vr_sau_login_draft PRIVATE VR_SAU_LOGIN_DRAFT=1 VR_SAU_ACCOUNT_WRITE_DRAFT=1)
         target_link_libraries(vr_sau_login_draft PRIVATE vr_services vr_yyjson vr_external_deps)
         target_compile_options(vr_sau_login_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
-    endif()
-    if(VR_WITH_SAU_ACCOUNT_WRITE_DRAFT)
-        add_executable(vr_sau_account_write_draft EXCLUDE_FROM_ALL
-            tests/sau_account_write_draft.c
-            src/services/social_accounts.c
-            src/services/sau_account_write_draft.c
-            src/services/sau_config_policy.c
-            src/services/sau_canonical_policy.c)
-        target_compile_definitions(vr_sau_account_write_draft PRIVATE VR_SAU_ACCOUNT_WRITE_DRAFT=1)
-        target_link_libraries(vr_sau_account_write_draft PRIVATE vr_services vr_yyjson vr_external_deps)
-        target_compile_options(vr_sau_account_write_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -UNDEBUG)
     endif()
     add_executable(vr_sau_import_policy_test tests/sau_import_policy.c src/services/sau_import_policy.c)
     target_include_directories(vr_sau_import_policy_test PRIVATE include)
@@ -1842,7 +1796,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_link_options(workdir-cleanup-offline PRIVATE -Wl,--wrap=unlinkat -Wl,--wrap=fstatat -Wl,--wrap=renameat2)
     endif()
     # Dormant Cleanup stage source, not part of normal service or installation.
-    add_library(vr_cleanup_stage_draft STATIC EXCLUDE_FROM_ALL src/services/cleanup_stage.c src/services/gc_receipt_retire_draft.c)
+    add_library(vr_cleanup_stage_draft STATIC EXCLUDE_FROM_ALL src/services/cleanup_stage.c)
     target_link_libraries(vr_cleanup_stage_draft PUBLIC vr_services)
     target_compile_options(vr_cleanup_stage_draft PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
     # Dormant generic executor gateway source, never linked into normal app.
@@ -1874,10 +1828,9 @@ if(VR_WITH_BACKEND_LIBRARIES)
             vr_explicit_after_render_publication_draft vr_sau_receipt_attest_draft
             vr_sau_private_canonical_draft vr_sau_process_bridge_draft
             vr_sau_check_process_draft vr_sau_native_scheduler_draft
-            vr_bili_p2_recovery_draft vr_bili_subtitle_manual_draft
+            vr_bili_p2_recovery_draft
             vr_bili_p2_subtitle_reopen_draft vr_bili_p2_worker_draft
-            vr_bili_type_recommend_draft
-            vr_sau_login_draft vr_sau_account_write_draft
+            vr_sau_login_draft
             vr_whisper_snapshot_draft vr_embedding_download_draft
             vr_remote_youtube_ingress_draft vr_cleanup_stage_draft
             vr_stage_gateway_draft vr_system_overview_draft)

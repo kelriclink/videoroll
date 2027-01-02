@@ -80,17 +80,7 @@ static bool enabled(void){
 }
 static bool active(const atomic_bool *c){return !c||!atomic_load(c);}
 static bool hold(vr_error *e,const char *s){vr_error_set(e,VR_ERROR_CONFLICT,"%s",s);return false;}
-static bool private_mount(void){
-#ifdef VR_SAU_NATIVE_RUNTIME
-    return vr_sau_runtime_current();
-#else
-    static const char *paths[][2]={{"/proc/self/ns/mnt","/proc/1/ns/mnt"},{"/proc/self/ns/net","/proc/1/ns/net"}};
-    for(size_t i=0;i<2;i++){
-        char a[128],b[128];ssize_t n=readlink(paths[i][0],a,sizeof(a)),m=readlink(paths[i][1],b,sizeof(b));
-        if(n<=0||m<=0||n>=(ssize_t)sizeof(a)||m>=(ssize_t)sizeof(b)||(n==m&&!memcmp(a,b,(size_t)n)))return false;
-    }return true;
-#endif
-}
+static bool private_mount(void){return vr_sau_runtime_current();}
 static bool hash(const void *p,size_t n,char out[65]){
     unsigned char d[32];if(!vr_crypto_sha256(p,n,d))return false;
     for(size_t i=0;i<32;i++)(void)snprintf(out+i*2U,3,"%02x",d[i]);vr_crypto_clear(d,sizeof(d));return true;

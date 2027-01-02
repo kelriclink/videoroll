@@ -38,14 +38,6 @@ static bool batch_enabled(void){
 }
 static bool hold(vr_error *e,const char *s){vr_error_set(e,VR_ERROR_CONFLICT,"%s",s);return false;}
 static bool active(const atomic_bool *cancel){return !cancel||!atomic_load(cancel);}
-static bool distinct(const char *a,const char *b){
-#ifdef VR_SAU_NATIVE_RUNTIME
-    (void)a;(void)b;return vr_sau_runtime_current();
-#else
-    char x[128],y[128];ssize_t n=readlink(a,x,sizeof(x)),m=readlink(b,y,sizeof(y));
-    return n>0&&m>0&&n<(ssize_t)sizeof(x)&&m<(ssize_t)sizeof(y)&&(n!=m||memcmp(x,y,(size_t)n));
-#endif
-}
 static bool uuid(const char *s){
     unsigned char b[16];if(!s||strlen(s)!=36U||!vr_agent_uuid_parse(s,36,b))return false;
     char out[37];int n=snprintf(out,sizeof(out),"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
@@ -53,7 +45,7 @@ static bool uuid(const char *s){
     return n==36&&!strcmp(out,s);
 }
 static bool isolated(const char *m){
-    return uuid(m)&&distinct("/proc/self/ns/net","/proc/1/ns/net")&&distinct("/proc/self/ns/mnt","/proc/1/ns/mnt");
+    return uuid(m)&&vr_sau_runtime_current();
 }
 static bool work_ok(const vr_sau_draft_work *w){
     if(!w||!memchr(w->job,0,sizeof(w->job))||!memchr(w->event,0,sizeof(w->event))||
@@ -81,12 +73,7 @@ static bool copy(vr_db_result *r,size_t col,char *out,size_t cap,bool nullable){
     memcpy(out,v,n);out[n]=0;return true;
 }
 static bool marker_tx(vr_db_transaction *tx,const char *m,vr_db_result **r,vr_error *e){
-#ifdef VR_SAU_NATIVE_RUNTIME
     (void)tx;(void)r;(void)e;return vr_sau_runtime_marker(m);
-#else
-    return query(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS("
-      "SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($1::text))",1,&m,r,e)&&yes(*r);
-#endif
 }
 static bool begin(vr_db_pool *db,const char *m,const atomic_bool *cancel,vr_db_transaction **tx,vr_db_result **r,vr_error *e){
     return enabled()&&db&&active(cancel)&&isolated(m)&&vr_db_transaction_begin(db,tx,e)&&

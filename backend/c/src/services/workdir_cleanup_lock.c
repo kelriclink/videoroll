@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
 #include "videoroll/workdir_cleanup_lock.h"
-#include "videoroll/maintenance_cleanup_fixture.h"
 #include "videoroll/crypto.h"
 #include <time.h>
 #include <errno.h>
@@ -157,18 +156,6 @@ done:
 int vr_workdir_cleanup_acquire(vr_db_pool *db,vr_workdir_cleanup_lease *lease,const char **detail,vr_error *e){
     return acquire_core(db,lease,detail,NULL,e);
 }
-int vr_workdir_cleanup_acquire_owned_draft(vr_db_pool *db,vr_cleanup_fixture_fs *fs,vr_workdir_cleanup_lease *lease,const char **detail,bool *uncertain,vr_error *e){
-    if(!lease||lease->owner[0]||lease->held||!detail||!uncertain||*uncertain)return 409;
-#if !defined(VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR) || VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR != 1
-    fail(e,VR_ERROR_CONFLICT,"workdir cleanup owner not qualified");return 409;
-#else
-    if(!vr_cleanup_fixture_scope_verify_draft(fs,db,VR_CLEANUP_SCOPE_WORKDIR,e)||!vr_cleanup_fixture_db_marker(db,fs,e))return 409;
-    int code=acquire_core(db,lease,detail,uncertain,e);
-    if(code==200&&!vr_cleanup_fixture_scope_note_lease_draft(fs,lease->owner,e)){*uncertain=true;code=500;}
-    if(*uncertain)vr_cleanup_fixture_scope_hold_lease_draft(fs,lease->owner);
-    return code;
-#endif
-}
 bool vr_workdir_cleanup_renew(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_error *e){
     if(!lease)return fail(e,VR_ERROR_CONFLICT,"workdir cleanup lease lost");
     if(!lease->held||!lease->owner[0]||lease->ttl_seconds<30||lease->ttl_seconds>3600){
@@ -208,18 +195,4 @@ bool vr_workdir_cleanup_release(vr_db_pool *db,vr_workdir_cleanup_lease *lease,v
 bool vr_workdir_cleanup_release_checked(vr_db_pool *db,vr_workdir_cleanup_lease *lease,vr_error *e){
     if(!lease||!lease->held||!lease->owner[0])return fail(e,VR_ERROR_CONFLICT,"workdir cleanup lease lost");
     return release_core(db,lease,true,e);
-}
-bool vr_workdir_cleanup_release_owned_draft(vr_db_pool *db,vr_cleanup_fixture_fs *fs,vr_workdir_cleanup_lease *lease,vr_error *e){
-#if !defined(VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR) || VR_ENABLE_QUALIFIED_MAINTENANCE_ROOT_OPERATOR != 1
-    return fail(e,VR_ERROR_CONFLICT,"workdir cleanup owner not qualified");
-#else
-    if(!lease||!lease->owner[0]||!memchr(lease->owner,0,sizeof(lease->owner))||
-       !vr_cleanup_fixture_scope_verify_draft(fs,db,VR_CLEANUP_SCOPE_WORKDIR,e)||
-       !vr_cleanup_fixture_scope_note_lease_draft(fs,lease->owner,e)||!vr_cleanup_fixture_db_marker(db,fs,e))return false;
-    char owner[96];memcpy(owner,lease->owner,sizeof(owner));
-    bool ok=release_core(db,lease,true,e);
-    if(ok)ok=vr_cleanup_fixture_scope_release_confirmed_draft(fs,owner,e);
-    if(!ok)vr_cleanup_fixture_scope_hold_lease_draft(fs,owner);
-    return ok;
-#endif
 }

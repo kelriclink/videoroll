@@ -49,15 +49,7 @@ static bool hash(const void *p,size_t n,const char *expected){
 static bool uuid(const char *s){unsigned char b[16];return s&&strlen(s)==36U&&vr_agent_uuid_parse(s,36,b);}
 static bool owned_scope(const char *marker){
     if(!enabled()||!uuid(marker))return false;
-#ifdef VR_SAU_NATIVE_RUNTIME
     return vr_sau_runtime_marker(marker);
-#else
-    if(vr_sau_runtime_current()&&!vr_sau_runtime_marker(marker))return false;
-    static const char *paths[][2]={{"/proc/self/ns/net","/proc/1/ns/net"},{"/proc/self/ns/mnt","/proc/1/ns/mnt"}};
-    for(size_t i=0;i<2;i++){char a[128],b[128];ssize_t n=readlink(paths[i][0],a,sizeof(a)),m=readlink(paths[i][1],b,sizeof(b));
-       if(n<=0||m<=0||n>=(ssize_t)sizeof(a)||m>=(ssize_t)sizeof(b)||(n==m&&!memcmp(a,b,(size_t)n)))return false;}
-    return true;
-#endif
 }
 static bool key_owner(const char *task,const char *key){
     if(!uuid(task)||!key||strlen(key)>1024U||strncmp(key,"v2/",3)||!vr_storage_key_valid(key,strlen(key)))return false;
@@ -85,11 +77,7 @@ static bool current(bridge *b,const vr_sau_worker_claim_view *v,const char *star
         " CASE WHEN $14::timestamptz IS NULL AND octet_length(a.secrets_encrypted) BETWEEN 1 AND 2097163 THEN a.secrets_encrypted END"
        " FROM tasks t JOIN accounts a ON a.id=$2::uuid JOIN publish_jobs j ON j.task_id=t.id AND j.account_id=a.id"
        " JOIN operation_inbox i ON i.operation_key=j.operation_key JOIN outbox_events o ON o.operation_key=j.operation_key"
-#ifdef VR_SAU_NATIVE_RUNTIME
         " WHERE $15::text IS NOT NULL"
-#else
-        " WHERE current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS(SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($15::text))"
-#endif
        " AND t.id=$1::uuid AND t.runtime_owner='rust' AND t.source_license::text<>'unknown' AND t.status::text<>'canceled' AND t.stopped_status IS NULL AND t.restart_generation=$8::integer"
        " AND a.platform::text=$5::text AND a.is_active AND a.check_state='valid' AND encode(sha256(convert_to(a.name,'UTF8')),'hex')=$11::text"
        " AND encode(sha256(convert_to(a.secrets_encrypted,'UTF8')),'hex')=$12::text AND a.rotated_at IS NOT DISTINCT FROM $13::timestamptz"

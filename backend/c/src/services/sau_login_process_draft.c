@@ -86,17 +86,7 @@ static bool safe_env(const char *s,bool empty){
 static bool copy(char *dst,size_t cap,const char *s){
     if(!s||!*s||strlen(s)>=cap)return false;memcpy(dst,s,strlen(s)+1);return true;
 }
-static bool ns_private(void){
-#ifdef VR_SAU_NATIVE_RUNTIME
-    return vr_sau_runtime_current();
-#else
-    struct stat a,b;
-    return stat("/proc/self/ns/mnt",&a)==0&&stat("/proc/1/ns/mnt",&b)==0&&
-        (a.st_dev!=b.st_dev||a.st_ino!=b.st_ino)&&
-        stat("/proc/self/ns/net",&a)==0&&stat("/proc/1/ns/net",&b)==0&&
-        (a.st_dev!=b.st_dev||a.st_ino!=b.st_ino);
-#endif
-}
+static bool ns_private(void){return vr_sau_runtime_current();}
 static bool same(const struct stat *a,const struct stat *b,bool file){
     return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&
         a->st_mode==b->st_mode&&(!file||a->st_nlink==b->st_nlink)&&
