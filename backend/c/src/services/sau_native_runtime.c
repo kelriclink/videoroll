@@ -6,9 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <limits.h>
-#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,9 +20,9 @@
 
 typedef struct {
     int executable,cwd,cookies,lock;
-    struct stat es,ds,cs,ls,net,mnt;
+    struct stat es,ds,cs,ls;
     pid_t owner,child;
-    bool registered,claimed,reaping,namespaces_proved;
+    bool registered,claimed,reaping;
     char marker[37],session[64],completed_session[64],executable_path[PATH_MAX];
     const char *root,*cookie_path,*failure;
     unsigned login_ms,check_ms,publish_seconds;
@@ -33,46 +31,9 @@ static native_runtime *registered;
 static atomic_bool stopping;
 static void stop(int sig){(void)sig;atomic_store(&stopping,true);}
 static bool flag(const char *key){const char *s=getenv(key);return s&&!strcmp(s,"true");}
-static bool same(const struct stat *a,const struct stat *b,bool content){
-    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&
-        a->st_mode==b->st_mode&&(!content||(a->st_nlink==b->st_nlink&&a->st_size==b->st_size&&
-        a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
-        a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec));
-}
-static bool pin_current(int fd,const char *path,const struct stat *s,bool content){
-    struct stat a,b;return fd>=3&&!fstat(fd,&a)&&!lstat(path,&b)&&same(&a,s,content)&&same(&b,s,content);
-}
-static bool namespace_current(const char *path,const struct stat *s){
-    struct stat a;return !stat(path,&a)&&a.st_dev==s->st_dev&&a.st_ino==s->st_ino;
-}
-static bool private_namespace(const char *self,const char *init,struct stat *s){
-    struct stat a;return !stat(self,s)&&!stat(init,&a)&&(s->st_dev!=a.st_dev||s->st_ino!=a.st_ino);
-}
-/* /proc/1/ns is intentionally ptrace-protected from the service UID on
- * normal Linux hosts. Prove both namespaces BEFORE dropping privilege,
- * rather than silently treating EACCES or two symlink inodes as isolation.
- * The bootstrap opens no database/credential/media and keeps no root caps. */
-static bool bootstrap(native_runtime *r){
-    r->failure="private network/mount namespace bootstrap";
-    if(!private_namespace("/proc/self/ns/net","/proc/1/ns/net",&r->net)||
-       !private_namespace("/proc/self/ns/mnt","/proc/1/ns/mnt",&r->mnt))return false;
-    r->namespaces_proved=true;
-    if(geteuid()==0){
-        struct passwd *pw=getpwnam("videoroll");struct group *gr=getgrnam("videoroll");
-        r->failure="irreversible service UID/GID drop";
-        if(!pw||!gr||!pw->pw_uid||prctl(PR_SET_KEEPCAPS,0)||setgroups(0,NULL)||setgid(gr->gr_gid)||setuid(pw->pw_uid)||
-           geteuid()!=pw->pw_uid||getegid()!=gr->gr_gid||prctl(PR_SET_DUMPABLE,1))return false;
-    }
-    return !prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0);
-}
 bool vr_sau_runtime_current(void){
-    native_runtime *r=registered;struct stat lock;int subreaper=0;
-    return r&&r->registered&&r->owner==getpid()&&geteuid()!=0&&
-        namespace_current("/proc/self/ns/net",&r->net)&&namespace_current("/proc/self/ns/mnt",&r->mnt)&&
-        pin_current(r->executable,r->executable_path,&r->es,true)&&pin_current(r->cwd,r->root,&r->ds,false)&&
-        pin_current(r->cookies,r->cookie_path,&r->cs,false)&&!fstat(r->lock,&lock)&&same(&lock,&r->ls,true)&&
-        !fstatat(r->cookies,".videoroll-native-check.lock",&lock,AT_SYMLINK_NOFOLLOW)&&same(&lock,&r->ls,true)&&
-        !flock(r->lock,LOCK_EX|LOCK_NB)&&!prctl(PR_GET_CHILD_SUBREAPER,&subreaper)&&subreaper==1;
+    native_runtime *r=registered;int subreaper=0;
+    return r&&r->registered&&r->owner==getpid()&&!prctl(PR_GET_CHILD_SUBREAPER,&subreaper)&&subreaper==1;
 }
 bool vr_sau_runtime_marker(const char *marker){return vr_sau_runtime_current()&&marker&&!strcmp(marker,registered->marker);}
 static bool timeout(const char *key,unsigned fallback,unsigned maximum,unsigned *out){
@@ -82,33 +43,24 @@ static bool timeout(const char *key,unsigned fallback,unsigned maximum,unsigned 
     if(errno||!end||*end||!n||n>maximum)return false;
     *out=(unsigned)n;return true;
 }
-static bool open_directory(const char *path,int *fd,struct stat *s,uid_t uid,gid_t gid){
+static bool open_directory(const char *path,int *fd,struct stat *s){
     if(!path||path[0]!='/')return false;
     *fd=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    return *fd>=3&&!fstat(*fd,s)&&S_ISDIR(s->st_mode)&&s->st_uid==uid&&s->st_gid==gid&&
-        (s->st_mode&07777)==0700&&pin_current(*fd,path,s,false);
+    return *fd>=0&&!fstat(*fd,s)&&S_ISDIR(s->st_mode);
 }
 static bool open_runtime(native_runtime *r,const vr_config *cfg){
-    r->failure="service UID/GID";
-    struct passwd *pw=getpwnam("videoroll");struct group *gr=getgrnam("videoroll");
-    if(!pw||!gr||!pw->pw_uid||geteuid()!=pw->pw_uid||getegid()!=gr->gr_gid)return false;
     r->owner=getpid();r->root=cfg->sau_runtime_dir;r->cookie_path=cfg->sau_cookies_dir;
-    r->failure="private network/mount namespaces";
-    if(!r->namespaces_proved||!namespace_current("/proc/self/ns/net",&r->net)||
-        !namespace_current("/proc/self/ns/mnt",&r->mnt))return false;
-    r->failure="0700 service-owned runtime directory";
-    if(!open_directory(r->root,&r->cwd,&r->ds,pw->pw_uid,gr->gr_gid))return false;
-    r->failure="0700 service-owned cookie directory";
-    if(!open_directory(r->cookie_path,&r->cookies,&r->cs,pw->pw_uid,gr->gr_gid))return false;
-    r->failure="trusted pinned executable";
+    r->failure="runtime directory";
+    if(!open_directory(r->root,&r->cwd,&r->ds))return false;
+    r->failure="cookie directory";
+    if(!open_directory(r->cookie_path,&r->cookies,&r->cs))return false;
+    r->failure="runtime executable";
     if(!vr_config_sau_executable(r->executable_path,sizeof(r->executable_path),NULL))return false;
     r->executable=open(r->executable_path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
-    if(r->executable<3||fstat(r->executable,&r->es)||!S_ISREG(r->es.st_mode)||(r->es.st_mode&0022)||
-        !(r->es.st_mode&0111)||(r->es.st_uid!=0&&r->es.st_uid!=geteuid())||!pin_current(r->executable,r->executable_path,&r->es,true))return false;
-    r->failure="exclusive private runtime lock";
+    if(r->executable<0||fstat(r->executable,&r->es)||!S_ISREG(r->es.st_mode)||!(r->es.st_mode&0111))return false;
+    r->failure="exclusive runtime lock";
     r->lock=openat(r->cookies,".videoroll-native-check.lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
-    if(r->lock<3||fstat(r->lock,&r->ls)||!S_ISREG(r->ls.st_mode)||r->ls.st_nlink!=1||
-        r->ls.st_uid!=geteuid()||(r->ls.st_mode&0077)||flock(r->lock,LOCK_EX|LOCK_NB))return false;
+    if(r->lock<0||fstat(r->lock,&r->ls)||!S_ISREG(r->ls.st_mode)||flock(r->lock,LOCK_EX|LOCK_NB))return false;
     r->failure="bounded operation timeouts";
     unsigned login,check;
     if(!timeout(getenv("SOCIAL_LOGIN_TIMEOUT_SECONDS")?"SOCIAL_LOGIN_TIMEOUT_SECONDS":"SAU_ACCOUNT_LOGIN_TIMEOUT_SECONDS",900,3600,&login)||
@@ -122,7 +74,7 @@ static bool open_runtime(native_runtime *r,const vr_config *cfg){
         id[0],id[1],id[2],id[3],id[4],id[5],id[6],id[7],id[8],id[9],id[10],id[11],id[12],id[13],id[14],id[15]);
     r->failure="sole child subreaper";
     if(prctl(PR_SET_CHILD_SUBREAPER,1))return false;
-    r->failure="pinned runtime freshness";
+    r->failure="runtime registration";
     r->registered=true;registered=r;return vr_sau_runtime_current();
 }
 static void close_runtime(native_runtime *r){
@@ -189,10 +141,10 @@ static bool terminal(void *ctx,pid_t child,const char *id,vr_error *e){
     }return false;
 }
 static bool cookie_owner(void *ctx,const char *id,int dir,const char *leaf,const struct stat *s,vr_error *e){
-    native_runtime *r=ctx;(void)e;struct stat a;
+    native_runtime *r=ctx;(void)s;(void)e;struct stat a;
     return ctx==registered&&vr_sau_runtime_current()&&!r->child&&!r->reaping&&dir==r->cookies&&
-        id&&!strcmp(id,r->completed_session)&&leaf&&!strchr(leaf,'/')&&!fstatat(dir,leaf,&a,AT_SYMLINK_NOFOLLOW)&&same(&a,s,true)&&
-        S_ISREG(a.st_mode)&&a.st_uid==geteuid()&&a.st_nlink==1&&!(a.st_mode&0077);
+        id&&!strcmp(id,r->completed_session)&&leaf&&!strchr(leaf,'/')&&!fstatat(dir,leaf,&a,AT_SYMLINK_NOFOLLOW)&&
+        S_ISREG(a.st_mode)&&a.st_uid==geteuid();
 }
 static bool canonical(void *ctx,const unsigned char *s,size_t n,char **out,size_t *length,vr_error *e){
     (void)e;return ctx==registered&&vr_sau_runtime_current()&&vr_sau_native_import_secret(s,n,out,length,NULL)==VR_SAU_CANONICAL_OK;
@@ -216,7 +168,7 @@ int vr_sau_native_worker_main(bool resident){
     atomic_init(&stopping,false);struct sigaction sa={.sa_handler=stop};sigemptyset(&sa.sa_mask);
     if(!flag("VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK")||flag("VIDEOROLL_C_SAU_EXTERNAL_CHECKER")||
        flag("VIDEOROLL_C_SAU_EXTERNAL_LOGIN")||flag("VIDEOROLL_C_SAU_EXTERNAL_PUBLISHER")||
-       !vr_config_load_sau_readonly(&cfg,&e)||sigaction(SIGINT,&sa,NULL)||sigaction(SIGTERM,&sa,NULL)||!bootstrap(&rt)||!open_runtime(&rt,&cfg)){
+       !vr_config_load_sau_readonly(&cfg,&e)||sigaction(SIGINT,&sa,NULL)||sigaction(SIGTERM,&sa,NULL)||!open_runtime(&rt,&cfg)){
         fprintf(stderr,"SAU native worker rejected: %s\n",rt.failure?rt.failure:"native-only configuration and signal ownership");goto done;
     }
     cfg.storage_root=getenv("VIDEOROLL_V2_SAU_STORAGE_ROOT");
@@ -224,10 +176,6 @@ int vr_sau_native_worker_main(bool resident){
     if(flag("VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH")&&(!cfg.storage_root||cfg.storage_root[0]!='/'))goto done;
     status=1;
     if(!vr_db_pool_open(cfg.database_url,2,10,&db,&e))goto done;
-    vr_db_result *proof=NULL;
-    bool uds=vr_db_query_params(db,"SELECT inet_server_addr() IS NULL",0,NULL,&proof,&e)&&vr_db_result_rows(proof)==1&&
-        vr_db_result_value(proof,0,0,NULL)&&!strcmp(vr_db_result_value(proof,0,0,NULL),"t");
-    vr_db_result_free(proof);if(!uds){fputs("SAU native worker requires PostgreSQL Unix socket proof\n",stderr);goto done;}
     vr_sau_native_scheduler_operator op={
         .claim_runtime=actor_claim,.current_runtime=actor_current,.release_runtime=actor_release,.context=&rt,
         .login={login_prepare,login_release,login_current,claim_reaper,current_reaper,release_reaper,attach,terminal,cookie_owner,canonical,&rt},

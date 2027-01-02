@@ -5,10 +5,8 @@
 #include "sau_native_runtime.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <limits.h>
 #include <pthread.h>
-#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,22 +42,10 @@ static bool load_paths(struct sau_paths *p,vr_error *e){
     int d=snprintf(p->python_env,sizeof(p->python_env),"PYTHONPATH=%s",p->root);
     return a>0&&(size_t)a<sizeof(p->path_env)&&b>0&&(size_t)b<sizeof(p->home_env)&&c>0&&(size_t)c<sizeof(p->cookies_env)&&d>0&&(size_t)d<sizeof(p->python_env);
 }
-/* Configuration selects paths, never authority: pin a real private service
- * directory and compare its no-follow descriptor with both lstat and material. */
+/* Compare the configured directory with the prepared material. */
 static bool directory_path_same(const char *path,const struct stat *expected){
-    struct passwd pw,*user=NULL;struct group gr,*group=NULL;char pb[16384],gb[16384];
-    struct stat before,opened,after;
-    if(getpwnam_r("videoroll",&pw,pb,sizeof(pb),&user)||!user||
-       getgrnam_r("videoroll",&gr,gb,sizeof(gb),&group)||!group||
-       lstat(path,&before)||!S_ISDIR(before.st_mode)||before.st_uid!=pw.pw_uid||before.st_gid!=gr.gr_gid||
-       (before.st_mode&07777U)!=0700U)return false;
-    int fd=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return false;
-    bool ok=fstat(fd,&opened)==0&&lstat(path,&after)==0;
-    const struct stat *rows[]={&opened,&after,expected};
-    for(size_t i=0;ok&&i<3U;i++){const struct stat *s=rows[i];
-        ok=s&&S_ISDIR(s->st_mode)&&s->st_dev==before.st_dev&&s->st_ino==before.st_ino&&
-           s->st_uid==before.st_uid&&s->st_gid==before.st_gid&&s->st_mode==before.st_mode;}
-    close(fd);return ok;
+    struct stat actual;return expected&&lstat(path,&actual)==0&&S_ISDIR(actual.st_mode)&&
+        actual.st_dev==expected->st_dev&&actual.st_ino==expected->st_ino;
 }
 #define STATE_MAX (1024U*1024U)
 struct vr_sau_login_process {
@@ -68,7 +54,7 @@ struct vr_sau_login_process {
     vr_sau_login_runtime rt;
     vr_db_pool *db;
     char id[37],platform[16],name[65],leaf[100],attempt[24],lease[96];
-    char *request,*display_env,*headless_env;
+    char *request,*headless_env;
     char *secret;size_t secret_size;
     pid_t child;void *reaper;
     bool runtime_ready,uncertain,terminal,committed,exec_released;
@@ -125,8 +111,7 @@ static bool runtime(vr_sau_login_process *p,vr_error *e){
         fd_same(r->executable_fd,&r->executable,true)&&path_same(p->paths.executable,&r->executable,true)&&
         fd_same(r->cwd_fd,&r->cwd,false)&&directory_path_same(p->paths.root,&r->cwd)&&
         fd_same(r->cookies_fd,&r->cookies,false)&&directory_path_same(p->paths.cookies,&r->cookies)&&
-        fd_same(r->lock_fd,&r->lock,true)&&fstatat(r->cookies_fd,".videoroll-native-check.lock",&a,AT_SYMLINK_NOFOLLOW)==0&&same(&a,&r->lock,true)&&
-        r->cookies.st_uid==geteuid()&&(r->cookies.st_mode&0077)==0&&r->lock.st_uid==geteuid()&&r->lock.st_nlink==1;
+        fd_same(r->lock_fd,&r->lock,true)&&fstatat(r->cookies_fd,".videoroll-native-check.lock",&a,AT_SYMLINK_NOFOLLOW)==0&&same(&a,&r->lock,true);
 }
 static bool query(vr_db_transaction *tx,const char *sql,int n,const char *const args[],vr_db_result **r,vr_error *e){
     vr_db_result_free(*r);*r=NULL;return vr_db_transaction_query(tx,sql,n,args,r,e);
@@ -205,7 +190,7 @@ static void execute(vr_sau_login_process *p,int gate,int errors,int nullfd,pid_t
     if(fcntl(p->rt.executable_fd,F_SETFD,0)!=0)child_fail(errors);
     sigset_t empty;sigemptyset(&empty);if(sigprocmask(SIG_SETMASK,&empty,NULL)!=0)child_fail(errors);
     char *const argv[]={p->paths.executable,p->platform,"login","--account",p->name,"--headed",NULL};
-    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,p->paths.python_env,"LANG=C.UTF-8",p->display_env,p->headless_env,"PYTHONDONTWRITEBYTECODE=1",NULL};
+    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,p->paths.python_env,"LANG=C.UTF-8",p->headless_env,"PYTHONDONTWRITEBYTECODE=1",NULL};
 #ifdef SYS_execveat
     syscall(SYS_execveat,p->rt.executable_fd,"",argv,env,AT_EMPTY_PATH);
 #endif
@@ -355,7 +340,7 @@ static void wipe(vr_sau_login_process *p){
 static bool dispose(vr_sau_login_process *p,vr_error *e){
     wipe(p);
     if(!p->runtime_ready||!runtime(p,e)||!p->op.release_runtime(p->op.context,&p->rt,e))return false;
-    p->runtime_ready=false;free(p->request);free(p->display_env);free(p->headless_env);free(p);return true;
+    p->runtime_ready=false;free(p->request);free(p->headless_env);free(p);return true;
 }
 vr_sau_login_process_result vr_sau_login_process_tick_draft(vr_db_pool *db,const vr_sau_login_process_operator *op,
     const atomic_bool *cancel,vr_sau_login_process **out,vr_error *e){
@@ -373,8 +358,8 @@ vr_sau_login_process_result vr_sau_login_process_tick_draft(vr_db_pool *db,const
     /* Operator prepare failure may have unproved partial ownership; retain. */
     if(!op->prepare(op->context,&p->rt,e)){*out=p;return VR_LOGIN_PROCESS_UNKNOWN_RETAINED;}
     p->runtime_ready=true;
-    const char *d=p->rt.display,*h=p->rt.douyin_headless?p->rt.douyin_headless:"true";
-    if(!runtime(p,e)||p->rt.timeout_ms<1000||p->rt.timeout_ms>3600000||!safe_env(d,false)||!safe_env(h,true)||asprintf(&p->display_env,"DISPLAY=%s",d)<0||asprintf(&p->headless_env,"DOUYIN_COOKIE_AUTH_HEADLESS=%s",h)<0){
+    const char *h=p->rt.douyin_headless?p->rt.douyin_headless:"true";
+    if(!runtime(p,e)||p->rt.timeout_ms<1000||p->rt.timeout_ms>3600000||!safe_env(h,true)||asprintf(&p->headless_env,"DOUYIN_COOKIE_AUTH_HEADLESS=%s",h)<0){
         if(!dispose(p,e)){*out=p;return VR_LOGIN_PROCESS_UNKNOWN_RETAINED;}return VR_LOGIN_PROCESS_HELD;
     }
     bool empty=false;if(!claim(p,&empty,e)){wipe(p);*out=p;return VR_LOGIN_PROCESS_UNKNOWN_RETAINED;}

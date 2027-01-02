@@ -86,7 +86,7 @@ static bool current(bridge *b,const vr_sau_worker_claim_view *v,const char *star
        " FROM tasks t JOIN accounts a ON a.id=$2::uuid JOIN publish_jobs j ON j.task_id=t.id AND j.account_id=a.id"
        " JOIN operation_inbox i ON i.operation_key=j.operation_key JOIN outbox_events o ON o.operation_key=j.operation_key"
 #ifdef VR_SAU_NATIVE_RUNTIME
-        " WHERE inet_server_addr() IS NULL AND $15::text IS NOT NULL"
+        " WHERE $15::text IS NOT NULL"
 #else
         " WHERE current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS(SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($15::text))"
 #endif

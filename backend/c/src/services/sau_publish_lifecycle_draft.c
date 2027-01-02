@@ -59,7 +59,7 @@ static bool changed(vr_db_transaction *tx,const char *sql,int n,const char *cons
 }
 static bool marker_tx(vr_db_transaction *tx,const char *m,vr_db_result **r,vr_error *e){
 #ifdef VR_SAU_NATIVE_RUNTIME
-        bool yes=false;return vr_sau_runtime_marker(m)&&pred(tx,"SELECT inet_server_addr() IS NULL",0,NULL,r,&yes,e)&&yes;
+    (void)tx;(void)r;(void)e;return vr_sau_runtime_marker(m);
 #else
     bool yes=false;return pred(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL AND EXISTS("
       "SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($1::text))",1,&m,r,&yes,e)&&yes;

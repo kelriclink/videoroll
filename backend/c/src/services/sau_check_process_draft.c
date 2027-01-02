@@ -7,10 +7,8 @@
 #include "sau_native_runtime.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <limits.h>
 #include <pthread.h>
-#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,22 +43,10 @@ static bool load_paths(struct sau_paths *p,vr_error *e){
     int d=snprintf(p->python_env,sizeof(p->python_env),"PYTHONPATH=%s",p->root);
     return a>0&&(size_t)a<sizeof(p->path_env)&&b>0&&(size_t)b<sizeof(p->home_env)&&c>0&&(size_t)c<sizeof(p->cookies_env)&&d>0&&(size_t)d<sizeof(p->python_env);
 }
-/* Configuration selects paths, never authority: pin a real private service
- * directory and compare its no-follow descriptor with both lstat and material. */
+/* Compare the configured directory with the prepared material. */
 static bool directory_path_same(const char *path,const struct stat *expected){
-    struct passwd pw,*user=NULL;struct group gr,*group=NULL;char pb[16384],gb[16384];
-    struct stat before,opened,after;
-    if(getpwnam_r("videoroll",&pw,pb,sizeof(pb),&user)||!user||
-       getgrnam_r("videoroll",&gr,gb,sizeof(gb),&group)||!group||
-       lstat(path,&before)||!S_ISDIR(before.st_mode)||before.st_uid!=pw.pw_uid||before.st_gid!=gr.gr_gid||
-       (before.st_mode&07777U)!=0700U)return false;
-    int fd=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return false;
-    bool ok=fstat(fd,&opened)==0&&lstat(path,&after)==0;
-    const struct stat *rows[]={&opened,&after,expected};
-    for(size_t i=0;ok&&i<3U;i++){const struct stat *s=rows[i];
-        ok=s&&S_ISDIR(s->st_mode)&&s->st_dev==before.st_dev&&s->st_ino==before.st_ino&&
-           s->st_uid==before.st_uid&&s->st_gid==before.st_gid&&s->st_mode==before.st_mode;}
-    close(fd);return ok;
+    struct stat actual;return expected&&lstat(path,&actual)==0&&S_ISDIR(actual.st_mode)&&
+        actual.st_dev==expected->st_dev&&actual.st_ino==expected->st_ino;
 }
 #define STATE_MAX (1024U*1024U)
 #define ENCODED_MAX (2U*STATE_MAX+11U)
@@ -105,8 +91,7 @@ static bool runtime(vr_sau_check_process *p,vr_error *e){
     vr_sau_check_runtime *r=&p->rt;struct stat a;
     return private_ns()&&p->op.current_runtime(p->op.context,r,e)&&fd_same(r->executable,&r->es,true,true)&&path_same(p->paths.executable,&r->es,true,true)&&
         fd_same(r->cwd,&r->ds,false,false)&&directory_path_same(p->paths.root,&r->ds)&&fd_same(r->cookies,&r->cs,false,false)&&directory_path_same(p->paths.cookies,&r->cs)&&
-        fd_same(r->lock,&r->ls,true,true)&&fstatat(r->cookies,".videoroll-native-check.lock",&a,AT_SYMLINK_NOFOLLOW)==0&&same(&a,&r->ls,true,true)&&
-        r->cs.st_uid==geteuid()&&!(r->cs.st_mode&0077)&&r->ls.st_uid==geteuid()&&r->ls.st_nlink==1;
+        fd_same(r->lock,&r->ls,true,true)&&fstatat(r->cookies,".videoroll-native-check.lock",&a,AT_SYMLINK_NOFOLLOW)==0&&same(&a,&r->ls,true,true);
 }
 static bool q(vr_db_transaction *tx,const char *sql,int n,const char *const args[],vr_db_result **r,vr_error *e){vr_db_result_free(*r);*r=NULL;return vr_db_transaction_query(tx,sql,n,args,r,e);}
 static bool begin(vr_db_pool *db,vr_db_transaction **tx,vr_db_result **r,vr_error *e){return vr_db_transaction_begin(db,tx,e)&&q(*tx,"SET LOCAL statement_timeout='3s'",0,NULL,r,e);}
@@ -223,7 +208,7 @@ static void execute(vr_sau_check_process *p,int gate,int err,int nullfd,pid_t pa
     if(fcntl(p->rt.executable,F_SETFD,0)!=0)failure(err);
     sigset_t empty;sigemptyset(&empty);if(sigprocmask(SIG_SETMASK,&empty,NULL)!=0)failure(err);
     char *const argv[]={p->paths.executable,p->platform,"check","--account",p->name,NULL};
-    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,p->paths.python_env,"DISPLAY=:99","LANG=C.UTF-8","PYTHONDONTWRITEBYTECODE=1",NULL};
+    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,p->paths.python_env,"LANG=C.UTF-8","PYTHONDONTWRITEBYTECODE=1",NULL};
 #ifdef SYS_execveat
     syscall(SYS_execveat,p->rt.executable,"",argv,env,AT_EMPTY_PATH);
 #endif

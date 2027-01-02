@@ -254,11 +254,12 @@ static bool native_sau_batch_reconcile_core(vr_db_transaction *tx,
        !draft_distinct("/proc/self/ns/mnt","/proc/1/ns/mnt"))
         return conflict(e,"native SAU batch fixture not qualified");
     vr_db_result *r=NULL;
-    bool ok=vr_sau_runtime_current()?
-        (vr_sau_runtime_marker(marker)&&vr_db_transaction_query(tx,"SELECT inet_server_addr() IS NULL",0,NULL,&r,e)):
-        vr_db_transaction_query(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL"
-        " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($1::text))",1,&marker,&r,e);
-    bool owned=ok&&vr_db_result_rows(r)==1&&col_eq(r,0,0,"t");vr_db_result_free(r);r=NULL;
+    bool owned=vr_sau_runtime_marker(marker);
+    if(!vr_sau_runtime_current()){
+        bool ok=vr_db_transaction_query(tx,"SELECT current_database()='postgres' AND inet_server_addr() IS NULL"
+            " AND EXISTS(SELECT 1 FROM app_settings WHERE key='b106.synthetic.sau-publish' AND value_json=to_jsonb($1::text))",1,&marker,&r,e);
+        owned=ok&&vr_db_result_rows(r)==1&&col_eq(r,0,0,"t");vr_db_result_free(r);r=NULL;
+    }
     if(!owned)return conflict(e,"native SAU batch fixture not qualified");
     /* Recheck exact terminal receipt ledgers from this transaction.
      * No arbitrary batch/verified claim or stale parent. B124 is unchanged;

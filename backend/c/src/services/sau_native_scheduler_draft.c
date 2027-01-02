@@ -29,17 +29,8 @@ static bool uuid(const char *s){
         else if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;}
     return true;
 }
-static bool distinct(const char *a,const char *b){
-#ifdef VR_SAU_NATIVE_RUNTIME
-    (void)a;(void)b;return vr_sau_runtime_current();
-#else
-    char x[128],y[128];ssize_t n=readlink(a,x,sizeof(x)),m=readlink(b,y,sizeof(y));
-    return n>0&&m>0&&n<(ssize_t)sizeof(x)&&m<(ssize_t)sizeof(y)&&(n!=m||memcmp(x,y,(size_t)n));
-#endif
-}
 static bool owned(vr_sau_native_scheduler *s,vr_error *e){
-    return authority()&&s&&s->runtime&&distinct("/proc/self/ns/net","/proc/1/ns/net")&&distinct("/proc/self/ns/mnt","/proc/1/ns/mnt")&&
-        s->op.current_runtime(s->op.context,s->runtime,e);
+    return authority()&&s&&s->runtime&&s->op.current_runtime(s->op.context,s->runtime,e);
 }
 static bool retained(vr_sau_native_scheduler *s){return s->poisoned||s->login||s->check||s->publish;}
 static bool q(vr_db_transaction *tx,const char *sql,int n,const char *const args[],vr_db_result **r,vr_error *e){

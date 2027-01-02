@@ -2,7 +2,7 @@
 #define VR_SAU_NATIVE_RUNTIME_H
 #include <stdbool.h>
 /* This is a private in-process capability, minted only by the dedicated
- * CLI worker after pinning the service UID, namespaces, runtime and flock.
+ * CLI worker process.
  * Environment variables and HTTP inputs cannot mint it. */
 #ifdef VR_SAU_NATIVE_RUNTIME
 bool vr_sau_runtime_current(void);

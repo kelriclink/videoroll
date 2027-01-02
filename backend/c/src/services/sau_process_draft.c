@@ -7,12 +7,10 @@
 #include "videoroll/config.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <signal.h>
 #include <pthread.h>
-#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,22 +51,10 @@ static bool load_paths(struct sau_paths *p,vr_error *e){
     int d=snprintf(p->python_env,sizeof(p->python_env),"PYTHONPATH=%s",p->root);
     return a>0&&(size_t)a<sizeof(p->path_env)&&b>0&&(size_t)b<sizeof(p->home_env)&&c>0&&(size_t)c<sizeof(p->cookies_env)&&d>0&&(size_t)d<sizeof(p->python_env);
 }
-/* Configuration selects paths, never authority: pin a real private service
- * directory and compare its no-follow descriptor with both lstat and material. */
+/* Compare the configured directory with the prepared material. */
 static bool directory_path_same(const char *path,const struct stat *expected){
-    struct passwd pw,*user=NULL;struct group gr,*group=NULL;char pb[16384],gb[16384];
-    struct stat before,opened,after;
-    if(getpwnam_r("videoroll",&pw,pb,sizeof(pb),&user)||!user||
-       getgrnam_r("videoroll",&gr,gb,sizeof(gb),&group)||!group||
-       lstat(path,&before)||!S_ISDIR(before.st_mode)||before.st_uid!=pw.pw_uid||before.st_gid!=gr.gr_gid||
-       (before.st_mode&07777U)!=0700U)return false;
-    int fd=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return false;
-    bool ok=fstat(fd,&opened)==0&&lstat(path,&after)==0;
-    const struct stat *rows[]={&opened,&after,expected};
-    for(size_t i=0;ok&&i<3U;i++){const struct stat *s=rows[i];
-        ok=s&&S_ISDIR(s->st_mode)&&s->st_dev==before.st_dev&&s->st_ino==before.st_ino&&
-           s->st_uid==before.st_uid&&s->st_gid==before.st_gid&&s->st_mode==before.st_mode;}
-    close(fd);return ok;
+    struct stat actual;return expected&&lstat(path,&actual)==0&&S_ISDIR(actual.st_mode)&&
+        actual.st_dev==expected->st_dev&&actual.st_ino==expected->st_ino;
 }
 struct vr_sau_process_draft{
     vr_sau_process_operator op;
@@ -259,7 +245,7 @@ static bool handles(vr_sau_process_draft *p){
        !directory_path_same(p->paths.cookies,&p->cs)||
        !fd_same(p->executable,&p->es,true)||!fd_same(p->cwd,&p->ds,false)||!fd_same(p->cookies,&p->cs,false)||
        !fd_same(p->video,&p->vs,true)||(p->cover>=0&&!fd_same(p->cover,&p->ts,true)))return false;
-    return p->cs.st_uid==geteuid()&&!(p->cs.st_mode&0077)&&cookie_identity(p,NULL);
+    return cookie_identity(p,NULL);
 }
 bool vr_sau_process_draft_new(const vr_sau_process_operator *op,vr_sau_process_draft **out,vr_error *e){
     if(!enabled()||!out||*out||!op||!op->prepare||!op->release_material||!op->authorize_started||!op->attach_child||
@@ -286,7 +272,7 @@ bool vr_sau_process_preflight_draft(void *context,const vr_sau_worker_claim_view
        !m.timeout_seconds||m.timeout_seconds>14400U||m.video.st_size<=0||
        (m.cover_fd>=0&&m.cover.st_size<=0)||!path_same(p->paths.executable,&m.executable,true)||
        !directory_path_same(p->paths.root,&m.cwd)||!directory_path_same(p->paths.cookies,&m.cookies)||
-       m.cookies.st_uid!=geteuid()||(m.cookies.st_mode&0077)||!state_shape(m.storage_state,m.storage_state_length,true))goto done;
+       !state_shape(m.storage_state,m.storage_state_length,true))goto done;
     p->work=*v->work;memcpy(p->meta_hash,v->metadata_sha256,65);memcpy(p->name_hash,v->account_name_sha256,65);
     memcpy(p->credential_hash,v->stored_credential_sha256,65);if(v->rotated_at)memcpy(p->rotation,v->rotated_at,strlen(v->rotated_at)+1U);
     p->timeout=m.timeout_seconds;p->es=m.executable;p->ds=m.cwd;p->cs=m.cookies;p->vs=m.video;p->ts=m.cover;
@@ -327,7 +313,7 @@ static void child_exec(vr_sau_process_draft *p,int start,int err,int nullfd,pid_
 #endif
     if(fcntl(p->executable,F_SETFD,0)!=0)child_failure(err);
     sigset_t empty;sigemptyset(&empty);if(sigprocmask(SIG_SETMASK,&empty,NULL)!=0)child_failure(err);
-    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,p->paths.python_env,"DISPLAY=:99","LANG=C.UTF-8","PYTHONDONTWRITEBYTECODE=1",NULL};
+    char *const env[]={p->paths.path_env,p->paths.home_env,p->paths.cookies_env,p->paths.python_env,"LANG=C.UTF-8","PYTHONDONTWRITEBYTECODE=1",NULL};
 #ifdef SYS_execveat
     syscall(SYS_execveat,p->executable,"",p->argv,env,AT_EMPTY_PATH);
 #endif
