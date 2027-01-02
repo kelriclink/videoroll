@@ -183,7 +183,7 @@ int main(int argc,char **argv){
     int fd=(int)num;vr_config config;vr_error error;char expected[68]={0};
     /* This executable never opens a configured bind. Require no bind knob
      * so a production launcher cannot accidentally select it as a listener. */
-    if(getenv("VIDEOROLL_V2_EGRESS_BIND")||getenv("VIDEOROLL_V2_HTTP_SOCKET")||
+    if(getenv("VIDEOROLL_V2_EGRESS_BIND")||
        getenv("VIDEOROLL_V2_EGRESS_ALLOW_CONTAINER_BIND")||
        !vr_config_load_egress(&config,&error)||
        !vr_auth_internal_service_token(&config,expected,sizeof(expected),&error))return 2;

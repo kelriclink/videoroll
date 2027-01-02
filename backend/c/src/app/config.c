@@ -299,19 +299,6 @@ bool vr_config_socket_path_valid(const char *path) {
     }
 }
 
-static bool select_http_socket(vr_config *config,const char *explicit_bind,
-                               vr_error *error) {
-    const char *path=getenv("VIDEOROLL_V2_HTTP_SOCKET");
-    if(!path)return true;
-    if(explicit_bind || !vr_config_socket_path_valid(path)){
-        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
-            "VIDEOROLL_V2_HTTP_SOCKET requires an absolute safe filesystem .sock path and no explicit role TCP bind");
-        return false;
-    }
-    config->http_socket_path=path;
-    return true;
-}
-
 static bool parse_proxy_uid(const char *text, uint32_t *uid) {
     uint32_t value = 0U;
     if (!text || !*text) return false;
@@ -323,17 +310,6 @@ static bool parse_proxy_uid(const char *text, uint32_t *uid) {
     }
     if (value == 0U || value == UINT32_MAX) return false;
     *uid = value;
-    return true;
-}
-
-static bool select_sau_account_delete_proxy(vr_config *config, vr_error *error) {
-    const char *uid = getenv("VIDEOROLL_C_SAU_DELETE_PROXY_UID");
-    if (!uid) return true;
-    if (!config->http_socket_path || !parse_proxy_uid(uid, &config->sau_account_delete_proxy_uid)) {
-        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
-            "VIDEOROLL_C_SAU_DELETE_PROXY_UID requires an exclusive HTTP filesystem socket and a nonroot proxy UID");
-        return false;
-    }
     return true;
 }
 
@@ -351,8 +327,8 @@ bool vr_config_load_desktop_authorizer(vr_config *config, vr_error *error) {
             "desktop authorizer requires INTERNAL_API_SECRET");
         return false;
     }
-    config->http_socket_path = env_nonempty("VIDEOROLL_C_DESKTOP_AUTH_SOCKET");
-    if (!vr_config_socket_path_valid(config->http_socket_path)) {
+    config->desktop_auth_socket = env_nonempty("VIDEOROLL_C_DESKTOP_AUTH_SOCKET");
+    if (!vr_config_socket_path_valid(config->desktop_auth_socket)) {
         vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
             "VIDEOROLL_C_DESKTOP_AUTH_SOCKET must be an absolute safe filesystem .sock path");
         return false;
@@ -376,8 +352,6 @@ bool vr_config_load_egress(vr_config *config, vr_error *error) {
     config->legacy_internal_secret = env_nonempty("INTERNAL_API_SECRET");
     if (!vr_config_validate_internal_service(config, error)) return false;
     const char *bind = getenv("VIDEOROLL_V2_EGRESS_BIND");
-    if(!select_http_socket(config,bind,error))return false;
-    if(config->http_socket_path){vr_error_clear(error);return true;}
     if (bind == NULL) bind = "127.0.0.1:8020";
     if (!parse_bind(bind, config->bind_host, sizeof(config->bind_host), &config->bind_port)) {
         vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
@@ -440,8 +414,6 @@ bool vr_config_load_sau_readonly(vr_config *config,vr_error *error) {
     config->sau_login_browser_url=getenv("SOCIAL_LOGIN_BROWSER_URL");
     config->sau_login_cancel_allowed=native_login||env_exact_true("VIDEOROLL_C_SAU_LOGIN_CANCEL");
     const char *bind=getenv("VIDEOROLL_V2_SAU_BIND");
-    if(!select_http_socket(config,bind,error)||!select_sau_account_delete_proxy(config,error))return false;
-    if(config->http_socket_path){vr_error_clear(error);return true;}
     if(!bind)bind="127.0.0.1:18087";
     if(!parse_bind(bind,config->bind_host,sizeof(config->bind_host),&config->bind_port)){
         vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"VIDEOROLL_V2_SAU_BIND must be an IPv4 or bracketed IPv6 socket address");
@@ -518,16 +490,13 @@ bool vr_config_load(vr_config *config, vr_error *error) {
     }
 
     bind = getenv("VIDEOROLL_V2_BIND");
-    if(!select_http_socket(config,bind,error)||!select_sau_account_delete_proxy(config,error))return false;
-    if(!config->http_socket_path){
-        if (bind == NULL) {
-            bind = "127.0.0.1:18080";
-        }
-        if (!parse_bind(bind, config->bind_host, sizeof(config->bind_host), &config->bind_port)) {
-            vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
-                         "VIDEOROLL_V2_BIND must be an IPv4 or bracketed IPv6 socket address");
-            return false;
-        }
+    if (bind == NULL) {
+        bind = "127.0.0.1:18080";
+    }
+    if (!parse_bind(bind, config->bind_host, sizeof(config->bind_host), &config->bind_port)) {
+        vr_error_set(error, VR_ERROR_INVALID_CONFIGURATION,
+                     "VIDEOROLL_V2_BIND must be an IPv4 or bracketed IPv6 socket address");
+        return false;
     }
 
     config->legacy_internal_secret = env_nonempty("INTERNAL_API_SECRET");
@@ -557,12 +526,6 @@ bool vr_config_load(vr_config *config, vr_error *error) {
     config->legacy_orchestrator_url = env_nonempty("VIDEOROLL_V2_LEGACY_ORCHESTRATOR_URL");
     config->legacy_publish_allowed = env_exact_true("VIDEOROLL_V2_ENABLE_LEGACY_PUBLISH");
     config->social_publisher_url = env_nonempty_trimmed("VIDEOROLL_V2_SOCIAL_PUBLISHER_URL");
-    config->sau_delete_upstream_socket = getenv("VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET");
-    if(config->sau_delete_upstream_socket&&!vr_config_socket_path_valid(config->sau_delete_upstream_socket)){
-        vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,
-            "VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET requires an absolute safe filesystem .sock path");
-        return false;
-    }
     config->social_publish_allowed = env_exact_true("VIDEOROLL_V2_ENABLE_SAU_PUBLISH");
     config->social_storage_root = getenv("VIDEOROLL_V2_SAU_STORAGE_ROOT");
     config->native_bilibili_allowed = env_exact_true("VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI");
@@ -617,7 +580,6 @@ bool vr_config_load(vr_config *config, vr_error *error) {
 }
 
 bool vr_config_validate_service_bind(const vr_config *config,vr_error *error) {
-    if (config->http_socket_path) return true;
     if (!getenv("VIDEOROLL_V2_BIND")) {
         vr_error_set(error,VR_ERROR_INVALID_CONFIGURATION,"standalone service requires explicit VIDEOROLL_V2_BIND");
         return false;

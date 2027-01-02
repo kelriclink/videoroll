@@ -171,7 +171,7 @@ static bool desktop_proxy_peer(struct lws *wsi, const vr_config *config) {
     socklen_t address_length = sizeof(local);
     struct ucred peer = {0};
     socklen_t peer_length = sizeof(peer);
-    return config->http_socket_path && fd >= 0 &&
+    return config->desktop_auth_socket && fd >= 0 &&
         getsockname(fd, (struct sockaddr *)&local, &address_length) == 0 &&
         local.sun_family == AF_UNIX &&
         getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_length) == 0 &&

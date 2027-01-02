@@ -75,56 +75,6 @@ static bool exact_detail(vr_json_document *doc,const char *expected){
     return vr_json_root_is_object(doc)&&vr_json_object_key_count(doc,"detail")==1U&&
         vr_json_object_string(doc,"detail",&v,&n)&&n==strlen(expected)&&!memcmp(v,expected,n);
 }
-unsigned int vr_sau_delete_proxy_call(const vr_config *cfg,const char *id,int64_t deadline,
-        const atomic_bool *cancel,const char **json){
-    if(!json)return 500U;
-    *json="{\"detail\":\"upstream temporarily unavailable\"}";
-    unsigned int result=502U;
-    call c={.deadline=deadline,.cancel=cancel};char credential[96]={0},url[128];
-    CURL *easy=NULL;struct curl_slist *headers=NULL;vr_json_document *doc=NULL;vr_error error={0};
-    if(!active(&c)||!vr_sau_delete_proxy_origin(cfg,&c.port)||!uuid(id)||
-       !header(cfg->legacy_internal_secret,credential)||!vr_curl_runtime_init(&error))goto done;
-    int k=snprintf(url,sizeof(url),"http://127.0.0.1:%u/accounts/%s",(unsigned)c.port,id);
-    int64_t now=now_ms();if(k<0||(size_t)k>=sizeof(url)||now<0||now>=deadline)goto done;
-    int64_t budget=deadline-now;long timeout=budget>30000LL?30000L:(long)budget;
-    if(!(c.body=malloc(BODY_MAX))||!(easy=curl_easy_init())||!(headers=curl_slist_append(NULL,credential)))goto done;
-    struct curl_slist *next=curl_slist_append(headers,"Content-Length: 0");if(!next)goto done;headers=next;
-#define OPT(key,val) if(curl_easy_setopt(easy,key,val)!=CURLE_OK)goto done
-    OPT(CURLOPT_URL,url);OPT(CURLOPT_HTTPHEADER,headers);OPT(CURLOPT_CUSTOMREQUEST,"DELETE");
-    OPT(CURLOPT_PROTOCOLS_STR,"http");OPT(CURLOPT_REDIR_PROTOCOLS_STR,"http");
-    OPT(CURLOPT_FOLLOWLOCATION,0L);OPT(CURLOPT_PROXY,"");OPT(CURLOPT_NOPROXY,"*");
-    OPT(CURLOPT_HTTP_VERSION,CURL_HTTP_VERSION_1_1);OPT(CURLOPT_FRESH_CONNECT,1L);OPT(CURLOPT_FORBID_REUSE,1L);
-    OPT(CURLOPT_NOSIGNAL,1L);OPT(CURLOPT_TIMEOUT_MS,timeout);OPT(CURLOPT_CONNECTTIMEOUT_MS,timeout);
-    OPT(CURLOPT_OPENSOCKETFUNCTION,dial);OPT(CURLOPT_OPENSOCKETDATA,&c);
-    OPT(CURLOPT_WRITEFUNCTION,collect);OPT(CURLOPT_WRITEDATA,&c);
-    OPT(CURLOPT_NOPROGRESS,0L);OPT(CURLOPT_XFERINFOFUNCTION,progress);OPT(CURLOPT_XFERINFODATA,&c);
-#undef OPT
-    long status=0;
-    if(!active(&c)||curl_easy_perform(easy)!=CURLE_OK||!active(&c)||
-       curl_easy_getinfo(easy,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK||
-       !vr_json_parse(c.body,c.n,BODY_MAX,&doc,&error))goto done;
-    if(status==200L){
-        bool ok=false;
-        if(vr_json_root_is_object(doc)&&vr_json_value_size(doc,vr_json_root_value(doc))==1U&&
-           vr_json_object_bool(doc,"ok",&ok)&&ok){
-            *json="{\"ok\":true}";result=200U;
-        }
-    }else if(status==401L||status==403L){*json="{\"detail\":\"not authorized\"}";result=401U;}
-    else if(status==404L&&exact_detail(doc,"resource not found: social account not found")){
-        *json="{\"detail\":\"resource not found: resource not found: social account not found\"}";result=404U;
-    }else if(status==409L&&exact_detail(doc,"conflict: account is busy; wait for browser login")){
-        *json="{\"detail\":\"conflict: conflict: account is busy; wait for browser login\"}";result=409U;
-    }else if(status==409L&&exact_detail(doc,"conflict: account is busy; wait for the current check or publish job")){
-        *json="{\"detail\":\"conflict: conflict: account is busy; wait for the current check or publish job\"}";result=409U;
-    }
-done:
-    vr_json_document_free(doc);if(c.body){vr_crypto_clear(c.body,c.n);free(c.body);}
-    if(easy)curl_easy_cleanup(easy);
-    if(headers&&headers->data)vr_crypto_clear(headers->data,strlen(headers->data));
-    curl_slist_free_all(headers);vr_crypto_clear(credential,sizeof(credential));
-    return result;
-}
-
 #ifdef VR_PRIVATE_SAU_IMPORT_PROXY
 typedef struct {const char *p;size_t n,offset;const call *request;} upload;
 static size_t upload_read(char *buffer,size_t size,size_t n,void *opaque){

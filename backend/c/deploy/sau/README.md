@@ -1,4 +1,4 @@
-# C SAU native executor and trusted DELETE ingress
+# C SAU native executor and account deletion
 
 This documents the C SAU deployment and its explicit native opt-ins, **not** a
 claim of real-account/platform qualification. The C HTTP role implements
@@ -26,8 +26,8 @@ with `--network=none` and a private Unix socket, loads the existing test schema,
 and removes only that exact container. It uses synthetic empty storage_state,
 an exact-argument fake SAU check CLI and separate numeric child UIDs. It tests
 real C API -> real C SAU HTTP/DB paths, concurrent import deduplication, check
-settlement/cleanup, login/cancel, publication admission/replay, and the trusted
-Unix DELETE chain with hostile proofs/UIDs/body/query/path aliases rejected.
+settlement/cleanup, login/cancel, publication admission/replay, and authenticated
+account-deletion routes over TCP.
 It does not execute a real browser login or post to a platform.
 
 The separate executor E2E requires root, Docker, `strace`, `unshare`, mount,
@@ -49,8 +49,8 @@ The standard backend build enables `VR_WITH_SAU_CHECK_PROXY` and
 
 All services need their existing `DATABASE_URL`, `INTERNAL_API_SECRET` and safe
 storage/runtime settings. The API additionally requires the existing
-`VIDEOROLL_V2_INTERNAL_TOKEN`. Use service-specific env files; in particular do
-not give the ingress worker database credentials or the API internal secret.
+`VIDEOROLL_V2_INTERNAL_TOKEN`. Use service-specific env files and keep those
+credentials out of client-facing proxy configuration.
 
 On the API:
 
@@ -60,9 +60,7 @@ VIDEOROLL_C_SAU_LOGIN_PROXY=true
 VIDEOROLL_V2_SOCIAL_PUBLISHER_URL=http://127.0.0.1:18087
 ```
 
-On the C `service social-publisher` admission role (invoke the binary directly;
-the older `start.py` API/checker pair is a reduced external-checker-only profile
-and does not forward these full native admission settings):
+On the C `service social-publisher` admission role (invoke the binary directly):
 
 ```ini
 VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK=true
@@ -73,16 +71,16 @@ VIDEOROLL_C_SAU_LOGIN_CANCEL=true
 VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX=false
 ```
 
-Native execution is handled by `videoroll-c-sau-native.service`; the older
-`start.py` / `videoroll-sau@.service` API/checker pair is a legacy external-checker profile.
+Native execution is handled by `videoroll-c-sau-native.service`; the old
+checker roles have been removed.
 
 Native LOGIN also enables the safe local cancel transition automatically.
 `VIDEOROLL_C_SAU_LOGIN_CANCEL=true` remains useful for an admission role whose
 login is handled by another owner. Native LOGIN/PUBLISH require native CHECK.
 For each operation, do not simultaneously set its
 `VIDEOROLL_C_SAU_EXTERNAL_CHECKER/LOGIN/PUBLISHER` alias and native flag.
-Mutation listeners must be loopback or exclusive filesystem sockets; allowing
-container binds does not override that restriction.
+Mutation listeners must be loopback; allowing container binds does not override
+that restriction.
 
 ## Native worker production prerequisites
 
@@ -97,7 +95,7 @@ Headless mode is selected by `/opt/social-auto-upload-rust/conf.py` (`LOCAL_CHRO
 Use the existing reachable PostgreSQL `DATABASE_URL` (TCP is supported) and configured storage root/media access.
 Optional timeouts: `SAU_ACCOUNT_LOGIN_TIMEOUT_SECONDS`, `SAU_ACCOUNT_CHECK_TIMEOUT_SECONDS`, `SAU_PUBLISH_TIMEOUT_SECONDS`.
 Legacy `SOCIAL_LOGIN_TIMEOUT_SECONDS` / `SAU_UPLOAD_TIMEOUT_SECONDS` take priority.
-With native LOGIN/PUBLISH enabled, `sau-check-worker` / `sau-check-tick` delegate to this actor; do not add a checker.
+The old checker and its roles have been removed; the native worker is the only SAU execution role.
 The cookie-directory `.videoroll-native-check.lock` flock refuses a second worker; HTTP admission alone does not execute work.
 On retained/poisoned or unknown execution evidence, stop and reconcile exact leases, cookies and receipts; never replay unknown work.
 Import and qualify real credentials per deployment; native scope is Douyin/Xiaohongshu/Kuaishou, not Bilibili.
@@ -109,51 +107,19 @@ Never put those credentials in test scripts, command lines or logs. Return
 non-501 validation/conflict/missing-account responses until prerequisites are
 present; never synthesize a successful platform receipt or retry unknown work.
 
-## Trusted Unix DELETE chain
+## Account deletion
 
-The existing strict ingress contract remains mandatory. Ordinary TCP requests,
-including ones with forged proof headers, cannot delete accounts. A trusted
-first HTTP hop must validate the **raw** method/target/framing, strip all
-client-supplied `x-videoroll-original-*` fields, then provide exactly one
-`x-videoroll-original-method: DELETE` and one
-`x-videoroll-original-target: <exact canonical target>` to the API Unix socket.
-Targets must use lowercase hyphenated UUIDs, no percent encodings, query or
-fragment. DELETE must have no body/Transfer-Encoding/Expect/Upgrade and either
-no Content-Length or exactly one `Content-Length: 0`. Preserve existing API
-authentication, authorization and route permissions at both hops.
+Account deletion uses the ordinary API route and its existing authentication,
+authorization and route permissions. The API forwards DELETE to the configured
+`VIDEOROLL_V2_SOCIAL_PUBLISHER_URL`; the SAU role retains its existing internal
+service authentication. The unused Unix-socket / three-UID DELETE trust chain,
+its proof headers and its dedicated configuration have been removed.
 
-Use three distinct nonroot UIDs: ingress, API and SAU. On the API role:
+API and SAU listeners use TCP; production uses loopback. Generic HTTP Unix-socket
+listening is no longer supported. The separate desktop authorizer still supports
+its dedicated `VIDEOROLL_C_DESKTOP_AUTH_SOCKET` listener and proxy-UID validation;
+it is not part of account deletion.
 
-```ini
-VIDEOROLL_V2_HTTP_SOCKET=/run/videoroll-api/http.sock
-VIDEOROLL_C_SAU_DELETE_PROXY_UID=<ingress worker numeric UID>
-VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET=/run/videoroll-sau/http.sock
-```
-
-On the SAU role:
-
-```ini
-VIDEOROLL_V2_HTTP_SOCKET=/run/videoroll-sau/http.sock
-VIDEOROLL_C_SAU_DELETE_PROXY_UID=<API numeric UID>
-```
-
-Remove the corresponding explicit `VIDEOROLL_V2_BIND` / `VIDEOROLL_V2_SAU_BIND`
-when selecting a filesystem socket. Each socket requires its own empty
-mode0750 parent owned by the service UID/GID (no symlink, unsafe ancestor or
-inherited ACL). The service publishes mode0660. Give the ingress UID the API
-socket group, and the API UID the SAU socket group, not directory write access.
-Do not reuse a socket parent as a log/runtime directory. The process checks
-Linux `SO_PEERCRED`; even root connecting as the wrong peer UID is refused.
-
-The API regenerates proof for its constructed `/accounts/<uuid>` next-hop
-DELETE and connects directly via `VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET`.
-It does not copy client proofs, retry, follow redirects or fall back to TCP.
-The upstream SAU process independently checks API peer UID and its HMAC token.
-Other resources continue to use `VIDEOROLL_V2_SOCIAL_PUBLISHER_URL`; if SAU is
-Unix-only, an operator-owned local ingress to that same socket must provide the
-configured loopback origin for non-DELETE resources. Keep that ingress local
-and subject to the same service authentication; do not expose SAU externally.
-
-Deployment must provision this ingress/group/socket configuration explicitly.
-The regression supplies the trusted first hop with an isolated Unix client
-running under the configured UID; it does not modify live ingress/services.
+Removing the dormant DELETE gate restores account deletion over authenticated
+TCP requests that previously received 501. Keep API/SAU authentication enabled
+and mutation listeners on loopback; no extra ingress UID or socket setup is needed.

@@ -303,12 +303,9 @@ static unsigned int social_request(const vr_config *config, const char *platform
     if (platform != NULL && strcmp(platform, "douyin") && strcmp(platform, "xiaohongshu") &&
         strcmp(platform, "kuaishou"))
         return error_response(400U, "invalid input: ", "unsupported SAU platform", body);
-    const char *unix_socket=kind==SAU_ACCOUNT_DELETE?config->sau_delete_upstream_socket:NULL;
-    if ((config->social_publisher_url == NULL&&!unix_socket) || !vr_curl_runtime_init(&error))
+    if (config->social_publisher_url == NULL || !vr_curl_runtime_init(&error))
         return error_response(502U, "", "upstream temporarily unavailable", body);
-    if(unix_socket&&!vr_config_socket_path_valid(unix_socket))
-        return error_response(502U,"","upstream temporarily unavailable",body);
-    unsigned int result = sau_url(unix_socket?"http://localhost":config->social_publisher_url,
+    unsigned int result = sau_url(config->social_publisher_url,
                                   platform, resource_id, kind, &url, body);
     if (result != 200U) return result;
     result = 502U;
@@ -332,26 +329,9 @@ static unsigned int social_request(const vr_config *config, const char *platform
         curl_easy_setopt(client, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK ||
         /* Service origin directly, never send the HMAC to a proxy. */
         curl_easy_setopt(client, CURLOPT_PROXY, "") != CURLE_OK) goto done;
-    /* The API already qualified the raw DELETE at its trusted Unix ingress.
-     * Attest the newly constructed canonical next-hop request, never forward
-     * client-provided proof headers. The SAU listener separately verifies our
-     * kernel peer UID. A failed Unix connection must not fall back to TCP. */
-    if(unix_socket){
-        char proof[128];
-        int n=snprintf(proof,sizeof(proof),"x-videoroll-original-target: /accounts/%s",resource_id);
-        if(n<0||(size_t)n>=sizeof(proof)||
-           curl_easy_setopt(client,CURLOPT_UNIX_SOCKET_PATH,unix_socket)!=CURLE_OK)goto done;
-        struct curl_slist *next=curl_slist_append(headers,"x-videoroll-original-method: DELETE");
-        if(!next)goto done;
-        headers=next;next=curl_slist_append(headers,proof);
-        if(!next)goto done;
-        headers=next;
-        if(curl_easy_setopt(client,CURLOPT_HTTPHEADER,headers)!=CURLE_OK||
-           curl_easy_setopt(client,CURLOPT_HTTP_VERSION,(long)CURL_HTTP_VERSION_1_1)!=CURLE_OK)goto done;
-    }
     /* For the account-write resources only, pin localhost to loopback
      * and verify the actual dial address/port before creating a socket. */
-    if (!unix_socket&&(kind==SAU_ACCOUNT_DELETE||kind==SAU_ACCOUNT_IMPORT||kind==SAU_ACCOUNT_CHECK||json_post)) {
+    if (kind==SAU_ACCOUNT_DELETE||kind==SAU_ACCOUNT_IMPORT||kind==SAU_ACCOUNT_CHECK||json_post) {
         char *scheme=NULL,*host=NULL,*port=NULL;
         bool safe=curl_url_get(url,CURLUPART_SCHEME,&scheme,0U)==CURLUE_OK;
         if(safe && !strcasecmp(scheme,"http")) {
