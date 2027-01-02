@@ -3,8 +3,9 @@
 
 Root/unshare/mount, Docker PG18, videoroll UID/GID, Xvfb, Chromium and the
 installed /opt/social-auto-upload-rust runtime required. No real accounts or
-production DB. Worker has private mount/network namespaces and every platform
-response is fulfilled locally. Actual SAU CLI parser/commands run unchanged.
+production DB. Browser fixtures have private mount/network namespaces; host
+namespace workers are also accepted. Every platform response is fulfilled
+locally. Actual SAU CLI parser/commands run unchanged.
 """
 import argparse
 from contextlib import ExitStack
@@ -31,6 +32,7 @@ SAU = Path("/opt/social-auto-upload-rust/.venv/bin/sau")
 MOCK_BROWSER = r'''
 import json, os, sys, time
 from pathlib import Path
+os.environ["DISPLAY"] = ":99"  # Headed fixture only; native child env has no DISPLAY.
 sys.path.insert(0, "/opt/social-auto-upload-rust")
 import sau_cli
 _dispatch=sau_cli.dispatch
@@ -101,7 +103,8 @@ while [ ! -S /tmp/.X11-unix/X99 ]; do
   sleep .02
 done
 set +e
-strace -ff -qq -s 256 -e trace=connect,execve,execveat -o "$VR_FIXTURE_RUNTIME/trace" \
+setpriv --reuid "$VR_FIXTURE_UID" --regid "$VR_FIXTURE_GID" --clear-groups \
+  strace -ff -qq -s 256 -e trace=connect,execve,execveat -o "$VR_FIXTURE_RUNTIME/trace" \
   "$VR_FIXTURE_BINARY" "$VR_FIXTURE_ROLE"
 rc=$?
 exit "$rc"
@@ -147,11 +150,12 @@ def test(binary, root, runtime, db, stack):
     mock.write_text("try:\n    exec("+repr(MOCK_BROWSER)+")\nexcept BaseException:\n    import traceback,os\n    from pathlib import Path\n    Path(os.environ['HOME'],'diagnostic.log').write_text(traceback.format_exc())\n    raise\n")
     os.chown(mock, uid, gid)
 
-    worker(binary, runtime, native, uid, gid, namespace=False, expected=2)
     runtime.chmod(0o755)
-    worker(binary, runtime, native, uid, gid, expected=2)
-    runtime.chmod(0o700)
+    cookies.chmod(0o755)
+    worker(binary, runtime, native, uid, gid, namespace=False)
+    worker(binary, runtime, native, uid, gid)
     assert not events(runtime)
+    print("PASS STARTUP: host namespaces and 0755 runtime/cookies accepted; empty queue starts no SAU child", flush=True)
 
     login = call(native.port, "/login-sessions/xiaohongshu", "POST", native=True,
                  body=b'{"account_name":"synthetic-native"}')
@@ -171,10 +175,10 @@ def test(binary, root, runtime, db, stack):
 
     checked = call(native.port, f"/accounts/{aid}/check", "POST", native=True)
     assert checked[0] == 200, checked
-    worker(binary, runtime, native, uid, gid)
+    worker(binary, runtime, native, uid, gid, namespace=False)
     assert db.sql(f"SELECT check_state FROM accounts WHERE id='{aid}'") == "valid"
     assert len(events(runtime, "check")) == 1
-    print("PASS CHECK: shared native actor validates synthetic saved credentials", flush=True)
+    print("PASS CHECK: host-namespace shared native actor validates synthetic saved credentials with 0755 directories", flush=True)
 
     task = str(uuid4())
     key = f"v2/render/{task}/fixture.mp4"
@@ -236,18 +240,20 @@ def test(binary, root, runtime, db, stack):
     print("PASS CHECK RECOVERY: shared legacy role settles expired c-sau-check/rust-sau-check owners without browser replay", flush=True)
 
     lock = (cookies / ".videoroll-native-check.lock").open("r+")
+    before_children = len(events(runtime, "sau-start"))
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         worker(binary, runtime, native, uid, gid, expected=2)
     finally:
         lock.close()
-    print("PASS SECURITY: wrong namespace, 0755 directory and second actor denied before execution; no synthetic DB marker; cookie/lease evidence exact", flush=True)
+    assert len(events(runtime, "sau-start")) == before_children
+    print("PASS SINGLE ACTOR: second actor denied by flock before execution; no synthetic DB marker; cookie/lease evidence exact", flush=True)
     traces = "\n".join(p.read_text() for p in runtime.glob("trace.*"))
     assert "execveat(" in traces and str(SAU) in traces
     assert "/usr/bin/chromium" in traces
     # Chromium may attempt background networking, but private net has no egress.
     # Every synthetic platform navigation is fulfilled locally by Playwright.
-    print("PASS PROCESS EVIDENCE: execveat installed SAU + real Chromium observed; worker isolated in no-egress network namespace", flush=True)
+    print("PASS PROCESS EVIDENCE: execveat installed SAU + real Chromium observed; browser fixtures isolated in no-egress network namespace", flush=True)
 
 
 def main():

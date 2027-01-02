@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run offline path/config/security tests for all three dormant SAU operators.
+"""Run offline path/config/identity tests for all three dormant SAU operators.
 
 Usage: python3 backend/c/tests/sau_process_paths.py
 Requires a C compiler, ICU development headers, and the videoroll account/group.
-Run as root or videoroll to exercise real directory ownership without mocking NSS.
+Run as root or videoroll to verify relaxed directory ownership without mocking NSS.
 As root, also executes each compiled fixture after dropping to videoroll:videoroll.
 No database, service, network, browser, namespace privilege or real SAU is used.
 """

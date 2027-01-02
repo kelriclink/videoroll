@@ -37,15 +37,16 @@ static void directory_contract(const char *path){
     struct stat st,wrong;assert(!lstat(path,&st));
     assert(directory_path_same(path,&st));
     wrong=st;wrong.st_ino++;assert(!directory_path_same(path,&wrong));
-    wrong=st;wrong.st_gid++;assert(!directory_path_same(path,&wrong));
+    wrong=st;wrong.st_dev++;assert(!directory_path_same(path,&wrong));
+    wrong=st;wrong.st_gid++;wrong.st_uid++;assert(directory_path_same(path,&wrong));
     assert(!directory_path_same(path,NULL));
-    assert(!chmod(path,0755));assert(!directory_path_same(path,&st));
-    assert(!chmod(path,0600));assert(!directory_path_same(path,&st));
-    assert(!chmod(path,01700));assert(!directory_path_same(path,&st));
+    assert(!chmod(path,0755));assert(directory_path_same(path,&st));
+    assert(!chmod(path,0600));assert(directory_path_same(path,&st));
+    assert(!chmod(path,01700));assert(directory_path_same(path,&st));
     assert(!chmod(path,0700));assert(directory_path_same(path,&st));
     if(geteuid()==0){
-        assert(!chown(path,0,st.st_gid));assert(!directory_path_same(path,&st));
-        assert(!chown(path,st.st_uid,0));assert(!directory_path_same(path,&st));
+        assert(!chown(path,0,st.st_gid));assert(directory_path_same(path,&st));
+        assert(!chown(path,st.st_uid,0));assert(directory_path_same(path,&st));
         assert(!chown(path,st.st_uid,st.st_gid));assert(directory_path_same(path,&st));
     }
     char link[PATH_MAX];assert(snprintf(link,sizeof(link),"%s-link",path)>0);
@@ -69,7 +70,7 @@ static void launch_fixture(const struct sau_paths *paths,const char *output){
 #elif defined(SAU_LOGIN)
     vr_sau_login_process process={0};process.paths=*paths;process.rt.executable_fd=executable;process.rt.cwd_fd=cwd;
     strcpy(process.platform,"douyin");strcpy(process.name,"fixture");
-    process.display_env="DISPLAY=:fixture";process.headless_env="DOUYIN_COOKIE_AUTH_HEADLESS=true";
+    process.headless_env="DOUYIN_COOKIE_AUTH_HEADLESS=true";
 #else
     vr_sau_check_process process={0};process.paths=*paths;process.rt.executable=executable;process.rt.cwd=cwd;
     strcpy(process.platform,"douyin");strcpy(process.name,"fixture");
@@ -124,6 +125,6 @@ int main(int argc,char **argv){
     /* The parked child's argv and clean environment use the validated snapshot,
      * not mutable getenv strings, even when cookies live outside the runtime. */
     launch_fixture(&paths,argv[4]);
-    puts("PASS defaults/empty/overrides/derived/snapshot/real-child-env/ownership/mode/symlink/inode/long/relative");
+    puts("PASS defaults/empty/overrides/derived/snapshot/real-child-env/relaxed-owner-mode/symlink/device-inode/long/relative");
     return 0;
 }
