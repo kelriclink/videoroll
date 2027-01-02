@@ -213,14 +213,13 @@ def test(binary, root, runtime, db, stack):
                   f"JOIN operation_inbox i USING(operation_key) JOIN outbox_events o USING(operation_key) WHERE j.id='{job}'") == "t"
     assert len(events(runtime, "publish")) == before+1
     worker(binary, runtime, native, uid, gid)
-    worker(binary, runtime, native, uid, gid, role="sau-check-tick")
     assert len(events(runtime, "publish")) == before+1
     assert db.sql(f"SELECT count(*) FROM publish_jobs WHERE task_id='{task}'") == "1"
     assert not (cookies / "xiaohongshu_synthetic-native.json").exists()
     assert db.sql("SELECT count(*) FROM app_settings WHERE key='b106.synthetic.sau-publish'") == "0"
     print("PASS PUBLISH: HTTP admission/replay -> one inbox/outbox/job -> owned media SHA256 -> real SAU upload-video -> Chromium mock response -> submitted:0:false + completed:1; repeated ticks never replay", flush=True)
 
-    # Switching the legacy checker role to the shared actor must settle both
+    # The shared native actor must settle both
     # historical owner labels without replaying a stale check/browser process.
     stale = []
     for owner in ("c-sau-check", "rust-sau-check"):
@@ -232,12 +231,12 @@ def test(binary, root, runtime, db, stack):
                f"VALUES('{operation}','stale:{operation}','rust-sau-check','processing',"
                f"'{{\"account_id\":\"{account}\"}}','{owner}',now()-interval '1 second')")
     before_children = len(events(runtime, "sau-start"))
-    worker(binary, runtime, native, uid, gid, role="sau-check-tick")
+    worker(binary, runtime, native, uid, gid)
     for account, operation in stale:
         assert db.sql(f"SELECT status||':'||(result_json->>'status') FROM operation_inbox WHERE id='{operation}'") == "completed:error"
         assert db.sql(f"SELECT check_state FROM accounts WHERE id='{account}'") == "error"
     assert len(events(runtime, "sau-start")) == before_children
-    print("PASS CHECK RECOVERY: shared legacy role settles expired c-sau-check/rust-sau-check owners without browser replay", flush=True)
+    print("PASS CHECK RECOVERY: native actor settles expired c-sau-check/rust-sau-check owners without browser replay", flush=True)
 
     lock = (cookies / ".videoroll-native-check.lock").open("r+")
     before_children = len(events(runtime, "sau-start"))

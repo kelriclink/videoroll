@@ -38,7 +38,6 @@ option(VR_WITH_H1_BROWSER_READ_DRAFT "Build dormant noninstallable raw H1 read a
 # recommendation additionally needs independently provisioned pins/endpoints.
 option(VR_WITH_PRIVATE_SAU_DISABLE_H1 "Build noninstallable standalone raw SAU account DELETE" OFF)
 option(VR_WITH_PRIVATE_SAU_IMPORT_PROXY "Build noninstalled private orchestrator raw SAU multipart proxy" OFF)
-option(VR_WITH_PRIVATE_SAU_DELETE_PROXY "Build noninstalled private orchestrator raw SAU DELETE proxy" OFF)
 option(VR_WITH_PRIVATE_WHISPER_DELETE_H1 "Build noninstallable managed Whisper model DELETE" OFF)
 option(VR_WITH_H1_OWNED_RECOMMEND_DRAFT "Build noninstallable first-hop recommendation admission source" OFF)
 option(VR_WITH_H1_RECOMMEND_FIXED_CORE_DRAFT "Build independently provisioned private fixed-pin recommendation core" OFF)
@@ -70,7 +69,7 @@ option(VR_WITH_WHISPER_ZIP_FIXTURE_TEST "Build private synthetic-only Whisper ZI
 option(VR_WITH_CATALOG_PAYLOAD_FIXTURE_TEST "Build standalone synthetic-only catalog payload receipt test" OFF)
 option(VR_WITH_TRANSLATION_RECEIPT_FIXTURE_TEST "Build standalone synthetic translation receipt fixture" OFF)
 
-if((VR_WITH_PRIVATE_SAU_DISABLE_H1 OR VR_WITH_PRIVATE_SAU_DELETE_PROXY) AND NOT VR_WITH_BACKEND_LIBRARIES)
+if(VR_WITH_PRIVATE_SAU_DISABLE_H1 AND NOT VR_WITH_BACKEND_LIBRARIES)
     message(FATAL_ERROR "Private SAU DELETE requires backend libraries")
 endif()
 if(VR_WITH_PRIVATE_WHISPER_DELETE_H1 AND NOT VR_WITH_BACKEND_LIBRARIES)
@@ -1384,23 +1383,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_agent_verification_test PRIVATE vr_services)
     target_compile_options(vr_agent_verification_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    if(VR_WITH_PRIVATE_SAU_DELETE_PROXY)
-        if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-            message(FATAL_ERROR "Private SAU DELETE proxy requires Linux accepted-socket semantics")
-        endif()
-        set(VR_SAU_DELETE_PROXY_LLHTTP_VERSION "" CACHE STRING "Exact reviewed llhttp version for private orchestrator SAU DELETE")
-        if(NOT VR_SAU_DELETE_PROXY_LLHTTP_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
-            message(FATAL_ERROR "Select exact reviewed VR_SAU_DELETE_PROXY_LLHTTP_VERSION")
-        endif()
-        pkg_check_modules(SAU_DELETE_PROXY_LLHTTP REQUIRED IMPORTED_TARGET "libllhttp=${VR_SAU_DELETE_PROXY_LLHTTP_VERSION}")
-        add_executable(vr_sau_delete_proxy_private EXCLUDE_FROM_ALL
-            src/services/sau_account_disable_h1.c src/services/sau_delete_proxy_transport.c
-            src/services/sau_delete_proxy_main.c src/infra/net/curl_runtime.c)
-        target_compile_definitions(vr_sau_delete_proxy_private PRIVATE VR_PRIVATE_SAU_DELETE_PROXY=1)
-        target_link_libraries(vr_sau_delete_proxy_private PRIVATE vr_app vr_crypto vr_json
-            vr_external_deps PkgConfig::SAU_DELETE_PROXY_LLHTTP Threads::Threads)
-        target_compile_options(vr_sau_delete_proxy_private PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-    endif()
     if(VR_WITH_PRIVATE_SAU_DISABLE_H1)
         set(VR_SAU_DISABLE_LLHTTP_VERSION "" CACHE STRING "Exact reviewed libllhttp version for private SAU DELETE")
         if(NOT VR_SAU_DISABLE_LLHTTP_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")

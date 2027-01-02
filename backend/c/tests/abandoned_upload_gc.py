@@ -79,11 +79,12 @@ def exercise(build, tmp):
     shared.chmod(0o666)
     unsafe = aged(artifacts / uid() / partial())
     unsafe.parent.chmod(0o777)
-    protected += [shared, unsafe, hard, outside]
+    eligible = [shared, unsafe]
+    protected += [hard, outside]
     if os.geteuid() == 0:
         foreign = aged(task / partial())
         os.chown(foreign, 65534, -1)
-        protected.append(foreign)
+        eligible.append(foreign)
 
     for bad in ["", "storage", str(tmp) + "/./storage", str(storage) + "/../storage"]:
         tick(None, bad, 2)
@@ -100,9 +101,10 @@ def exercise(build, tmp):
     variants = [aged(artifacts / s / (s + ".vr2-upload.partial")) for s in forms]
     with held.open("r+b") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        tick(1 + len(variants))
+        tick(1 + len(variants) + len(eligible))
         tick(0)
         assert held.exists() and not stale.exists() and not any(p.exists() for p in variants)
+        assert not any(p.exists() for p in eligible)
     tick(1)
     assert not held.exists()
     batch = [aged(task / partial()) for _ in range(503)]

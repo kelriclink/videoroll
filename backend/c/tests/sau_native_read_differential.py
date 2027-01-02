@@ -411,9 +411,15 @@ def main():
                         assert call(base,"/accounts/douyin","POST",dict(AUTH,**{"Content-Type":media}))==disabled
                 assert snapshot()==before
                 print("PASS disabled native SAU import header-only canonical/malformed MIME and auth",flush=True)
-                # The C fixture leaves these writes disabled. Do not call Rust mutators.
+                # Account DELETE is enabled independently of browser workers.
+                # Use absent/invalid IDs here to keep this read suite nonmutating.
+                for suffix, expected in ((str(uuid4()), 404), ("bogus", 400)):
+                    path = f"/accounts/{suffix}"
+                    assert call(bases[1],path,"DELETE",AUTH).status == expected
+                    assert call(bases[1],path,"DELETE").status == 401
+                # The C fixture leaves browser writes disabled. Do not call Rust mutators.
                 for method,path in (
-                                    ("DELETE",f"/accounts/{ids[0]}"),("POST","/login-sessions/douyin"),
+                                    ("POST","/login-sessions/douyin"),
                                     ("POST","/sau/douyin/publish"),("DELETE",f"/login-sessions/{session_ids[0]}")):
                     expected = 415 if method == "POST" else 501  # missing JSON MIME vs disabled DELETE
                     result = call(bases[1],path,method,AUTH)

@@ -5,7 +5,6 @@ static void loaded_index_echo_fields(void) {
     assert(!setenv("INTERNAL_API_SECRET", "0123456789abcdef0123456789abcdef", 1));
     assert(!setenv("VIDEOROLL_V2_EGRESS_BIND", "127.0.0.1:8020", 1));
     assert(!setenv("SAU_EXECUTABLE", "/fixture/sau", 1));
-    assert(!unsetenv("VIDEOROLL_V2_HTTP_SOCKET"));
     vr_config config;
     vr_error error;
     assert(vr_config_load_egress(&config, &error));

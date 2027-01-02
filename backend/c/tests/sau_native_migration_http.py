@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """C-only SAU migration regression: disposable PG18, synthetic state, fake CLI.
 
-Run as root (only to create three isolated numeric Unix peer identities):
+Run as root (only to drop the isolated native worker to a numeric UID):
   python3 backend/c/tests/sau_native_migration_http.py --binary /build/videoroll-c
 No production DB/env is inherited; PostgreSQL has --network=none. No real SAU,
 browser, credentials, external HTTP or login/publish executor is started.
@@ -12,7 +12,6 @@ from contextlib import ExitStack
 import hashlib
 import hmac
 import http.client
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -20,9 +19,7 @@ import secrets
 import shutil
 import socket
 import subprocess
-import sys
 import tempfile
-import threading
 import time
 from urllib.parse import quote
 from uuid import uuid4
@@ -32,7 +29,7 @@ SECRET = "synthetic-sau-migration-" + secrets.token_hex(16)
 TOKEN = secrets.token_hex(32)
 HMAC = "v1." + hmac.new(SECRET.encode(), b"videoroll-internal-service:v1", hashlib.sha256).hexdigest()
 STATE = b'{"cookies":[],"origins":[]}'
-API_UID, SAU_UID, GATE_UID = 65531, 65530, 65532
+SAU_UID = 65530
 PREFIX = "/api/v1/settings/publish/social"
 
 
@@ -112,39 +109,25 @@ def call(port, path, method="GET", *, native=False, auth=True, body=None, mime="
 
 
 class Role:
-    def __init__(self, binary, root, db, name, *, native=False, extra=None, uid=None, groups=(), unix=False):
+    def __init__(self, binary, root, db, name, *, native=False, extra=None):
         self.root = root
-        self.port = None if unix else choose_port()
-        self.path = None
+        self.port = choose_port()
         self.env = {"PATH": os.environ["PATH"], "HOME": str(root), "DATABASE_URL": db.dsn,
                     "INTERNAL_API_SECRET": SECRET, "VIDEOROLL_V2_STORAGE_ROOT": str(root),
                     "VIDEOROLL_V2_INTERNAL_TOKEN": TOKEN, "VIDEOROLL_V2_ENABLE_NATIVE_BILIBILI": "false"}
-        if unix:
-            parent = root / name
-            parent.mkdir(mode=0o750)
-            os.chown(parent, uid, uid)
-            parent.chmod(0o750)
-            self.path = parent / (name + ".sock")
-            self.env["VIDEOROLL_V2_HTTP_SOCKET"] = str(self.path)
-        else:
-            self.env["VIDEOROLL_V2_SAU_BIND" if native else "VIDEOROLL_V2_BIND"] = f"127.0.0.1:{self.port}"
+        self.env["VIDEOROLL_V2_SAU_BIND" if native else "VIDEOROLL_V2_BIND"] = f"127.0.0.1:{self.port}"
         self.env.update(extra or {})
         self.log = (root / (name + ".log")).open("wb")
         args = [str(binary), "service", "social-publisher"] if native else [str(binary), "api"]
-        self.proc = subprocess.Popen(args, env=self.env, stdout=self.log, stderr=self.log,
-                                     user=uid, group=uid, extra_groups=list(groups) if uid is not None else None)
+        self.proc = subprocess.Popen(args, env=self.env, stdout=self.log, stderr=self.log)
         try:
             for _ in range(120):
                 assert self.proc.poll() is None, (name, (root / (name + ".log")).read_text()[-2000:])
-                if unix:
-                    if self.path.is_socket():
+                try:
+                    if call(self.port, "/health")[0] == 200:
                         break
-                else:
-                    try:
-                        if call(self.port, "/health")[0] == 200:
-                            break
-                    except OSError:
-                        pass
+                except OSError:
+                    pass
                 time.sleep(.05)
             else:
                 raise RuntimeError("role did not become ready: " + name)
@@ -205,7 +188,7 @@ def admission(binary, root, db, stack):
     print("PASS import: opt-in 501 -> 200, two C HTTP hops, concurrent dedup, malformed/auth refusals", flush=True)
     print("PASS check proxy: default compiled, C API -> native pending receipt with exactly one operation", flush=True)
 
-    # /run may be noexec, while trusted socket ancestry cannot live in /tmp.
+    # Keep generated executables outside /run, which may be mounted noexec.
     runtime = binary.parent / "checker"
     runtime.mkdir(mode=0o700)
     os.chown(runtime, SAU_UID, SAU_UID)
@@ -222,7 +205,7 @@ def admission(binary, root, db, stack):
                VIDEOROLL_V2_SAU_ENABLE_NATIVE_LOGIN="false", VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH="false")
     trace = runtime / "worker.trace"
     result = subprocess.run(["strace", "-ff", "-qq", "-s", "256", "-e", "trace=connect,execve,execveat",
-                             "-o", str(trace), str(binary), "sau-check-tick"], env=env, user=SAU_UID, group=SAU_UID,
+                             "-o", str(trace), str(binary), "sau-native-tick"], env=env, user=SAU_UID, group=SAU_UID,
                             extra_groups=[], capture_output=True, timeout=15)
     if result.returncode:
         diagnostic = db.sql("SELECT runtime_engine,status,attempt_count,last_error FROM operation_inbox ORDER BY created_at")
@@ -246,12 +229,12 @@ def admission(binary, root, db, stack):
            f"INSERT INTO operation_inbox(id,operation_key,runtime_engine,status,request_json,lease_owner,lease_until) "
            f"VALUES('{expired_op}','fixture-expired:{expired_op}','rust-sau-check','processing',"
            f"'{{\"account_id\":\"{expired_account}\"}}','c-sau-check',now()-interval '1 second')")
-    recovered = subprocess.run([str(binary), "sau-check-tick"], env=env, user=SAU_UID, group=SAU_UID,
+    recovered = subprocess.run([str(binary), "sau-native-tick"], env=env, user=SAU_UID, group=SAU_UID,
                                extra_groups=[], capture_output=True, timeout=8)
     assert recovered.returncode == 0, recovered.stderr
     assert db.sql(f"SELECT status FROM operation_inbox WHERE id='{expired_op}'") == "completed"
     assert db.sql(f"SELECT check_state FROM accounts WHERE id='{expired_account}'") == "error"
-    print("PASS native CHECK recovery: expired page releases the single pool connection before transactions", flush=True)
+    print("PASS native CHECK recovery: shared actor settles expired legacy-owner checks without CLI replay", flush=True)
 
     login = call(gateway.port, PREFIX + "/login-sessions/douyin", "POST", body=b'{"account_name":"fixture-login"}')
     assert login[0] == 200 and login[1]["state"] == "starting", login
@@ -294,96 +277,28 @@ def admission(binary, root, db, stack):
     assert db.sql(f"SELECT count(*) FROM publish_jobs WHERE task_id='{task}'") == "1"
     assert db.sql(f"SELECT count(*) FROM outbox_events WHERE aggregate_id IN(SELECT id::text FROM publish_jobs WHERE task_id='{task}')") == "1"
     print("PASS native PUBLISH admission: 200 + replay, exactly one publish/inbox/outbox; executor intentionally not started", flush=True)
-    assert call(native.port, "/accounts/" + aid, "DELETE", native=True)[0] == 501
-    assert call(gateway.port, PREFIX + "/accounts/" + aid, "DELETE")[0] == 501
-    return aid
-
-
-UNIX_CLIENT = r'''
-import http.client,json,socket,sys
-s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);s.settimeout(8);s.connect(sys.argv[1]);s.sendall(bytes.fromhex(sys.argv[2]))
-r=http.client.HTTPResponse(s);r.begin();raw=r.read();print(json.dumps([r.status,json.loads(raw) if raw else None]));s.close()
-'''
-
-
-def unix_call(path, target, *, uid, groups, native, proof=True, extra="", auth=True, raw_target=None, proof_target=None):
-    wire = f"DELETE {raw_target or target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
-    if auth:
-        wire += ("x-videoroll-internal-token: " + HMAC if native else "x-videoroll-v2-internal-token: " + TOKEN) + "\r\n"
-    if proof:
-        wire += "x-videoroll-original-method: DELETE\r\nx-videoroll-original-target: " + (proof_target or target) + "\r\n"
-    result = subprocess.run([sys.executable, "-I", "-c", UNIX_CLIENT, str(path), (wire + extra + "\r\n").encode().hex()],
-                            user=uid, group=uid, extra_groups=list(groups), capture_output=True, timeout=12)
-    assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)
-
-
-def deletion(binary, root, db, stack, aid):
-    sau = Role(binary, root, db, "sau-uds", native=True, uid=SAU_UID, unix=True,
-               extra={"VIDEOROLL_C_SAU_DELETE_PROXY_UID": str(API_UID)})
-    stack.callback(sau.close)
-    api = Role(binary, root, db, "api-uds", uid=API_UID, groups=(SAU_UID,), unix=True, extra={
-        "VIDEOROLL_C_SAU_DELETE_PROXY_UID": str(GATE_UID),
-        "VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET": str(sau.path)})
-    stack.callback(api.close)
     target = PREFIX + "/accounts/" + aid
     native_target = "/accounts/" + aid
     before = db.sql(f"SELECT row_to_json(a) FROM accounts a WHERE id='{aid}'")
-    def api_call(**kwargs):
-        return unix_call(api.path, target, uid=kwargs.pop("uid", GATE_UID), groups=(API_UID,), native=False, **kwargs)
-    assert api_call(auth=False)[0] == 401
-    assert api_call(uid=0)[0] == 501  # Filesystem privilege cannot substitute for configured peer identity.
-    assert api_call(proof=False)[0] == 501
-    assert api_call(extra="x-videoroll-original-method: DELETE\r\n")[0] == 501
-    assert api_call(raw_target=target + "?unexpected=1")[0] == 501
-    assert api_call(extra="Content-Length: 1\r\n\r\nx")[0] == 501
-    alias = target.replace("accounts", "acc%6funts")
-    alias_reply = api_call(raw_target=alias, proof_target=alias)
-    assert alias_reply[0] in (400, 404, 501), alias_reply
-    assert unix_call(sau.path, native_target, uid=API_UID, groups=(SAU_UID,), native=True, proof=False)[0] == 501
-    assert unix_call(sau.path, native_target, uid=GATE_UID, groups=(SAU_UID,), native=True)[0] == 501
+    assert call(gateway.port, target, "DELETE", auth=False)[0] == 401
+    assert call(native.port, native_target, "DELETE", native=True, auth=False)[0] == 401
+    assert call(gateway.port, PREFIX + "/accounts/bogus", "DELETE")[0] == 400
+    assert call(native.port, "/accounts/bogus", "DELETE", native=True)[0] == 400
     assert db.sql(f"SELECT row_to_json(a) FROM accounts a WHERE id='{aid}'") == before
-    out = api_call()
-    assert out == [200, {"ok": True}], out
+    deleted = call(gateway.port, target, "DELETE")
+    assert deleted == (200, {"ok": True}), deleted
     assert db.sql(f"SELECT is_active::text||':'||(secrets_encrypted='')::text FROM accounts WHERE id='{aid}'") == "false:true"
-    assert unix_call(sau.path, "/accounts/" + str(uuid4()), uid=API_UID, groups=(SAU_UID,), native=True)[0] == 404
-    print("PASS DELETE: trusted gate UID -> API Unix socket -> regenerated proof -> SAU Unix socket -> 200", flush=True)
-    print("PASS DELETE trust: missing/duplicate proof, wrong/root peer UID, query/body/encoded alias rejected; DB unchanged", flush=True)
-
-    class Trap(BaseHTTPRequestHandler):
-        calls = 0
-        def log_message(self, *args):
-            pass
-        def do_DELETE(self):
-            type(self).calls += 1
-            self.send_response(200)
-            self.send_header("Content-Length", "11")
-            self.end_headers()
-            self.wfile.write(b'{"ok":true}')
-    trap = HTTPServer(("127.0.0.1", 0), Trap)
-    thread = threading.Thread(target=trap.serve_forever)
-    thread.start()
-    try:
-        broken = Role(binary, root, db, "api-broken", uid=API_UID, groups=(SAU_UID,), unix=True, extra={
-            "VIDEOROLL_C_SAU_DELETE_PROXY_UID": str(GATE_UID),
-            "VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET": str(root / "absent.sock"),
-            "VIDEOROLL_V2_SOCIAL_PUBLISHER_URL": f"http://127.0.0.1:{trap.server_port}"})
-        stack.callback(broken.close)
-        result = unix_call(broken.path, target, uid=GATE_UID, groups=(API_UID,), native=False)
-        assert result[0] == 502 and Trap.calls == 0, result
-    finally:
-        trap.shutdown()
-        thread.join(timeout=5)
-        trap.server_close()
-        assert not thread.is_alive()
-    print("PASS DELETE unavailable Unix upstream: 502, zero TCP fallback attempts", flush=True)
+    assert call(native.port, native_target, "DELETE", native=True) == deleted
+    assert call(gateway.port, PREFIX + "/accounts/" + str(uuid4()), "DELETE")[0] == 404
+    assert call(native.port, "/accounts/" + str(uuid4()), "DELETE", native=True)[0] == 404
+    print("PASS DELETE: authenticated API TCP -> SAU TCP disables account and clears credentials; replay/auth/invalid/404", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True, type=Path)
     args = parser.parse_args()
-    assert os.geteuid() == 0, "root only for isolated child Unix UID fixtures"
+    assert os.geteuid() == 0, "root only for isolated native worker UID fixture"
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="vr-sau-native-", dir="/run") as directory, \
             tempfile.TemporaryDirectory(prefix="vr-sau-exec-", dir="/tmp") as executable_directory:
@@ -397,8 +312,7 @@ def main():
         shutil.copyfile(binary, executable)
         executable.chmod(0o755)
         with Database(root) as db, ExitStack() as stack:
-            aid = admission(executable, root, db, stack)
-            deletion(executable, root, db, stack, aid)
+            admission(executable, root, db, stack)
     print("PASS C-only SAU migration suite (synthetic credentials; no real login or publish)", flush=True)
 
 

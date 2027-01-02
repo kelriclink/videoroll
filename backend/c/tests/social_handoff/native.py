@@ -100,10 +100,10 @@ path.write_text('not JSON' if name == 'bad' else '{"cookies":[],"refreshed":true
     cli.chmod(0o755)
     env = dict(db.env, DATABASE_URL=db.db, INTERNAL_API_SECRET=db.secret,
                VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK='true', SAU_EXECUTABLE=str(cli),
-               SAU_RUNTIME_DIR=str(runtime), SAU_ACCOUNT_CHECK_TIMEOUT_SECONDS='1')
+               SAU_RUNTIME_DIR=str(runtime), SAU_COOKIES_DIR=str(cookies), SAU_ACCOUNT_CHECK_TIMEOUT_SECONDS='1')
 
     def tick(code=0):
-        result = subprocess.run([binary, 'sau-check-tick'], env=env, cwd=runtime, timeout=12,
+        result = subprocess.run([binary, 'sau-native-tick'], env=env, cwd=runtime, timeout=12,
                                 user=user.pw_uid, group=user.pw_gid, extra_groups=[], capture_output=True)
         if result.returncode != code:
             log = subprocess.run(db.docker('logs', '--tail', '15', db.container), capture_output=True)

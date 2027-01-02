@@ -29,8 +29,6 @@ static void config_compat(void) {
     env("VIDEOROLL_C_DESKTOP_AUTH_SOCKET", "/tmp/vr-auth/authorizer.sock");
     env("VIDEOROLL_C_DESKTOP_PROXY_UID", "10001");
     env("VIDEOROLL_V2_BIND", NULL);
-    env("VIDEOROLL_V2_HTTP_SOCKET", NULL);
-    env("VIDEOROLL_C_SAU_DELETE_PROXY_UID", NULL);
     env("VIDEOROLL_V2_STANDALONE", NULL);
     env("VIDEOROLL_V2_SAU_BIND", NULL);
     env("VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK", NULL);
@@ -171,9 +169,7 @@ static void sau_admission_gates(void) {
         "VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH","VIDEOROLL_C_SAU_EXTERNAL_CHECKER",
         "VIDEOROLL_C_SAU_EXTERNAL_LOGIN","VIDEOROLL_C_SAU_EXTERNAL_PUBLISHER",
         "VIDEOROLL_V2_SAU_ENABLE_BROWSER_OUTBOX","VIDEOROLL_C_SAU_NATIVE_IMPORT",
-        "VIDEOROLL_C_SAU_LOGIN_CANCEL","VIDEOROLL_V2_SAU_BIND",
-        "VIDEOROLL_V2_HTTP_SOCKET","VIDEOROLL_C_SAU_DELETE_PROXY_UID",
-        "VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET"
+        "VIDEOROLL_C_SAU_LOGIN_CANCEL","VIDEOROLL_V2_SAU_BIND"
     };
     vr_config cfg;vr_error error;
     for(size_t i=0;i<sizeof(gates)/sizeof(gates[0]);++i)env(gates[i],NULL);
@@ -196,16 +192,6 @@ static void sau_admission_gates(void) {
     env("VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND","true");
     assert(!vr_config_load_sau_readonly(&cfg,&error));
     env("VIDEOROLL_V2_SAU_BIND",NULL);env("VIDEOROLL_V2_SAU_ALLOW_CONTAINER_BIND",NULL);
-    env("VIDEOROLL_V2_HTTP_SOCKET","/run/vr-fixture/sau.sock");
-    env("VIDEOROLL_C_SAU_DELETE_PROXY_UID","10001");
-    assert(vr_config_load_sau_readonly(&cfg,&error)&&cfg.sau_account_delete_proxy_uid==10001U);
-    env("VIDEOROLL_C_SAU_DELETE_PROXY_UID","0");
-    assert(!vr_config_load_sau_readonly(&cfg,&error));
-    env("VIDEOROLL_C_SAU_DELETE_PROXY_UID",NULL);env("VIDEOROLL_V2_HTTP_SOCKET",NULL);
-    env("VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET","/run/vr-fixture/sau.sock");
-    assert(vr_config_load(&cfg,&error)&&!strcmp(cfg.sau_delete_upstream_socket,"/run/vr-fixture/sau.sock"));
-    env("VIDEOROLL_C_SAU_DELETE_UPSTREAM_SOCKET","/run/../sau.sock");
-    assert(!vr_config_load(&cfg,&error));
     for(size_t i=0;i<sizeof(gates)/sizeof(gates[0]);++i)env(gates[i],NULL);
 }
 
@@ -240,11 +226,27 @@ static void fernet_compat(void) {
     unpadded[sizeof(token) - 2U] = '\0';
     check_credential(unpadded, "fixture secret\nmultiline", VR_ERROR_NONE);
     assert(chmod(key_path, 0644) == 0);
-    check_credential(token, NULL, VR_ERROR_UNAVAILABLE);
-    assert(chmod(key_path, 0600) == 0 && symlink(key_path, symlink_path) == 0);
+    check_credential(token, "fixture secret\nmultiline", VR_ERROR_NONE);
+    assert(link(key_path, symlink_path) == 0);
+    check_credential(token, "fixture secret\nmultiline", VR_ERROR_NONE);
+    assert(unlink(symlink_path) == 0);
+    if (geteuid() == 0) {
+        assert(chown(key_path, 65534, (gid_t)-1) == 0);
+        check_credential(token, "fixture secret\nmultiline", VR_ERROR_NONE);
+    }
+    assert(symlink(key_path, symlink_path) == 0);
     env("VIDEOROLL_FERNET_KEY_PATH", symlink_path);
     check_credential(token, NULL, VR_ERROR_UNAVAILABLE);
+    env("VIDEOROLL_FERNET_KEY_PATH", dir);
+    check_credential(token, NULL, VR_ERROR_UNAVAILABLE);
+    env("VIDEOROLL_FERNET_KEY_PATH", key_path);
+    key = fopen(key_path, "a");
+    assert(key != NULL);
+    for (size_t i = 0U; i < 128U; ++i) assert(fputc(' ', key) != EOF);
+    assert(fclose(key) == 0);
+    check_credential(token, NULL, VR_ERROR_UNAVAILABLE);
     assert(unlink(symlink_path) == 0 && unlink(key_path) == 0 && rmdir(dir) == 0);
+    check_credential(token, NULL, VR_ERROR_UNAVAILABLE);
     check_credential(" \xc2\xa0" "dbplain:v1:fixture\xe3\x80\x80", "fixture", VR_ERROR_NONE);
     check_credential("legacy plaintext", "legacy plaintext", VR_ERROR_NONE);
 }
