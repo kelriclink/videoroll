@@ -19,7 +19,7 @@ import source_recovery_differential as f
 import dubbing_retry_completion_differential as owned
 from manual_dubbing_completion_differential import StartupOwnedPG
 from knowledge_canonical_get_differential import PATH, namespace_check
-from sau_account_disable_h1_differential import RoleOwner
+from owned_role_fixture import RoleOwner
 
 ERROR = "conflict: historical source identity changed during recovery"
 SHA = hashlib.sha256(b"synthetic historical source receipt").hexdigest()

@@ -1,8 +1,5 @@
 #define _GNU_SOURCE
 #include "videoroll/bilibili_recommend_trusted.h"
-#if defined(VR_BILI_RECOMMEND_H1_PRIVATE_VARIANT)
-#include "h1_recommend_fixed_core.h"
-#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -70,7 +67,6 @@ done:
 }
 /* Pure typed body extraction, used only after the caller's auth/method/MIME
  * checks. Never loads DB, credential, settings or provider. */
-#if !defined(VR_BILI_RECOMMEND_H1_PRIVATE_VARIANT)
 int vr_bili_recommend_request_preflight(const char *body,size_t length,bool *plain_error,vr_error *error){
     if(!plain_error||!error)return 500;
     vr_error_clear(error);*plain_error=false;input in={0};
@@ -79,7 +75,6 @@ int vr_bili_recommend_request_preflight(const char *body,size_t length,bool *pla
     return status;
 }
 #include "bilibili_recommend_v1.inc"
-#endif
 
 /* No normal target enables this; no endpoint, provider ID or pin has a default.
  * The original model URL is not a trust authority. */
@@ -764,10 +759,6 @@ done:
 }
 #endif
 
-#if defined(VR_BILI_RECOMMEND_H1_PRIVATE_VARIANT) && !defined(VR_BILI_RECOMMEND_QUALIFIED_SOURCE)
-#error Private H1 core requires all fixed transport inputs
-#endif
-#if !defined(VR_BILI_RECOMMEND_H1_PRIVATE_VARIANT)
 int vr_bili_recommend_trusted(vr_db_pool *db,const char *body,size_t length,
     const atomic_bool *cancel,const atomic_bool *stopping,char **response,bool *plain_error,vr_error *error){
     if(response)*response=NULL;
@@ -782,12 +773,7 @@ int vr_bili_recommend_trusted(vr_db_pool *db,const char *body,size_t length,
     return recommend_core(db,body,length,&budget,false,NULL,response,plain_error,error);
 #endif
 }
-#endif
-#if defined(VR_BILI_RECOMMEND_H1_PRIVATE_VARIANT)
-int vr_h1_recommend_fixed_core(vr_db_pool *db,const char *body,size_t length,
-#else
 int vr_bili_recommend_owned_deadline_with_usage(vr_db_pool *db,const char *body,size_t length,
-#endif
     const atomic_bool *cancel,const atomic_bool *stopping,int64_t deadline_ms,
     vr_model_usage_queue *usage,char **response,bool *plain_error,vr_error *error){
     if(!response||*response||!plain_error||!error)return 500;
@@ -802,11 +788,9 @@ int vr_bili_recommend_owned_deadline_with_usage(vr_db_pool *db,const char *body,
 #endif
 }
 
-#if !defined(VR_BILI_RECOMMEND_H1_PRIVATE_VARIANT)
 int vr_bili_recommend_owned_deadline(vr_db_pool *db,const char *body,size_t length,
     const atomic_bool *cancel,const atomic_bool *stopping,int64_t deadline_ms,
     char **response,bool *plain_error,vr_error *error){
     return vr_bili_recommend_owned_deadline_with_usage(db,body,length,cancel,stopping,deadline_ms,
         NULL,response,plain_error,error);
 }
-#endif

@@ -33,17 +33,6 @@ option(VR_WITH_BILI_SUBTITLE_CONTINUATION_DRAFT "Build noninstallable native sub
 option(VR_WITH_LOCKED_BILIBILI_DIRECT_DRAFT "Build noninstallable direct Bilibili locked publication source draft" ON)
 option(VR_WITH_BILI_SUBTITLE_WIRE_ADAPTER_DRAFT "Build noninstallable Bili subtitle wire adapter" ON)
 option(VR_WITH_BILI_COVER_SUBTITLE_BRIDGE_DRAFT "Build noninstallable cover and subtitle Worker continuation source" ON)
-option(VR_WITH_H1_BROWSER_READ_DRAFT "Build dormant noninstallable raw H1 read adapter" ON)
-# Raw private H1 owners require explicit exact libllhttp versions; fixed-core
-# recommendation additionally needs independently provisioned pins/endpoints.
-option(VR_WITH_PRIVATE_SAU_DISABLE_H1 "Build noninstallable standalone raw SAU account DELETE" OFF)
-option(VR_WITH_PRIVATE_SAU_IMPORT_PROXY "Build noninstalled private orchestrator raw SAU multipart proxy" OFF)
-option(VR_WITH_PRIVATE_WHISPER_DELETE_H1 "Build noninstallable managed Whisper model DELETE" OFF)
-option(VR_WITH_H1_OWNED_RECOMMEND_DRAFT "Build noninstallable first-hop recommendation admission source" OFF)
-option(VR_WITH_H1_RECOMMEND_FIXED_CORE_DRAFT "Build independently provisioned private fixed-pin recommendation core" OFF)
-option(VR_WITH_SAU_H1_IMPORT_PRIVATE "Build non-installed one-attempt native SAU account import listener" OFF)
-option(VR_WITH_PRIVATE_EMBEDDING_DELETE_H1 "Build noninstallable supervised embedding model DELETE" OFF)
-option(VR_WITH_PRIVATE_WHISPER_DOWNLOAD_H1 "Build noninstallable immutable Whisper snapshot POST" OFF)
 option(VR_WITH_SAU_PROCESS_BRIDGE_DRAFT "Build noninstallable SAU observed process bridge" ON)
 option(VR_WITH_SAU_LOGIN_PROCESS_DRAFT "Build noninstallable SAU login process source" ON)
 option(VR_WITH_SAU_CHECK_PROCESS_DRAFT "Build noninstallable SAU account check process source" ON)
@@ -56,7 +45,6 @@ option(VR_WITH_SAU_RECEIPT_ATTEST_DRAFT "Build noninstallable SAU operator recei
 option(VR_WITH_BILI_SUBTITLE_MANUAL_DRAFT "Build noninstallable native subtitle manual/read source" ON)
 option(VR_WITH_SAU_CHECK_PROXY "Enable orchestrator SAU recheck behind canonical ingress" ON)
 option(VR_WITH_SAU_LOGIN_PROXY "Enable orchestrator login proxy to a qualified local SAU owner" ON)
-option(VR_WITH_DESKTOP_PRIVATE_H1 "Build noninstalled fixture-only desktop issue H1 owner" OFF)
 option(VR_WITH_BACKEND_LIBRARIES "Link the production backend C libraries" ON)
 # Pure fixture/test switches stay opt-in and must not weaken production policy.
 option(VR_TEST_ONLY_MODEL_CATALOG_LOOPBACK "Isolated fixture only: enable model catalog loopback mock transport" OFF)
@@ -69,28 +57,6 @@ option(VR_WITH_WHISPER_ZIP_FIXTURE_TEST "Build private synthetic-only Whisper ZI
 option(VR_WITH_CATALOG_PAYLOAD_FIXTURE_TEST "Build standalone synthetic-only catalog payload receipt test" OFF)
 option(VR_WITH_TRANSLATION_RECEIPT_FIXTURE_TEST "Build standalone synthetic translation receipt fixture" OFF)
 
-if(VR_WITH_PRIVATE_SAU_DISABLE_H1 AND NOT VR_WITH_BACKEND_LIBRARIES)
-    message(FATAL_ERROR "Private SAU DELETE requires backend libraries")
-endif()
-if(VR_WITH_PRIVATE_WHISPER_DELETE_H1 AND NOT VR_WITH_BACKEND_LIBRARIES)
-    message(FATAL_ERROR "Private Whisper DELETE requires backend libraries")
-endif()
-if(VR_WITH_PRIVATE_EMBEDDING_DELETE_H1 AND NOT VR_WITH_PRIVATE_WHISPER_DELETE_H1)
-    message(FATAL_ERROR "Private embedding DELETE requires the reviewed llhttp owner build")
-endif()
-if(VR_WITH_PRIVATE_WHISPER_DOWNLOAD_H1 AND NOT VR_WITH_PRIVATE_WHISPER_DELETE_H1)
-    message(FATAL_ERROR "Private immutable snapshot requires the managed Whisper DELETE owner core")
-endif()
-
-if(VR_WITH_H1_OWNED_RECOMMEND_DRAFT AND NOT VR_WITH_BACKEND_LIBRARIES)
-    message(FATAL_ERROR "Owned H1 recommendation requires VR_WITH_BACKEND_LIBRARIES")
-endif()
-if(VR_WITH_H1_RECOMMEND_FIXED_CORE_DRAFT AND NOT VR_WITH_H1_OWNED_RECOMMEND_DRAFT)
-    message(FATAL_ERROR "Fixed recommendation variant requires owned H1 source target")
-endif()
-if((VR_WITH_SAU_H1_IMPORT_PRIVATE OR VR_WITH_PRIVATE_SAU_IMPORT_PROXY) AND NOT VR_WITH_BACKEND_LIBRARIES)
-    message(FATAL_ERROR "Private raw SAU import requires backend libraries")
-endif()
 include(cmake/Dependencies.cmake)
 
 add_library(vr_contracts STATIC
@@ -1031,19 +997,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_subtitle_embedding_vector_test PRIVATE vr_services)
     target_compile_options(vr_subtitle_embedding_vector_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    if(VR_WITH_DESKTOP_PRIVATE_H1)
-        if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-            message(FATAL_ERROR "Private desktop owner requires Linux Unix peer credentials")
-        endif()
-        set(VR_DESKTOP_H1_LLHTTP_VERSION "" CACHE STRING "Exact reviewed libllhttp version")
-        if(NOT VR_DESKTOP_H1_LLHTTP_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
-            message(FATAL_ERROR "Set VR_DESKTOP_H1_LLHTTP_VERSION to the reviewed exact libllhttp version")
-        endif()
-        pkg_check_modules(LLHTTP_DESKTOP REQUIRED IMPORTED_TARGET "libllhttp=${VR_DESKTOP_H1_LLHTTP_VERSION}")
-        add_executable(vr_desktop_grants_private_h1 EXCLUDE_FROM_ALL src/services/desktop_grants_private_h1.c)
-        target_link_libraries(vr_desktop_grants_private_h1 PRIVATE vr_services PkgConfig::LLHTTP_DESKTOP)
-        target_compile_options(vr_desktop_grants_private_h1 PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-    endif()
     add_executable(vr_desktop_grants_policy_driver tests/desktop_grants_policy_driver.c)
     target_link_libraries(vr_desktop_grants_policy_driver PRIVATE vr_services)
     target_compile_options(vr_desktop_grants_policy_driver PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
@@ -1383,168 +1336,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
     target_link_libraries(vr_agent_verification_test PRIVATE vr_services)
     target_compile_options(vr_agent_verification_test PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow;-Wstrict-prototypes>)
-    if(VR_WITH_PRIVATE_SAU_DISABLE_H1)
-        set(VR_SAU_DISABLE_LLHTTP_VERSION "" CACHE STRING "Exact reviewed libllhttp version for private SAU DELETE")
-        if(NOT VR_SAU_DISABLE_LLHTTP_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
-            message(FATAL_ERROR "Select exact reviewed VR_SAU_DISABLE_LLHTTP_VERSION")
-        endif()
-        pkg_check_modules(SAU_DISABLE_LLHTTP REQUIRED IMPORTED_TARGET "libllhttp=${VR_SAU_DISABLE_LLHTTP_VERSION}")
-        add_library(vr_sau_disable_h1 STATIC EXCLUDE_FROM_ALL src/services/sau_account_disable_h1.c)
-        target_link_libraries(vr_sau_disable_h1 PRIVATE vr_auth vr_crypto PkgConfig::LIBPQ PkgConfig::SAU_DISABLE_LLHTTP vr_app)
-        target_compile_options(vr_sau_disable_h1 PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-        add_executable(vr_sau_disable_h1_driver EXCLUDE_FROM_ALL tests/sau_account_disable_h1_driver.c)
-        target_link_libraries(vr_sau_disable_h1_driver PRIVATE vr_sau_disable_h1)
-        target_compile_options(vr_sau_disable_h1_driver PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-    endif()
-    if(VR_WITH_PRIVATE_WHISPER_DELETE_H1)
-        set(VR_WHISPER_DELETE_LLHTTP_VERSION "" CACHE STRING "Exact reviewed libllhttp version for private Whisper DELETE")
-        if(NOT VR_WHISPER_DELETE_LLHTTP_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
-            message(FATAL_ERROR "Select exact reviewed VR_WHISPER_DELETE_LLHTTP_VERSION")
-        endif()
-        pkg_check_modules(WHISPER_DELETE_LLHTTP REQUIRED IMPORTED_TARGET "libllhttp=${VR_WHISPER_DELETE_LLHTTP_VERSION}")
-        # No vr_services dependency: compile the deliberately isolated owner
-        # implementation once. Target-local flags cannot activate normal LWS,
-        # the default hard-off model delete TU, or other model operations.
-        add_library(vr_private_whisper_delete_core STATIC EXCLUDE_FROM_ALL
-            src/services/model_fs_owner.c src/services/model_fs_domain.c
-            src/services/subtitle_model_delete_draft.c src/services/management.c)
-        target_include_directories(vr_private_whisper_delete_core PRIVATE include)
-        target_compile_definitions(vr_private_whisper_delete_core PRIVATE
-            VR_WITH_UNQUALIFIED_MODEL_FS_OWNER=1 VR_WITH_MANAGED_MODEL_DOMAIN=1
-            VR_WITH_UNQUALIFIED_MODEL_DELETE_OPERATOR=1)
-        target_link_libraries(vr_private_whisper_delete_core PRIVATE vr_app vr_db vr_crypto vr_json
-            PkgConfig::ICU_UC CURL::libcurl OpenSSL::Crypto Threads::Threads)
-        target_compile_options(vr_private_whisper_delete_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-        add_library(vr_private_whisper_delete_h1 STATIC EXCLUDE_FROM_ALL src/services/private_whisper_delete_h1.c)
-        target_link_libraries(vr_private_whisper_delete_h1 PRIVATE vr_private_whisper_delete_core vr_app vr_crypto
-            Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
-        target_compile_options(vr_private_whisper_delete_h1 PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-        add_executable(vr_private_whisper_delete_owner_driver EXCLUDE_FROM_ALL tests/private_whisper_delete_owner_driver.c)
-        target_link_libraries(vr_private_whisper_delete_owner_driver PRIVATE vr_private_whisper_delete_h1 vr_app)
-        target_compile_options(vr_private_whisper_delete_owner_driver PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-        # Same raw receiver and typed admission, no owner or filesystem effect.
-        add_executable(vr_private_whisper_delete_frame_test EXCLUDE_FROM_ALL
-            tests/private_whisper_delete_frame.c src/services/private_whisper_delete_h1.c)
-        target_compile_definitions(vr_private_whisper_delete_frame_test PRIVATE VR_PRIVATE_WHISPER_DELETE_FRAME_FIXTURE=1)
-        target_link_libraries(vr_private_whisper_delete_frame_test PRIVATE vr_private_whisper_delete_core vr_app vr_crypto
-            Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
-        target_compile_options(vr_private_whisper_delete_frame_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
-    endif()
-    if(VR_WITH_H1_OWNED_RECOMMEND_DRAFT)
-        if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-            message(FATAL_ERROR "Owned H1 admission requires Linux accepted-socket semantics")
-        endif()
-        set(VR_H1_LLHTTP_VERSION "" CACHE STRING "Exact reviewed libllhttp package version")
-        if(NOT VR_H1_LLHTTP_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
-            message(FATAL_ERROR "Set VR_H1_LLHTTP_VERSION to the reviewed exact libllhttp version")
-        endif()
-        pkg_check_modules(LLHTTP_H1 REQUIRED IMPORTED_TARGET "libllhttp=${VR_H1_LLHTTP_VERSION}")
-        add_library(vr_h1_owned_recommend_draft STATIC EXCLUDE_FROM_ALL src/services/h1_owned_recommend.c)
-        target_link_libraries(vr_h1_owned_recommend_draft PRIVATE vr_services PkgConfig::LLHTTP_H1 Threads::Threads)
-        target_compile_options(vr_h1_owned_recommend_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-        if(VR_WITH_H1_RECOMMEND_FIXED_CORE_DRAFT)
-            include(cmake/H1RecommendFixedCore.cmake)
-        endif()
-    endif()
-    if(VR_WITH_PRIVATE_SAU_IMPORT_PROXY)
-        if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-            message(FATAL_ERROR "Private SAU import proxy requires Linux accepted-socket semantics")
-        endif()
-        set(VR_SAU_IMPORT_PROXY_LLHTTP_VERSION "" CACHE STRING "Exact reviewed libllhttp package version for SAU import proxy")
-        if(NOT VR_SAU_IMPORT_PROXY_LLHTTP_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
-            message(FATAL_ERROR "Set VR_SAU_IMPORT_PROXY_LLHTTP_VERSION to exact reviewed libllhttp version")
-        endif()
-        pkg_check_modules(SAU_IMPORT_PROXY_LLHTTP REQUIRED IMPORTED_TARGET "libllhttp=${VR_SAU_IMPORT_PROXY_LLHTTP_VERSION}")
-        add_executable(vr_sau_import_proxy_private EXCLUDE_FROM_ALL
-            src/services/sau_h1_import.c src/services/sau_import_proxy_main.c
-            src/services/sau_delete_proxy_transport.c src/services/sau_config_policy.c src/services/sau_canonical_policy.c)
-        target_compile_definitions(vr_sau_import_proxy_private PRIVATE VR_PRIVATE_SAU_IMPORT_PROXY=1)
-        target_link_libraries(vr_sau_import_proxy_private PRIVATE vr_services vr_yyjson
-            vr_external_deps PkgConfig::SAU_IMPORT_PROXY_LLHTTP Threads::Threads)
-        target_compile_options(vr_sau_import_proxy_private PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-    endif()
-    if(VR_WITH_SAU_H1_IMPORT_PRIVATE)
-        if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-            message(FATAL_ERROR "Owned SAU import requires Linux accepted-socket semantics")
-        endif()
-        set(VR_SAU_LLHTTP_VERSION "" CACHE STRING "Exact reviewed libllhttp package version for SAU")
-        if(NOT VR_SAU_LLHTTP_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
-            message(FATAL_ERROR "Set VR_SAU_LLHTTP_VERSION to the reviewed exact libllhttp version")
-        endif()
-        pkg_check_modules(LLHTTP_SAU REQUIRED IMPORTED_TARGET "libllhttp=${VR_SAU_LLHTTP_VERSION}")
-        add_executable(vr_sau_h1_import_private EXCLUDE_FROM_ALL
-            src/services/sau_h1_import.c src/services/sau_h1_import_main.c
-            src/services/sau_config_policy.c src/services/sau_canonical_policy.c
-            src/infra/db/sau_import_owned.c)
-        target_compile_definitions(vr_sau_h1_import_private PRIVATE VR_SAU_H1_IMPORT_PRIVATE=1)
-        target_link_libraries(vr_sau_h1_import_private PRIVATE vr_services vr_yyjson
-            vr_external_deps PkgConfig::LLHTTP_SAU Threads::Threads)
-        target_compile_options(vr_sau_h1_import_private PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-    endif()
-    if(VR_WITH_PRIVATE_EMBEDDING_DELETE_H1)
-        # Separate owner archive, never co-linked with the Whisper core.
-        # Same journal implementation, distinct domain kind and actual
-        # translate settings snapshot. Normal LWS remains hard-off.
-        add_library(vr_private_embedding_delete_core STATIC EXCLUDE_FROM_ALL
-            src/services/model_fs_owner.c src/services/model_fs_domain.c
-            src/services/subtitle_model_delete_draft.c src/services/management.c
-            src/services/model_snapshot_settings_private.c)
-        target_include_directories(vr_private_embedding_delete_core PRIVATE include)
-        target_compile_definitions(vr_private_embedding_delete_core PRIVATE
-            VR_WITH_UNQUALIFIED_MODEL_FS_OWNER=1 VR_WITH_MANAGED_MODEL_DOMAIN=1
-            VR_WITH_UNQUALIFIED_MODEL_DELETE_OPERATOR=1 VR_PRIVATE_EMBEDDING_DELETE_OPERATOR=1)
-        target_link_libraries(vr_private_embedding_delete_core PRIVATE vr_app vr_db vr_crypto vr_json
-            PkgConfig::ICU_UC PkgConfig::LIBPQ CURL::libcurl OpenSSL::Crypto Threads::Threads)
-        target_compile_options(vr_private_embedding_delete_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-        add_library(vr_private_embedding_delete_h1 STATIC EXCLUDE_FROM_ALL src/services/private_whisper_delete_h1.c)
-        target_compile_definitions(vr_private_embedding_delete_h1 PUBLIC VR_PRIVATE_EMBEDDING_DELETE_OPERATOR=1)
-        target_link_libraries(vr_private_embedding_delete_h1 PRIVATE vr_private_embedding_delete_core vr_app vr_crypto
-            Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
-        target_compile_options(vr_private_embedding_delete_h1 PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-        add_executable(vr_private_embedding_delete_frame_test EXCLUDE_FROM_ALL
-            tests/private_embedding_delete_frame.c src/services/private_whisper_delete_h1.c)
-        target_compile_definitions(vr_private_embedding_delete_frame_test PRIVATE VR_PRIVATE_WHISPER_DELETE_FRAME_FIXTURE=1 VR_PRIVATE_EMBEDDING_DELETE_OPERATOR=1)
-        target_link_libraries(vr_private_embedding_delete_frame_test PRIVATE vr_private_embedding_delete_core vr_app vr_crypto
-            Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
-        target_compile_options(vr_private_embedding_delete_frame_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
-    endif()
-    if(VR_WITH_PRIVATE_WHISPER_DOWNLOAD_H1)
-        # A separate isolated archive reuses the actual supervised domain
-        # and journal writer. No vr_services, generic provider, embedding
-        # write, raw HF URL or normal route flags are enabled here.
-        add_library(vr_private_whisper_download_core STATIC EXCLUDE_FROM_ALL
-            src/services/model_snapshot_operator.c src/services/model_snapshot_staging.c
-            src/services/model_snapshot_settings_private.c src/services/whisper_snapshot_control.c
-            src/services/snapshot_request_tuple.c src/services/subtitle_model_download_test.c
-            src/services/embedding_manifest_fixture.c src/services/subtitle_remote_models.c
-            src/services/catalog_dns.c src/infra/net/curl_runtime.c)
-        target_include_directories(vr_private_whisper_download_core PRIVATE include)
-        target_compile_definitions(vr_private_whisper_download_core PRIVATE
-            VR_MODEL_DOMAIN_HF_ONLY=1 VR_WITH_MANAGED_MODEL_DOMAIN=1
-            VR_WITH_UNQUALIFIED_MODEL_FS_OWNER=1 VR_WITH_UNQUALIFIED_SNAPSHOT_OPERATOR=1
-            VR_WITH_UNQUALIFIED_SNAPSHOT_STAGING=1 VR_WITH_UNQUALIFIED_HF_STREAM=1
-            VR_WITH_UNQUALIFIED_WHISPER_DOWNLOAD=1 VR_WITH_UNQUALIFIED_SUBTITLE_DIAGNOSTICS=1)
-        target_link_libraries(vr_private_whisper_download_core PRIVATE vr_private_whisper_delete_core
-            vr_app vr_db vr_crypto vr_json vr_yyjson PkgConfig::ICU_UC PkgConfig::LIBPQ
-            CURL::libcurl OpenSSL::Crypto Threads::Threads)
-        target_compile_options(vr_private_whisper_download_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-        add_library(vr_private_whisper_download_h1 STATIC EXCLUDE_FROM_ALL src/services/private_whisper_download_h1.c)
-        target_link_libraries(vr_private_whisper_download_h1 PRIVATE vr_private_whisper_download_core
-            vr_private_whisper_delete_core vr_app vr_crypto vr_json Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
-        target_compile_options(vr_private_whisper_download_h1 PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-        add_executable(vr_private_whisper_download_frame_test EXCLUDE_FROM_ALL
-            tests/private_whisper_download_frame.c src/services/private_whisper_download_h1.c)
-        target_compile_definitions(vr_private_whisper_download_frame_test PRIVATE VR_PRIVATE_WHISPER_DOWNLOAD_FRAME_FIXTURE=1)
-        target_link_libraries(vr_private_whisper_download_frame_test PRIVATE vr_private_whisper_download_core
-            vr_private_whisper_delete_core vr_app vr_crypto vr_json Threads::Threads PkgConfig::WHISPER_DELETE_LLHTTP)
-        target_compile_options(vr_private_whisper_download_frame_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -UNDEBUG)
-    endif()
-    if(VR_WITH_H1_BROWSER_READ_DRAFT)
-        pkg_check_modules(LIBEVENT_H1 REQUIRED IMPORTED_TARGET libevent)
-        add_library(vr_h1_browser_read_draft STATIC EXCLUDE_FROM_ALL src/services/h1_browser_read_draft.c)
-        target_link_libraries(vr_h1_browser_read_draft PRIVATE vr_services PkgConfig::LIBEVENT_H1)
-        target_compile_options(vr_h1_browser_read_draft PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
-    endif()
     if(VR_WITH_EGRESS_FETCH_CONTRACT_TEST)
         add_executable(vr_youtube_subscription_worker_test EXCLUDE_FROM_ALL
             tests/youtube_subscription_worker.c)
@@ -1578,13 +1369,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
         target_include_directories(vr_youtube_direct_rss_wire_test PRIVATE src/services)
         target_link_libraries(vr_youtube_direct_rss_wire_test PRIVATE vr_egress_policy vr_external_deps)
         target_compile_options(vr_youtube_direct_rss_wire_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
-        add_executable(vr_egress_fetch_private_h1 EXCLUDE_FROM_ALL
-            src/services/egress_fetch_private_h1.c src/services/egress_fetch_validate_only.c
-            src/services/egress_fetch_contract.c src/services/egress_policy.c)
-        target_include_directories(vr_egress_fetch_private_h1 PRIVATE include)
-        target_link_libraries(vr_egress_fetch_private_h1 PRIVATE
-            vr_auth vr_app vr_crypto vr_yyjson PkgConfig::ICU_UC vr_external_deps m)
-        target_compile_options(vr_egress_fetch_private_h1 PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
         add_library(vr_egress_fetch_lifecycle_draft STATIC EXCLUDE_FROM_ALL
             src/services/egress_fetch_lifecycle.c src/services/egress_fetch_contract.c
             src/services/egress_fetch_response.c src/services/egress_policy.c
@@ -2092,7 +1876,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
             vr_sau_check_process_draft vr_sau_native_scheduler_draft
             vr_bili_p2_recovery_draft vr_bili_subtitle_manual_draft
             vr_bili_p2_subtitle_reopen_draft vr_bili_p2_worker_draft
-            vr_bili_type_recommend_draft vr_h1_browser_read_draft
+            vr_bili_type_recommend_draft
             vr_sau_login_draft vr_sau_account_write_draft
             vr_whisper_snapshot_draft vr_embedding_download_draft
             vr_remote_youtube_ingress_draft vr_cleanup_stage_draft
