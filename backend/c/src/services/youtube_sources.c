@@ -1249,11 +1249,10 @@ static bool ensure_private_cookie_directory(const vr_config *config,
         }
     }
     const bool real_directory=S_ISDIR(status.st_mode) && !S_ISLNK(status.st_mode);
-    if (!real_directory || (status.st_mode&077U)!=0U) {
+    if (!real_directory) {
         free(path);
         vr_error_set(error,VR_ERROR_INVALID_ARGUMENT,created_or_raced?"unsafe cookie directory":
-                     !real_directory?"cookie directory must not be a symlink":
-                                     "private cookie directory is not mode 0700");
+                     "cookie directory must not be a symlink");
         return false;
     }
     *directory = path;

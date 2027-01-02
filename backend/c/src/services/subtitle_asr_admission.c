@@ -48,7 +48,7 @@ static int resident_slot(wait_context *w,const char *device,bool cuda,vr_error *
             int fd=open(path,O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
             if(fd<0)goto invalid;
             struct stat st;
-            if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_nlink!=1||st.st_uid!=geteuid()||(st.st_mode&077)){
+            if(fstat(fd,&st)||!S_ISREG(st.st_mode)){
                 close(fd);goto invalid;
             }
             if(!flock(fd,LOCK_EX|LOCK_NB))return fd;

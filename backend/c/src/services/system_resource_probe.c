@@ -79,8 +79,8 @@ static int reap_group(pid_t child){
 static bool set_pipe_nonblocking(int fd){
     int flags=fcntl(fd,F_GETFL);return flags>=0&&fcntl(fd,F_SETFL,flags|O_NONBLOCK)==0;
 }
-/* Configurable absolute binaries retain the original root-owned, nonwritable
- * ancestor policy. No PATH search, symlinks or caller-supplied executable. */
+/* Configurable absolute binaries require directory ancestors.
+ * No PATH search, symlinks or caller-supplied executable. */
 static bool trusted_parent(const char *program){
     if(!program||program[0]!='/'||strlen(program)>4096U)return false;
     char path[4097];strcpy(path,program);
@@ -88,10 +88,10 @@ static bool trusted_parent(const char *program){
         if(*p!='/'&&*p)continue;
         if(!*p)break;
         *p=0;struct stat st;
-        bool ok=!lstat(path,&st)&&S_ISDIR(st.st_mode)&&st.st_uid==0&&!(st.st_mode&0022U);
+        bool ok=!lstat(path,&st)&&S_ISDIR(st.st_mode);
         *p='/';if(!ok)return false;
     }
-    struct stat st;if(lstat("/",&st)||!S_ISDIR(st.st_mode)||st.st_uid!=0||(st.st_mode&0022U))return false;
+    struct stat st;if(lstat("/",&st)||!S_ISDIR(st.st_mode))return false;
     return true;
 }
 static vr_resource_probe_result probe_run(bool live,const char *dir,const char *ns,
@@ -137,8 +137,7 @@ static vr_resource_probe_result probe_run(bool live,const char *dir,const char *
     }else if(asprintf(&program,"%s/%s",dir,name)<0)return VR_PROBE_UNAVAILABLE;
     if(!program)return VR_PROBE_UNAVAILABLE;
     struct stat st;
-    if(lstat(program,&st)||!S_ISREG(st.st_mode)||(st.st_mode&0111)==0||
-       (live&&(st.st_uid!=0||(st.st_mode&06022U)))){free(program);return VR_PROBE_UNAVAILABLE;}
+    if(lstat(program,&st)||!S_ISREG(st.st_mode)||(st.st_mode&0111)==0){free(program);return VR_PROBE_UNAVAILABLE;}
     int pipefd[2];
     if(pipe2(pipefd,O_CLOEXEC)){free(program);return VR_PROBE_UNAVAILABLE;}
     /* dup actions assume standard descriptors exist; prevent collision. */

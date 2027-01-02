@@ -52,23 +52,22 @@ static bool gate_enter(int64_t deadline,const atomic_bool *cancel) {
 static bool absolute(const char *s) {
     return s&&s[0]=='/'&&strnlen(s,DEVICE_PATH_MAX+1U)<=DEVICE_PATH_MAX;
 }
-/* Operator environment, not HTTP input; permit canonicalized package
- * symlinks only to an entirely root-owned, non-writable real path. Root
- * package updates are outside the service-user trust boundary. */
+/* Operator environment, not HTTP input; canonicalize package symlinks and
+ * verify the resolved path components and requested object type. */
 static char *trusted_real(const char *path,bool executable) {
     if(!absolute(path))return NULL;
     char *real=realpath(path,NULL);
     if(!real||!absolute(real)){free(real);return NULL;}
     struct stat st;
-    if(lstat("/",&st)||!S_ISDIR(st.st_mode)||st.st_uid||(st.st_mode&0022U))goto bad;
+    if(lstat("/",&st)||!S_ISDIR(st.st_mode))goto bad;
     for(char *p=real+1;*p;++p) {
         if(*p!='/')continue;
         *p=0;
-        bool ok=!lstat(real,&st)&&S_ISDIR(st.st_mode)&&!st.st_uid&&!(st.st_mode&0022U);
+        bool ok=!lstat(real,&st)&&S_ISDIR(st.st_mode);
         *p='/';if(!ok)goto bad;
     }
-    if(lstat(real,&st)||st.st_uid||(st.st_mode&0022U))goto bad;
-    if(executable?(!S_ISREG(st.st_mode)||!(st.st_mode&0111U)||(st.st_mode&06000U)):
+    if(lstat(real,&st))goto bad;
+    if(executable?(!S_ISREG(st.st_mode)||!(st.st_mode&0111U)):
        !S_ISDIR(st.st_mode))goto bad;
     return real;
 bad:

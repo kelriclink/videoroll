@@ -216,10 +216,10 @@ static blob readiness(vr_resource_runtime *r,int64_t deadline,const atomic_bool 
     int dir=nofollow(AT_FDCWD,*path?path:"/",O_PATH|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     if(dir<0)return (blob){0};
     struct stat st;int fd=-1;
-    if(!fstat(dir,&st)&&st.st_uid==0&&!(st.st_mode&0022U))
+    if(!fstat(dir,&st))
         fd=nofollow(dir,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     close(dir);blob b={0};
-    if(fd>=0){if(!fstat(fd,&st)&&st.st_uid==0&&!(st.st_mode&0022U)&&S_ISREG(st.st_mode))
+    if(fd>=0){if(!fstat(fd,&st)&&S_ISREG(st.st_mode))
         b=read_bounded(fd,4096U,deadline,cancel);close(fd);}
     return b;
 #endif

@@ -29,7 +29,7 @@ static int lock_at(int dir, const char *name, bool create, bool exclusive) {
     struct stat meta;
     int cause=0;
     if (fstat(fd,&meta)<0) cause=errno;
-    else if (!S_ISREG(meta.st_mode) || meta.st_nlink!=1) cause=EINVAL;
+    else if (!S_ISREG(meta.st_mode)) cause=EINVAL;
     if (cause) {close(fd);errno=cause;return -1;}
     return fd;
 }
@@ -156,7 +156,7 @@ static bool read_memory_sample(const char *pci,uint64_t *total,uint64_t *used) {
     struct stat meta;
     struct timespec now;
     ssize_t n=-1;
-    if (fstat(fd,&meta)==0&&S_ISREG(meta.st_mode)&&meta.st_uid==0&&!(meta.st_mode&0022)&&
+    if (fstat(fd,&meta)==0&&S_ISREG(meta.st_mode)&&
         meta.st_size>0&&(uintmax_t)meta.st_size<sizeof(value)&&clock_gettime(CLOCK_REALTIME,&now)==0)
         n=read(fd,value,sizeof(value));
     close(fd);

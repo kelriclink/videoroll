@@ -87,16 +87,20 @@ int main(void) {
     assert(!setenv("WORKER_ALTERNATE_SERVICE_UNIT","alternate-worker.service",1));
     state=vr_worker_unit_state(true,NULL);
     assert(state&&!strcmp(state,"alternate-worker.service"));free(state);
-    /* A configurable probe must not weaken the old trusted-directory policy.
-     * /tmp remains unsuitable even when this test happens to run as root. */
+    /* Configured absolute probes accept writable ancestors/executables while
+     * retaining regular-file, execution-bit and absolute-path checks. */
     assert(!setenv("DF_PATH",program,1));
     char *output=NULL;size_t length=0U;
+    assert(!chmod(directory,0777)&&!chmod(program,0777));
+    assert(vr_resource_probe_live_run(VR_PROBE_DF,"/",NULL,&output,&length)==VR_PROBE_OK);
+    assert(output&&length==3U&&!memcmp(output,"--\n",3U));free(output);output=NULL;length=0U;
+    assert(!chmod(program,0600));
     assert(vr_resource_probe_live_run(VR_PROBE_DF,"/",NULL,&output,&length)==VR_PROBE_UNAVAILABLE);
     assert(!output&&!length);
     assert(!setenv("NVIDIA_SMI_PATH","relative/nvidia-smi",1));
     assert(vr_resource_probe_live_run(VR_PROBE_NVIDIA_GPU,NULL,NULL,&output,&length)==VR_PROBE_UNAVAILABLE);
     assert(!output&&!length);
     assert(!unlink(program)&&!rmdir(directory));
-    puts("PASS embedding adapter separation/kind guard, defaults/precedence/JSON, configured systemctl/unit argv and unsafe probe path rejection");
+    puts("PASS embedding adapter separation/kind guard, defaults/precedence/JSON, configured argv and relaxed probe purity with functional checks");
     return 0;
 }

@@ -149,7 +149,7 @@ static bool checkpoint_path_missing(int dir,const char *name){
 static bool checkpoint_inode(vr_remote_asr_normalized *n,const vr_remote_asr_wire_owner *o,const char *name,const struct stat *expected){
     struct stat s;
     return checkpoint_workspace(n,o)&&!fstatat(o->checkpoint_workspace_fd,name,&s,AT_SYMLINK_NOFOLLOW)&&
-        S_ISREG(s.st_mode)&&s.st_nlink==1&&s.st_dev==expected->st_dev&&s.st_ino==expected->st_ino&&
+        S_ISREG(s.st_mode)&&s.st_dev==expected->st_dev&&s.st_ino==expected->st_ino&&
         s.st_size==expected->st_size&&s.st_uid==expected->st_uid&&s.st_gid==expected->st_gid&&s.st_mode==expected->st_mode&&
        s.st_mtim.tv_sec==expected->st_mtim.tv_sec&&s.st_mtim.tv_nsec==expected->st_mtim.tv_nsec;
 }
@@ -217,8 +217,7 @@ static norm_checkpoint_state checkpoint_write(vr_remote_asr_normalized *n,vr_rem
     }
     fd=openat(dir,n->checkpoint_temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if(fd<0){free(body);return CHECKPOINT_HELD;}
-    if(fstat(fd,&inode)||!S_ISREG(inode.st_mode)||inode.st_nlink!=1||inode.st_size!=0||
-       inode.st_uid!=geteuid()||(inode.st_mode&0777)!=0600)goto unknown;
+    if(fstat(fd,&inode)||!S_ISREG(inode.st_mode)||inode.st_size!=0)goto unknown;
     owned=true;n->checkpoint_dev=(uint64_t)inode.st_dev;n->checkpoint_ino=(uint64_t)inode.st_ino;
     size_t sent=0;
     while(sent<bytes){
@@ -227,7 +226,7 @@ static norm_checkpoint_state checkpoint_write(vr_remote_asr_normalized *n,vr_rem
         if(m<0&&errno==EINTR)continue;
         if(m<=0||(size_t)m>bytes-sent)goto unknown;sent+=(size_t)m;
     }
-    if(fsync(fd)||fstat(fd,&inode)||inode.st_nlink!=1||inode.st_size<0||(uint64_t)inode.st_size!=bytes||
+    if(fsync(fd)||fstat(fd,&inode)||inode.st_size<0||(uint64_t)inode.st_size!=bytes||
        (uint64_t)inode.st_dev!=n->checkpoint_dev||(uint64_t)inode.st_ino!=n->checkpoint_ino)goto unknown;
     /* A failed close is never retried against a possibly reused descriptor. */
     {int closing=fd;fd=-1;if(close(closing)){n->checkpoint_temp_failed_close_fd=closing;goto unknown;}}

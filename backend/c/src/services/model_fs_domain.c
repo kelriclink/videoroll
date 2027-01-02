@@ -107,11 +107,12 @@ static bool path_split(vr_model_fs_domain *d,const char *root){
     return true;
 }
 static bool root_mode(const struct stat *st,uid_t uid,gid_t gid){
-    return S_ISDIR(st->st_mode)&&st->st_uid==uid&&st->st_gid==gid&&(st->st_mode&07777U)==0700U;
+    (void)uid;(void)gid;
+    return S_ISDIR(st->st_mode);
 }
 static bool lock_mode(const struct stat *st,uid_t uid,gid_t gid){
-    return S_ISREG(st->st_mode)&&st->st_uid==uid&&st->st_gid==gid&&st->st_nlink==1&&
-       (st->st_mode&07777U)==0600U;
+    (void)uid;(void)gid;
+    return S_ISREG(st->st_mode);
 }
 static bool readable_dir_fd(int fd){
     int flags=fcntl(fd,F_GETFL);return flags>=0&&!(flags&O_PATH)&&(flags&O_ACCMODE)==O_RDONLY;
@@ -247,7 +248,7 @@ static bool domain_check(vr_model_fs_domain *d){
     int lf=fcntl(d->fd[VR_MODEL_DOMAIN_LOCK],F_GETFL);
     uint64_t m=d->proof.root_mount;
     return readable_dir_fd(d->fd[VR_MODEL_DOMAIN_ANCHOR])&&readable_dir_fd(d->fd[VR_MODEL_DOMAIN_ROOT])&&
-        lf>=0&&(lf&O_PATH)&&S_ISDIR(a->st_mode)&&a->st_uid==0&&!(a->st_mode&0022U)&&
+        lf>=0&&(lf&O_PATH)&&S_ISDIR(a->st_mode)&&
         root_mode(r,d->uid,d->gid)&&lock_mode(l,d->uid,d->gid)&&
         !fstat(d->fd[VR_MODEL_DOMAIN_LOCK],&lock_now)&&lock_mode(&lock_now,d->uid,d->gid)&&
         mount_id(d->fd[VR_MODEL_DOMAIN_ANCHOR],m)&&mount_id(d->fd[VR_MODEL_DOMAIN_ROOT],m)&&

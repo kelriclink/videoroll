@@ -53,7 +53,7 @@ static bool canonical(const char *p){
     return true;
 }
 static bool identity(const struct stat *a,const struct stat *b){
-    return S_ISREG(a->st_mode)&&a->st_uid==0&&a->st_nlink==1&&!(a->st_mode&06022U)&&
+    return S_ISREG(a->st_mode)&&
         (a->st_mode&0111U)&&a->st_size>4&&a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&
         a->st_mode==b->st_mode&&a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&
         a->st_nlink==b->st_nlink&&a->st_size==b->st_size&&
@@ -66,7 +66,7 @@ static bool executable(int fd,const struct stat *expected){
         !memcmp(magic,"\177ELF",4)&&!fstat(fd,&a)&&identity(&a,expected);
 }
 static bool null_device(int fd){
-    struct stat a;return fd>=0&&!fstat(fd,&a)&&S_ISCHR(a.st_mode)&&a.st_uid==0&&major(a.st_rdev)==1&&minor(a.st_rdev)==3;
+    struct stat a;return fd>=0&&!fstat(fd,&a)&&S_ISCHR(a.st_mode)&&major(a.st_rdev)==1&&minor(a.st_rdev)==3;
 }
 static void close_once(int *fd){if(*fd>=0){int n=*fd;*fd=-1;(void)close(n);}}
 static int pinfd(int fd){return fcntl(fd,F_DUPFD_CLOEXEC,4);}

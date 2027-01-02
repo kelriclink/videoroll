@@ -284,7 +284,7 @@ static bool asr_json_depth_ok(const char *body,size_t bytes) {
 static vr_json_document *worker_status(int fd){
     vr_json_document *doc=NULL;
     struct stat st;
-    if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&077)||st.st_nlink!=1||
+    if(fstat(fd,&st)||!S_ISREG(st.st_mode)||
        st.st_size<=0||st.st_size>65536||flock(fd,LOCK_SH|LOCK_NB)==0||errno!=EWOULDBLOCK)return NULL;
     size_t n=(size_t)st.st_size;char *body=malloc(n);
     vr_error ignored={0};

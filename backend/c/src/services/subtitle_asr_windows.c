@@ -91,7 +91,7 @@ static void clear_journal(vr_subtitle_execution *s,unsigned index,const char *fi
     if(fd<0)return;
     char name[128];struct stat st;
     snprintf(name,sizeof(name),"input-%05u-%s.wav.cuda-batches.json",index,fingerprint);
-    if(!fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)&&S_ISREG(st.st_mode)&&st.st_nlink==1&&st.st_uid==geteuid())
+    if(!fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)&&S_ISREG(st.st_mode))
         (void)unlinkat(fd,name,0);
     close(fd);
 }

@@ -120,7 +120,7 @@ static norm_cache_state cache_parse(vr_remote_asr_normalized *n,const vr_remote_
     return cache_decode(n,o);
 }
 static bool cache_same_inode(const struct stat *a,const struct stat *b){
-    return S_ISREG(b->st_mode)&&b->st_nlink==1&&a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&
+    return S_ISREG(b->st_mode)&&a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&
         a->st_size==b->st_size&&a->st_mode==b->st_mode&&a->st_uid==b->st_uid&&a->st_gid==b->st_gid&&
         a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
         a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
@@ -193,7 +193,7 @@ static vr_remote_asr_normalized *cache_probe(vr_remote_asr_admission *a,const vr
         return n;
     }
     struct stat before,after;char *body=NULL;size_t bytes=0;bool complete=false;
-    if(fstat(pin,&before)||!S_ISREG(before.st_mode)||before.st_nlink!=1||before.st_size<0||
+    if(fstat(pin,&before)||!S_ISREG(before.st_mode)||before.st_size<0||
        (uint64_t)before.st_size>CHECKPOINT_BODY_MAX||!cache_pin_mount(o,pin))goto finish;
     n->checkpoint_dev=(uint64_t)before.st_dev;n->checkpoint_ino=(uint64_t)before.st_ino;
     if(!cache_named(n,o,&before)){if(n->checkpoint_walk_uncertain)goto unknown;goto finish;}

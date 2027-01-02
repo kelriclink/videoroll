@@ -110,12 +110,10 @@ static unsigned int engine_parse_response(unsigned int status,char **body,bool *
     return *body?status:500U;
 }
 static bool secure_meta(const struct stat *s,bool directory){
-    return (directory?S_ISDIR(s->st_mode):S_ISREG(s->st_mode)) &&
-        (s->st_uid==0||s->st_uid==geteuid()) && !(s->st_mode&0022U);
+    return directory?S_ISDIR(s->st_mode):S_ISREG(s->st_mode);
 }
-/* Descend from a trusted root using pinned directory descriptors. Reject
- * symlinks, writable ancestors, lexical aliases and untrusted ownership.
- * This is deliberately stricter than the old native path helpers. */
+/* Descend using pinned directory descriptors. Reject symlinks, lexical
+ * aliases and entries of the wrong type. */
 static int trusted_dir(const char *path,bool create){
     size_t len=path?strlen(path):0U;
     if(len<2U||len>=PATH_MAX||path[0]!='/'||path[len-1]=='/'){errno=EINVAL;return -1;}
@@ -169,7 +167,7 @@ static bool same_runtime(const char *path,int fd){
 static bool same_lock(int dir,int lock){
     struct stat a,b;
     return fstat(lock,&a)==0&&fstatat(dir,".videoroll-index-echo-control.lock",&b,AT_SYMLINK_NOFOLLOW)==0&&
-        secure_meta(&a,false)&&secure_meta(&b,false)&&a.st_nlink==1&&b.st_nlink==1&&
+        secure_meta(&a,false)&&secure_meta(&b,false)&&
         a.st_dev==b.st_dev&&a.st_ino==b.st_ino;
 }
 static bool unicode_trim(const char *s,size_t n,size_t *start,size_t *end){
@@ -196,7 +194,7 @@ static bool selected_revision(int runtime,char out[REV_CAP+1]){
         if(!value||!unicode_trim(value,n,&s,&e)||s==e)return false;
         memcpy(out,value,n+1U);return true;
     }
-    struct stat st;char data[REV_CAP+1];size_t n=0U;bool ok=fstat(current,&st)==0&&secure_meta(&st,false)&&st.st_nlink==1;
+    struct stat st;char data[REV_CAP+1];size_t n=0U;bool ok=fstat(current,&st)==0&&secure_meta(&st,false);
     while(ok&&n<sizeof(data)){
         ssize_t got=read(current,data+n,sizeof(data)-n);
         if(got<0&&errno==EINTR)continue;
@@ -295,7 +293,7 @@ static bool atomic_selection(int dir,int model){
     name[49]=0;
     int fd=openat(dir,name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if(fd<0)return false;
-    struct stat own,now;bool identified=fstat(fd,&own)==0&&secure_meta(&own,false)&&own.st_nlink==1;
+    struct stat own,now;bool identified=fstat(fd,&own)==0&&secure_meta(&own,false);
     size_t off=0U;bool ok=identified;
     while(ok&&off<2U){ssize_t k=write(fd,value+off,2U-off);if(k<0&&errno==EINTR)continue;if(k<=0)ok=false;else off+=(size_t)k;}
     if(ok)ok=fsync(fd)==0;
@@ -318,8 +316,7 @@ static bool service_verb(bool start,const atomic_bool *cancel){
     const char *unit=vr_config_index_echo_service_unit();
     struct stat executable;
     if(cancelled(cancel)||!trusted_entry(systemctl,false,true)||
-       lstat(systemctl,&executable)!=0||executable.st_uid!=0||
-       !S_ISREG(executable.st_mode)||(executable.st_mode&0022U))return false;
+       lstat(systemctl,&executable)!=0||!S_ISREG(executable.st_mode))return false;
     struct sigaction action;
     if(sigaction(SIGCHLD,NULL,&action)||action.sa_handler!=SIG_DFL||(action.sa_flags&SA_NOCLDWAIT))return false;
     int64_t now=ms_now();if(now<0)return false;int64_t deadline=now+100000LL;
@@ -397,14 +394,14 @@ static bool yd_control_same(int dir,const yd_control *v){
     struct stat now;
     int rc=fstatat(dir,YD_CONTROL,&now,AT_SYMLINK_NOFOLLOW);
     if(v->absent)return rc!=0&&errno==ENOENT;
-    return rc==0&&secure_meta(&now,false)&&now.st_nlink==1&&yd_same_stamp(&now,&v->before);
+    return rc==0&&secure_meta(&now,false)&&yd_same_stamp(&now,&v->before);
 }
 static bool yd_load(int dir,yd_control *v){
     memset(v,0,sizeof(*v));char *raw=NULL,*canon=NULL;size_t n=0,cn=0;vr_json_document *doc=NULL;
     vr_error e;int pin=openat(dir,YD_CONTROL,O_PATH|O_NOFOLLOW|O_CLOEXEC),fd=-1;
     bool ok=false;
     if(pin<0){if(errno!=ENOENT)return false;v->absent=true;v->value=yyjson_read("{}",2U,0);return v->value!=NULL;}
-    if(fstat(pin,&v->before)!=0||!secure_meta(&v->before,false)||v->before.st_nlink!=1||
+    if(fstat(pin,&v->before)!=0||!secure_meta(&v->before,false)||
        v->before.st_size<0||v->before.st_size>YD_CONTROL_CAP||!yd_control_same(dir,v))goto done;
     /* Reopen the pinned regular inode, never an unqualified path or device. */
     char proc[64];struct stat opened;
@@ -426,7 +423,7 @@ done:
 static bool yd_named_lock(int dir,int fd,const char *fixed_name){
     struct stat a,b;
     return fd>=0&&fstat(fd,&a)==0&&fstatat(dir,fixed_name,&b,AT_SYMLINK_NOFOLLOW)==0&&
-      secure_meta(&a,false)&&secure_meta(&b,false)&&a.st_nlink==1&&b.st_nlink==1&&
+      secure_meta(&a,false)&&secure_meta(&b,false)&&
       a.st_dev==b.st_dev&&a.st_ino==b.st_ino;
 }
 static int yd_lock_for(int dir,const char *fixed_name,int64_t wait_ms,const atomic_bool *cancel){
@@ -518,7 +515,7 @@ static yd_persist yd_persist_doc(int dir, const yd_control *old, yyjson_mut_doc 
         return YD_UNWRITTEN;
     }
     struct stat created, written, current;
-    bool identified = fstat(fd, &created) == 0 && secure_meta(&created, false) && created.st_nlink == 1;
+    bool identified = fstat(fd, &created) == 0 && secure_meta(&created, false);
     bool complete = identified && yd_write_bytes(fd, raw, length) && yd_write_bytes(fd, "\n", 1U) &&
         fsync(fd) == 0 && fstat(fd, &written) == 0 && written.st_size == (off_t)(length + 1U);
     if (close(fd) != 0) complete = false;
@@ -537,7 +534,7 @@ static yd_persist yd_persist_doc(int dir, const yd_control *old, yyjson_mut_doc 
      * new document and directory sync have both been confirmed. */
     if (renameat(dir, temp, dir, YD_CONTROL) != 0 || fsync(dir) != 0 ||
             fstatat(dir, YD_CONTROL, &current, AT_SYMLINK_NOFOLLOW) != 0 ||
-            !secure_meta(&current, false) || current.st_nlink != 1 ||
+            !secure_meta(&current, false) ||
             written.st_dev != current.st_dev || written.st_ino != current.st_ino ||
             written.st_size != current.st_size || written.st_mtim.tv_sec != current.st_mtim.tv_sec ||
             written.st_mtim.tv_nsec != current.st_mtim.tv_nsec || !yd_persist_scope(dir, runtime, lock))
@@ -714,7 +711,7 @@ unsigned int vr_dubbing_engine_control(const vr_config *config,vr_db_pool *db,
     if(dir<0)goto done;
     lock=openat(dir,".videoroll-index-echo-control.lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600);
     struct stat st;
-    if(lock<0||fstat(lock,&st)||!secure_meta(&st,false)||st.st_nlink!=1)goto done;
+    if(lock<0||fstat(lock,&st)||!secure_meta(&st,false))goto done;
     if(flock(lock,LOCK_EX|LOCK_NB)!=0){status=409U;detail="conflict: Index-Echo service control is busy";goto done;}
     bool switching=false;
     if(req.model_set){

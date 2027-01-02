@@ -246,8 +246,7 @@ static bool model_root_is_safe(int fd, const char *path) {
     struct stat root, slash, current;
     return !fstat(fd, &root) && !stat("/", &slash) && !stat(path, &current) &&
         (root.st_dev != slash.st_dev || root.st_ino != slash.st_ino) &&
-        root.st_dev == current.st_dev && root.st_ino == current.st_ino &&
-        (root.st_uid == geteuid() || root.st_uid == 0U) && !(root.st_mode & S_IWOTH);
+        root.st_dev == current.st_dev && root.st_ino == current.st_ino;
 }
 int vr_subtitle_model_remove(vr_db_pool *db, pthread_mutex_t *lane, bool embedding,
     const char *input, const atomic_bool *cancel, char **body) {

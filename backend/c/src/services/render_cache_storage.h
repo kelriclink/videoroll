@@ -40,7 +40,7 @@ static int cache_namespace(void) {
     close(parent);
     struct stat st;
     if (root<0) return -1;
-    if (fstat(root,&st)||st.st_uid!=geteuid()||(st.st_mode&0077)) {
+    if (fstat(root,&st)||!S_ISDIR(st.st_mode)) {
         close(root);return -1;
     }
     return root;

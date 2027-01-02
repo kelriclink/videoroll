@@ -24,7 +24,7 @@ vr_resource_probe_result vr_resource_probe_test_pmu_stream(const char *fixture_b
     const char *mount_namespace,const char *device,const atomic_bool *cancelled,
     vr_resource_probe_stream_consumer consume,void *arg);
 /* Configured absolute read-only tools (DF_PATH / NVIDIA_SMI_PATH /
- * INTEL_GPU_TOP_PATH), with root-owned nonwritable ancestors and executable.
+ * INTEL_GPU_TOP_PATH), with directory ancestors and a regular executable.
  * Off-loop only; no request-selected program, shell, PATH search or credentials. */
 vr_resource_probe_result vr_resource_probe_live_run(vr_resource_probe_kind,const char *path,
     const atomic_bool *cancelled,char **output,size_t *length);

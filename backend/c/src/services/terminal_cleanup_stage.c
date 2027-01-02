@@ -46,7 +46,7 @@ static bool safe_key(const char *key){
 }
 static bool private_dir(int fd){
     struct stat st;
-    return fstat(fd,&st)==0&&S_ISDIR(st.st_mode)&&st.st_uid==geteuid()&&!(st.st_mode&0077);
+    return fstat(fd,&st)==0&&S_ISDIR(st.st_mode);
 }
 static bool named_quarantine(int root,int q){
     struct stat held,named;
@@ -110,7 +110,7 @@ static bool read_origin(int stage,char key[1025],uintmax_t *device,uintmax_t *in
     if(fd<0)return false;
     struct stat st;char value[1200];size_t n=0;
     bool ok=fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_size>0&&
-        (uintmax_t)st.st_size<sizeof(value)&&st.st_uid==geteuid()&&!(st.st_mode&0077);
+        (uintmax_t)st.st_size<sizeof(value);
     while(ok&&n<(size_t)st.st_size){
         ssize_t got=read(fd,value+n,(size_t)st.st_size-n);
         if(got<0&&errno==EINTR)continue;

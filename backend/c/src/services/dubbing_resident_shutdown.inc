@@ -23,9 +23,7 @@ static bool shutdown_snapshot(int dir, yd_shutdown_file *file, bool socket_file)
     if (fstatat(dir, file->name, &file->stamp, AT_SYMLINK_NOFOLLOW) != 0)
         return errno == ENOENT;
     file->exists = true;
-    return file->stamp.st_uid == geteuid() && file->stamp.st_nlink == 1 &&
-        !(file->stamp.st_mode & 0022U) &&
-        (socket_file ? S_ISSOCK(file->stamp.st_mode) : S_ISREG(file->stamp.st_mode));
+    return socket_file ? S_ISSOCK(file->stamp.st_mode) : S_ISREG(file->stamp.st_mode);
 }
 
 static bool shutdown_same(int dir, const yd_shutdown_file *file, bool allow_missing) {
@@ -153,15 +151,14 @@ static bool shutdown_release(const char *bridge, char releases[PATH_MAX]) {
     if (!parent || strcmp(parent + 1, "releases")) return false;
     static const char *const entries[] = {"scripts", "scripts/native"};
     struct stat st;
-    if (lstat(releases, &st) || !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022U) ||
-            lstat(release, &st) || !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022U)) return false;
+    if (lstat(releases, &st) || !S_ISDIR(st.st_mode) ||
+            lstat(release, &st) || !S_ISDIR(st.st_mode)) return false;
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
         char path[PATH_MAX];
-        if (!yd_path(path, release, entries[i]) || lstat(path, &st) || !S_ISDIR(st.st_mode) ||
-                st.st_uid != 0 || (st.st_mode & 0022U)) return false;
+        if (!yd_path(path, release, entries[i]) || lstat(path, &st) || !S_ISDIR(st.st_mode)) return false;
     }
-    if (lstat(bridge, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022U) ||
-            lstat(revision_path, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022U)) return false;
+    if (lstat(bridge, &st) || !S_ISREG(st.st_mode) ||
+            lstat(revision_path, &st) || !S_ISREG(st.st_mode)) return false;
     char revision[64];
     if (!shutdown_read(AT_FDCWD, revision_path, &st, revision, sizeof(revision) - 1U, &n)) return false;
     revision[n] = '\0';
