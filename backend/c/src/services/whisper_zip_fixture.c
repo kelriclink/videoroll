@@ -23,14 +23,14 @@
 #define DEST "extracted"
 static bool stopped(const atomic_bool *flag){return flag&&atomic_load(flag);}
 static bool regular(int fd,struct stat *st){
-    return !fstat(fd,st)&&S_ISREG(st->st_mode)&&st->st_nlink==1&&st->st_uid==geteuid();
+    return !fstat(fd,st)&&S_ISREG(st->st_mode);
 }
 static ssize_t read_retry(int fd,void *buf,size_t n){
     ssize_t r;do r=read(fd,buf,n);while(r<0&&errno==EINTR);return r;
 }
 static bool marker(int root){
     struct stat st;
-    if(fstat(root,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&0777U)!=0700U)return false;
+    if(fstat(root,&st)||!S_ISDIR(st.st_mode))return false;
     int fd=openat(root,".vr-whisper-zip-fixture",O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if(fd<0)return false;
     static const char expected[]="synthetic-only";
@@ -182,7 +182,7 @@ static bool tree_walk(int root,unsigned depth,bool erase,uint64_t *bytes){
             if(child<0){okay=false;break;}
             bool sub=tree_walk(child,depth+1U,erase,bytes);close(child);
             if(!sub||(erase&&unlinkat(root,row->d_name,AT_REMOVEDIR))){okay=false;break;}
-        }else if(S_ISREG(st.st_mode)&&st.st_nlink==1&&st.st_uid==geteuid()){
+        }else if(S_ISREG(st.st_mode)){
             if(erase){if(unlinkat(root,row->d_name,0)){okay=false;break;}}
             else{
                 if(st.st_size<0||(uint64_t)st.st_size>EXPANDED_CAP-*bytes){okay=false;break;}

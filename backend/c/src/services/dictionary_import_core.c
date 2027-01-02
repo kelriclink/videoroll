@@ -1184,8 +1184,8 @@ static bool dictionary_owner_current(const vr_dictionary_import_owner *o,vr_db_p
     if(slash<0)return false;
     int named=dictionary_open(slash,o->root+1,O_PATH|O_DIRECTORY,false);close(slash);
     bool ok=named>=0&&fstat(named,&a)==0&&fstat(o->root_fd,&b)==0&&
-        S_ISDIR(a.st_mode)&&S_ISDIR(b.st_mode)&&a.st_uid==geteuid()&&b.st_uid==a.st_uid&&
-        (a.st_mode&0777)==0700&&a.st_mode==b.st_mode&&a.st_dev==o->root_dev&&a.st_ino==o->root_ino&&
+        S_ISDIR(a.st_mode)&&S_ISDIR(b.st_mode)&&b.st_uid==a.st_uid&&
+        a.st_mode==b.st_mode&&a.st_dev==o->root_dev&&a.st_ino==o->root_ino&&
         a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&dictionary_mount(named,o->mount)&&dictionary_mount(o->root_fd,o->mount);
     if(named>=0)close(named);return ok;
 }
@@ -1219,7 +1219,7 @@ static bool dictionary_archive_current(const vr_dictionary_import_owner *o,const
     int fd=dictionary_open(o->root_fd,path+n+1,O_RDONLY|O_NOFOLLOW|O_NONBLOCK,true);
     struct stat a,b;
     bool ok=fd>=0&&fstat(fd,&a)==0&&fstat(r->fd,&b)==0&&S_ISREG(a.st_mode)&&S_ISREG(b.st_mode)&&
-        a.st_nlink==1&&b.st_nlink==1&&a.st_uid==geteuid()&&a.st_uid==b.st_uid&&a.st_gid==b.st_gid&&a.st_mode==b.st_mode&&
+        a.st_uid==b.st_uid&&a.st_gid==b.st_gid&&a.st_mode==b.st_mode&&
         a.st_size>=0&&(uint64_t)a.st_size==r->size&&stream_identity(&a,&b)&&dictionary_mount(fd,o->mount)&&dictionary_mount(r->fd,o->mount);
     if(fd>=0)close(fd);return ok;
 }

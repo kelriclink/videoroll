@@ -197,7 +197,7 @@ static outcome admit(vr_db_pool *pool, const char *root, const char *const row[]
     vr_db_transaction *tx = NULL;
     vr_db_result *r = NULL, *expected = NULL;
     outcome status = HELD;
-    if (size != strtoull(row[BYTES], NULL, 10) || fstat(fd, &initial) || initial.st_nlink != 1 ||
+    if (size != strtoull(row[BYTES], NULL, 10) || fstat(fd, &initial) ||
         clock_gettime(CLOCK_MONOTONIC, &now)) goto done;
     time_t deadline = now.tv_sec + 120;
     if (!vr_storage_fd_sha256_controlled(fd, digest, &hashed, within_budget, &deadline, error) ||

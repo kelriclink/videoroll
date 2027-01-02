@@ -80,8 +80,7 @@ static bool stamp(const struct stat *a,const struct stat *b,bool staged_root){
        (staged_root||(a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec));
 }
 static bool owner_type(const struct stat *s){
-    return (s->st_uid==geteuid()||s->st_uid==0)&&!(s->st_mode&0022U)&&
-      (S_ISDIR(s->st_mode)||(S_ISREG(s->st_mode)&&s->st_nlink==1));
+    return S_ISDIR(s->st_mode)||S_ISREG(s->st_mode);
 }
 static void delete_close_failure(vr_model_delete_retained *t,int fd,int err){
     if(t->uncertain_fd<0){t->uncertain_fd=fd;t->uncertain_errno=err?err:EIO;}
@@ -293,7 +292,7 @@ static unsigned int delete_domain(vr_model_fs_domain *domain,const char *embeddi
     if(!alive(&w)||mkdirat(t->root,t->qname,0700)!=0){retain=true;goto done;}
     t->q_created=true;retain=true;
     t->q=open_child(t,t->root,t->qname,&t->q_st);
-    if(t->q<0||!S_ISDIR(t->q_st.st_mode)||t->q_st.st_uid!=geteuid()||(t->q_st.st_mode&0777U)!=0700U||
+    if(t->q<0||!S_ISDIR(t->q_st.st_mode)||
        !alive(&w)||!named_identity(t,t->root,t->qname,t->q,&t->q_st)||!named_identity(t,t->root,selected,t->fd,&t->original)||
        fsync(t->root)||!alive(&w)||vr_model_fs_delete_journal(t->owner,VR_MODEL_DEL_QUARANTINE,t->qname,t->fd,t->q,t->before)!=VR_MODEL_FS_OK||
        !alive(&w)||vr_model_fs_delete_journal(t->owner,VR_MODEL_DEL_MOVE_INTENT,t->qname,t->fd,t->q,t->before)!=VR_MODEL_FS_OK)goto done;

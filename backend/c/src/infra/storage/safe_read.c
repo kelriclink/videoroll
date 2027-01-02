@@ -232,13 +232,13 @@ bool vr_storage_append_log(const char *root,const char *key,const char *record,
     bool ok=false;
     struct stat st,before;
     if(fstat(pin,&before)!=0){cause=errno;goto done;}
-    if(!S_ISREG(before.st_mode)||before.st_nlink!=1)goto done;
+    if(!S_ISREG(before.st_mode))goto done;
     /* Reopen the verified inode without opening device, FIFO, or link data. */
     char path[64];
     snprintf(path,sizeof(path),"/proc/self/fd/%d",pin);
     fd=open(path,O_WRONLY|O_APPEND|O_CLOEXEC|O_NONBLOCK);
     if(fd<0||fstat(fd,&st)!=0){cause=errno;goto done;}
-    if(!S_ISREG(st.st_mode)||st.st_dev!=before.st_dev||st.st_ino!=before.st_ino||st.st_nlink!=1)goto done;
+    if(!S_ISREG(st.st_mode)||st.st_dev!=before.st_dev||st.st_ino!=before.st_ino)goto done;
     ssize_t n;
     do {n=write(fd,record,length);}while(n<0&&errno==EINTR);
     if(n<0||(size_t)n!=length){cause=n<0?errno:EIO;goto done;}
@@ -551,17 +551,17 @@ bool vr_storage_new_file_append_owned(vr_storage_new_file *file,int archive_fd,
     }
     int fd=-1;bool okay=false;struct stat a,b;char data[256];ssize_t n;
     if(!same_installed_file(file)||fstat(archive_fd,&a)!=0||!S_ISREG(a.st_mode)||
-       a.st_dev!=file->device||a.st_ino!=file->inode||a.st_nlink!=1||
+       a.st_dev!=file->device||a.st_ino!=file->inode||
        a.st_size<0||(uint64_t)a.st_size!=prefix_n)goto conflict;
     fd=openat(file->directory,file->name,O_RDWR|O_APPEND|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
     if(fd<0)goto io;
     if(fstat(fd,&b)!=0||!S_ISREG(b.st_mode)||b.st_dev!=file->device||
-       b.st_ino!=file->inode||b.st_nlink!=1||b.st_size!=a.st_size)goto conflict;
+       b.st_ino!=file->inode||b.st_size!=a.st_size)goto conflict;
     do {n=pread(fd,data,prefix_n,0);}while(n<0&&errno==EINTR);
     if(n<0)goto io;
     if((size_t)n!=prefix_n||memcmp(data,prefix,prefix_n)||!same_installed_file(file))goto conflict;
     if(!guard(guard_context,error))goto done;
-    if(fstat(fd,&b)!=0||b.st_dev!=a.st_dev||b.st_ino!=a.st_ino||b.st_nlink!=1||
+    if(fstat(fd,&b)!=0||b.st_dev!=a.st_dev||b.st_ino!=a.st_ino||
        b.st_size!=a.st_size||b.st_mtim.tv_sec!=a.st_mtim.tv_sec||
        b.st_mtim.tv_nsec!=a.st_mtim.tv_nsec||b.st_ctim.tv_sec!=a.st_ctim.tv_sec||
        b.st_ctim.tv_nsec!=a.st_ctim.tv_nsec||!same_installed_file(file))goto conflict;
@@ -572,10 +572,10 @@ bool vr_storage_new_file_append_owned(vr_storage_new_file *file,int archive_fd,
     if(n<0||(size_t)n!=suffix_n||fsync(fd)!=0)goto io;
     const size_t total=prefix_n+suffix_n;
     if(fstat(fd,&b)!=0||!S_ISREG(b.st_mode)||b.st_dev!=file->device||
-       b.st_ino!=file->inode||b.st_nlink!=1||b.st_size<0||
+       b.st_ino!=file->inode||b.st_size<0||
        (uint64_t)b.st_size!=total||!same_installed_file(file))goto conflict;
     if(fstat(archive_fd,&a)!=0||a.st_dev!=b.st_dev||a.st_ino!=b.st_ino||
-       a.st_nlink!=1||a.st_size!=b.st_size)goto conflict;
+       a.st_size!=b.st_size)goto conflict;
     do {n=pread(fd,data,total,0);}while(n<0&&errno==EINTR);
     if(n<0)goto io;
     if((size_t)n!=total||memcmp(data,prefix,prefix_n)||

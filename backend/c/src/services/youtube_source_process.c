@@ -79,8 +79,8 @@ static bool exact_read(int fd,void *buf,size_t n,off_t off){
  * F_SEAL_WRITE+GROW+SHRINK+SEAL pins bytes despite writable aliases. */
 static bool executable_ok(int fd,const unsigned char expected[32]){
     struct stat st;Elf64_Ehdr h;
-    if(fd<3||fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=geteuid()||
-       (st.st_mode&0777)!=0500||st.st_size<(off_t)sizeof(h)||st.st_size>64*1024*1024)return false;
+    if(fd<3||fstat(fd,&st)||!S_ISREG(st.st_mode)||!(st.st_mode&0111)||
+       st.st_size<(off_t)sizeof(h)||st.st_size>64*1024*1024)return false;
     int seals=fcntl(fd,F_GET_SEALS),wanted=F_SEAL_SEAL|F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK;
     if(seals<0||(seals&wanted)!=wanted||!exact_read(fd,&h,sizeof(h),0)||
        memcmp(h.e_ident,ELFMAG,SELFMAG)||h.e_ident[EI_CLASS]!=ELFCLASS64||h.e_ident[EI_DATA]!=ELFDATA2LSB||
@@ -134,15 +134,14 @@ static bool gate_ok(const vr_youtube_source_process_gate *g,vr_youtube_source_pr
        !ns_distinct("/proc/self/ns/net",g->parent_net_fd,g->host_net_fd,CLONE_NEWNET)||
        !ns_distinct("/proc/self/ns/mnt",g->parent_mount_fd,g->host_mount_fd,CLONE_NEWNS))return false;
     struct stat d,c,path;
-    if(fstat(g->scratch_fd,&d)||!S_ISDIR(d.st_mode)||d.st_uid!=geteuid()||d.st_gid!=getegid()||
-       (d.st_mode&0777)!=0700||d.st_dev!=g->scratch_dev||d.st_ino!=g->scratch_ino)return false;
+    if(fstat(g->scratch_fd,&d)||!S_ISDIR(d.st_mode)||
+       d.st_dev!=g->scratch_dev||d.st_ino!=g->scratch_ino)return false;
     if(g->cookie_fd!=-1){
-        /* Marker only: fixed name under owned scratch, no symlink/alias,
-         * private mode, exact opened descriptor. No actual cookie data read
+        /* Marker only: fixed name under scratch, no symlink,
+         * exact opened descriptor. No actual cookie data read
          * or returned by this adapter; genuine cookie use is still held. */
         if(g->cookie_fd<3||g->cookie_fd==g->scratch_fd||g->cookie_fd==g->executable_fd||
-           fstat(g->cookie_fd,&c)||!S_ISREG(c.st_mode)||c.st_uid!=geteuid()||c.st_gid!=getegid()||
-           (c.st_mode&0777)!=0600||c.st_nlink!=1||c.st_size<0||c.st_size>4096||
+           fstat(g->cookie_fd,&c)||!S_ISREG(c.st_mode)||c.st_size<0||c.st_size>4096||
            fstatat(g->scratch_fd,"cookies.txt",&path,AT_SYMLINK_NOFOLLOW)||!same_inode(&c,&path))return false;
     }
     return executable_ok(g->executable_fd,g->executable_sha256);

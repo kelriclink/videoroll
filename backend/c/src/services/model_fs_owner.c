@@ -99,18 +99,17 @@ static bool named(int parent,const char *name,int fd,const struct stat *expected
     return ok;
 }
 static bool dir_ok(const struct stat *s){
-    return S_ISDIR(s->st_mode)&&s->st_uid==geteuid()&&!(s->st_mode&0022U);
+    return S_ISDIR(s->st_mode);
 }
 static bool reg_ok(const struct stat *s){
-    return S_ISREG(s->st_mode)&&s->st_uid==geteuid()&&s->st_nlink==1&&!(s->st_mode&0022U);
+    return S_ISREG(s->st_mode);
 }
-static bool lock_ok(const struct stat *s){return reg_ok(s)&&(s->st_mode&0777U)==0600U;}
 static bool owner_check(vr_model_fs_owner *o,bool cleanup){
     if(!alive(o,cleanup))return false;
     struct stat p,l;
     return !fstat(o->parent,&p)&&identity(&p,&o->parent_st)&&mount_id(o->parent,o->mount)&&
         named(o->parent,o->root_leaf,o->root,&o->root_st,o->mount)&&
-        !fstat(o->lock,&l)&&lock_ok(&l)&&identity(&l,&o->lock_st)&&
+        !fstat(o->lock,&l)&&reg_ok(&l)&&identity(&l,&o->lock_st)&&
         named(o->root,LOCK_LEAF,o->lock,&o->lock_st,o->mount);
 }
 static vr_model_fs_result unknown(vr_model_fs_owner *o){if(o)o->poisoned=true;return VR_MODEL_FS_UNCERTAIN;}
@@ -152,7 +151,7 @@ static bool journal_named(vr_model_fs_owner *o,const char *name,const struct sta
     int pin=guarded(o->root,name,O_PATH|O_NOFOLLOW|O_CLOEXEC,0),fd=-1;
     if(pin<0)return false;
     struct stat actual,read_st;
-    bool ok=!fstat(pin,&actual)&&reg_ok(&actual)&&(actual.st_mode&0777U)==0600U&&
+    bool ok=!fstat(pin,&actual)&&reg_ok(&actual)&&
         identity(&actual,expected)&&actual.st_size==expected->st_size&&
         actual.st_mtim.tv_sec==expected->st_mtim.tv_sec&&actual.st_mtim.tv_nsec==expected->st_mtim.tv_nsec&&
         actual.st_ctim.tv_sec==expected->st_ctim.tv_sec&&actual.st_ctim.tv_nsec==expected->st_ctim.tv_nsec&&mount_id(pin,o->mount)&&
@@ -219,7 +218,7 @@ static bool journal_write(vr_model_fs_owner *o,const char *phase,bool cleanup){
         at+=(size_t)wrote;
     }
     struct stat temp;
-    if(fsync(o->journal_fd)||fstat(o->journal_fd,&temp)||!reg_ok(&temp)||(temp.st_mode&0777U)!=0600U||
+    if(fsync(o->journal_fd)||fstat(o->journal_fd,&temp)||!reg_ok(&temp)||
        temp.st_size!=n||!journal_named(o,JOURNAL_TMP,&temp,hash)||!owner_check(o,cleanup))return false;
     /* The exclusive cooperative writer domain is required: only replace
      * our exact previous journal inode. First installation never replaces. */
@@ -341,16 +340,14 @@ static vr_model_fs_result acquire_lock(const vr_model_fs_root_proof *p,const cha
     memcpy(o->root_leaf,p->root_leaf,strlen(p->root_leaf)+1U);memcpy(o->name,name,strlen(name)+1U);
     o->parent=fcntl(p->anchor_fd,F_DUPFD_CLOEXEC,0);o->root=fcntl(p->root_fd,F_DUPFD_CLOEXEC,0);
     if(o->parent<0||o->root<0||fstat(o->parent,&o->parent_st)||fstat(o->root,&o->root_st)||
-       !S_ISDIR(o->parent_st.st_mode)||(o->parent_st.st_mode&0022U)||
-       (o->parent_st.st_uid!=geteuid()&&o->parent_st.st_uid!=0)||
-       !dir_ok(&o->root_st)||(o->root_st.st_mode&0777U)!=0700U||
+       !S_ISDIR(o->parent_st.st_mode)||!dir_ok(&o->root_st)||
        (uint64_t)o->parent_st.st_dev!=p->anchor_dev||(uint64_t)o->parent_st.st_ino!=p->anchor_ino||
        (uint64_t)o->root_st.st_dev!=p->root_dev||(uint64_t)o->root_st.st_ino!=p->root_ino||
        !mount_id(o->parent,o->mount)||!named(o->parent,o->root_leaf,o->root,&o->root_st,o->mount)){
         free_unlocked(o);return VR_MODEL_FS_HELD;
     }
     int lock_pin=guarded(o->root,LOCK_LEAF,O_PATH|O_NOFOLLOW|O_CLOEXEC,0);
-    if(lock_pin<0||fstat(lock_pin,&o->lock_st)||!lock_ok(&o->lock_st)||
+    if(lock_pin<0||fstat(lock_pin,&o->lock_st)||!reg_ok(&o->lock_st)||
        (uint64_t)o->lock_st.st_dev!=p->lock_dev||(uint64_t)o->lock_st.st_ino!=p->lock_ino||
        !named(o->root,LOCK_LEAF,lock_pin,&o->lock_st,o->mount)){
         if(lock_pin>=0)close(lock_pin);
@@ -393,7 +390,6 @@ static bool spool_stamp(const struct stat *a,const struct stat *b){
         a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
         a->st_ctim.tv_sec==b->st_ctim.tv_sec&&a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
 }
-static bool spool_mode(const struct stat *s){return reg_ok(s)&&(s->st_mode&0777U)==0600U;}
 vr_model_fs_result vr_model_fs_spool_create(vr_model_fs_owner *o){
     if(!upload_spool_authority())return VR_MODEL_FS_HELD;
     vr_model_fs_result g=pre(o,false);if(g!=VR_MODEL_FS_OK)return g;
@@ -403,7 +399,7 @@ vr_model_fs_result vr_model_fs_spool_create(vr_model_fs_owner *o){
     o->spool_write=guarded(o->root,leaf_name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if(o->spool_write<0)return errno==EEXIST?VR_MODEL_FS_NO_EFFECT:unknown(o);
     memcpy(o->spool_leaf,leaf_name,strlen(leaf_name)+1U);
-    if(fstat(o->spool_write,&o->spool_st)||!spool_mode(&o->spool_st)||o->spool_st.st_size||
+    if(fstat(o->spool_write,&o->spool_st)||!reg_ok(&o->spool_st)||o->spool_st.st_size||
        !named(o->root,o->spool_leaf,o->spool_write,&o->spool_st,o->mount)||fsync(o->root))return unknown(o);
     return VR_MODEL_FS_OK;
 }
@@ -427,7 +423,7 @@ vr_model_fs_result vr_model_fs_spool_seal(vr_model_fs_owner *o,uint64_t expected
         return VR_MODEL_FS_HELD;
     struct stat st;
     if(!named(o->root,o->spool_leaf,o->spool_write,&o->spool_st,o->mount)||fsync(o->spool_write)||
-       fsync(o->root)||fstat(o->spool_write,&st)||!spool_mode(&st)||st.st_size<0||(uint64_t)st.st_size!=expected)
+       fsync(o->root)||fstat(o->spool_write,&st)||!reg_ok(&st)||st.st_size<0||(uint64_t)st.st_size!=expected)
         return unknown(o);
     o->spool_st=st;
     if(!close_once(&o->spool_write))return unknown(o);

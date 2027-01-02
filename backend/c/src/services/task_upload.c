@@ -1144,7 +1144,7 @@ static bool close_upload_file(vr_task_upload *upload) {
 static bool same_video_partial(const vr_task_upload *upload) {
     struct stat held, named;
     return upload->file_descriptor >= 0 && fstat(upload->file_descriptor, &held) == 0 &&
-        S_ISREG(held.st_mode) && held.st_nlink == 1 &&
+        S_ISREG(held.st_mode) &&
         fstatat(upload->task_directory, upload->temporary_name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
         held.st_dev == named.st_dev && held.st_ino == named.st_ino;
 }

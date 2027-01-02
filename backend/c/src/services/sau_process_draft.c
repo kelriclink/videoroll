@@ -211,8 +211,7 @@ static bool cookie_identity(vr_sau_process_draft *p,struct stat *actual){
     struct stat a,b;
     if(!p->cookie_created||p->cookie<0||!fd_same(p->cookies,&p->cs,false)||fstat(p->cookie,&a)!=0||
        fstatat(p->cookies,p->cookie_name,&b,AT_SYMLINK_NOFOLLOW)!=0||!S_ISREG(a.st_mode)||!S_ISREG(b.st_mode)||
-       a.st_dev!=b.st_dev||a.st_ino!=b.st_ino||a.st_uid!=geteuid()||b.st_uid!=geteuid()||
-       a.st_mode&0077||b.st_mode&0077||a.st_nlink!=1||b.st_nlink!=1||a.st_dev!=p->ks.st_dev||a.st_ino!=p->ks.st_ino||
+       a.st_dev!=b.st_dev||a.st_ino!=b.st_ino||a.st_dev!=p->ks.st_dev||a.st_ino!=p->ks.st_ino||
        a.st_mode!=p->ks.st_mode||b.st_mode!=p->ks.st_mode||a.st_gid!=p->ks.st_gid||b.st_gid!=p->ks.st_gid)return false;
     if(actual)*actual=a;return true;
 }

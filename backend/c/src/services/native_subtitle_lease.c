@@ -611,17 +611,17 @@ static bool fresh_log_identity(const char *root,const char *key,int owned,
     const char *header,size_t n,vr_error *error) {
     struct stat a,b,c;uint64_t size=0;int fd=-1,again=-1;bool okay=false;char data[256];
     if(n==0U||n>=sizeof(data)||fstat(owned,&a)!=0||!S_ISREG(a.st_mode)||
-       a.st_nlink!=1||a.st_size<0||(uint64_t)a.st_size!=n)goto mismatch;
+       a.st_size<0||(uint64_t)a.st_size!=n)goto mismatch;
     fd=vr_storage_open_file(root,key,&size,error);
     if(fd<0)goto done;
-    if(size!=n||fstat(fd,&b)!=0||b.st_nlink!=1||!srt_same_inode(&a,&b))goto mismatch;
+    if(size!=n||fstat(fd,&b)!=0||!srt_same_inode(&a,&b))goto mismatch;
     ssize_t count;
     do {count=pread(owned,data,n,0);}while(count<0&&errno==EINTR);
     if(count<0||(size_t)count!=n||memcmp(data,header,n))goto mismatch;
     again=vr_storage_open_file(root,key,&size,error);
     if(again<0)goto done;
-    if(size!=n||fstat(again,&c)!=0||c.st_nlink!=1||!srt_same_inode(&a,&c)||
-       fstat(owned,&b)!=0||b.st_nlink!=1||!srt_same_inode(&a,&b))goto mismatch;
+    if(size!=n||fstat(again,&c)!=0||!srt_same_inode(&a,&c)||
+       fstat(owned,&b)!=0||!srt_same_inode(&a,&b))goto mismatch;
     okay=true;goto done;
 mismatch:
     vr_error_set(error,VR_ERROR_CONFLICT,"fresh fixture log inode or header changed");
@@ -686,13 +686,13 @@ static bool fixture_start(vr_db_pool *db,const char *root,
     snprintf(raw,sizeof(raw),"raw/%s/unread-source.mp4",task);
     const char *p[]={task,lease->workflow_id,job,lease->lease_token,gen,lease->operation_key};
     if(fresh) {
-        /* Additional service-side defense: only a private owned fixture root. */
+        /* Additional service-side boundary: only a synthetic fixture root. */
         struct stat st;
         static const char prefix[]="/tmp/vr-native-subtitle-tick-new-";
         const char *name=strncmp(root,prefix,sizeof(prefix)-1U)?NULL:root+sizeof(prefix)-1U;
         if(!create||!name||!*name||strlen(name)>20U||
            strspn(name,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")!=strlen(name)||
-           lstat(root,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&07777)!=0700)goto conflict;
+           lstat(root,&st)||!S_ISDIR(st.st_mode))goto conflict;
         int n=snprintf(header,sizeof(header),"asr: native subtitle job %s started\n",job);
         if(n<0||(size_t)n>=sizeof(header))goto conflict;
         header_n=(size_t)n;

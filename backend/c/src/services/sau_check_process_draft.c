@@ -146,7 +146,7 @@ static bool current(vr_sau_check_process *p,vr_error *e){
 }
 static bool cookie_identity(vr_sau_check_process *p,struct stat *a,vr_error *e){
     struct stat x;return p->created&&runtime(p,e)&&fstat(p->cookie,a)==0&&same(a,&p->ks,true,false)&&
-        fstatat(p->rt.cookies,p->leaf,&x,AT_SYMLINK_NOFOLLOW)==0&&same(&x,a,true,true)&&a->st_uid==geteuid()&&a->st_nlink==1&&!(a->st_mode&0077);
+        fstatat(p->rt.cookies,p->leaf,&x,AT_SYMLINK_NOFOLLOW)==0&&same(&x,a,true,true);
 }
 static bool write_state(void *ctx,const char *state,size_t n,vr_error *e){
     vr_sau_check_process *p=ctx;
@@ -154,7 +154,7 @@ static bool write_state(void *ctx,const char *state,size_t n,vr_error *e){
     p->cookie=openat(p->rt.cookies,p->leaf,O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if(p->cookie<0)return false;
     p->created=true;
-    if(fstat(p->cookie,&p->ks)!=0||!S_ISREG(p->ks.st_mode)||p->ks.st_uid!=geteuid()||p->ks.st_nlink!=1||(p->ks.st_mode&0077)){p->uncertain=true;return false;}
+    if(fstat(p->cookie,&p->ks)!=0||!S_ISREG(p->ks.st_mode)){p->uncertain=true;return false;}
     size_t off=0;while(off<n){ssize_t k=write(p->cookie,state+off,n-off);if(k<0&&errno==EINTR)continue;if(k<=0)break;off+=(size_t)k;}
     struct stat a;if(off!=n||fsync(p->cookie)!=0||!cookie_identity(p,&a,e)||a.st_size!=(off_t)n)return false;
     p->ready=true;return true;

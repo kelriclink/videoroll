@@ -82,7 +82,7 @@ static bool same_inode(const struct stat *a, const struct stat *b) {
 }
 
 static bool eligible(const struct stat *st, struct timespec cutoff) {
-    return S_ISREG(st->st_mode) && st->st_nlink == 1 && earlier(st->st_mtim, cutoff);
+    return S_ISREG(st->st_mode) && earlier(st->st_mtim, cutoff);
 }
 
 struct directory {

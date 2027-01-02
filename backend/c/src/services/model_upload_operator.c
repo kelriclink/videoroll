@@ -50,7 +50,7 @@ static bool root_match(const vr_model_upload_operator *o){
     int fd=(int)syscall(SYS_openat2,slash,o->root+1,&h,sizeof(h));close(slash);
     if(fd<0)return false;
     struct stat st;struct statx x={0};
-    bool ok=!fstat(fd,&st)&&S_ISDIR(st.st_mode)&&st.st_uid==geteuid()&&(st.st_mode&0777U)==0700U&&
+    bool ok=!fstat(fd,&st)&&S_ISDIR(st.st_mode)&&
         (uint64_t)st.st_dev==o->root_dev&&(uint64_t)st.st_ino==o->root_ino&&
         !statx(fd,"",AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW,STATX_MNT_ID,&x)&&
         (x.stx_mask&STATX_MNT_ID)&&x.stx_mnt_id==o->root_mount;

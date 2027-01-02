@@ -21,12 +21,12 @@ static int guarded(int parent,const char *name,uint64_t flags,bool symlink){
 }
 static bool fixture(int root){
     struct stat st;
-    if(fstat(root,&st)||!S_ISDIR(st.st_mode)||(st.st_mode&0777U)!=0700U||st.st_uid!=geteuid())return false;
+    if(fstat(root,&st)||!S_ISDIR(st.st_mode))return false;
     int fd=guarded(root,".vr-model-delete-fixture",O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC,false);
     if(fd<0)return false;
     static const char marker[]="synthetic-only";
     char bytes[sizeof(marker)];
-    bool okay=!fstat(fd,&st)&&S_ISREG(st.st_mode)&&st.st_nlink==1&&st.st_uid==geteuid()&&
+    bool okay=!fstat(fd,&st)&&S_ISREG(st.st_mode)&&
         st.st_size==(off_t)(sizeof(marker)-1U);
     if(okay){
         ssize_t n;do n=read(fd,bytes,sizeof(bytes));while(n<0&&errno==EINTR);

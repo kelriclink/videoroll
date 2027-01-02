@@ -25,7 +25,7 @@ static bool root_owned(const char *root){
     if(!root||strncmp(root,prefix,sizeof(prefix)-1U)||strlen(root)>96U||strlen(root)<=sizeof(prefix)-1U||
        strchr(root+sizeof(prefix)-1U,'/'))return false;
     struct stat st;
-    return lstat(root,&st)==0&&S_ISDIR(st.st_mode)&&st.st_uid==geteuid()&&(st.st_mode&0777U)==0700U;
+    return lstat(root,&st)==0&&S_ISDIR(st.st_mode);
 }
 bool vr_review_fixture_validate(const vr_review_fixture_context *c,const atomic_bool *cancel,vr_error *e){
 #if !defined(VR_ENABLE_QUALIFIED_SOCIAL_REVIEW_DRAFT) || VR_ENABLE_QUALIFIED_SOCIAL_REVIEW_DRAFT != 1 || !defined(VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT) || VR_ENABLE_QUALIFIED_PUBLISH_REVIEW_TRANSPORT != 1

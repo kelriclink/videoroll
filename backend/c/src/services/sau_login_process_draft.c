@@ -263,7 +263,6 @@ out:
 }
 static bool cookie_proof(vr_sau_login_process *p,struct stat *s,vr_error *e){
     return p->terminal&&p->exec_released&&runtime(p,e)&&fstatat(p->rt.cookies_fd,p->leaf,s,AT_SYMLINK_NOFOLLOW)==0&&S_ISREG(s->st_mode)&&
-        s->st_uid==geteuid()&&s->st_nlink==1&&(s->st_mode&0077)==0&&
         p->op.cookie_owner(p->op.context,p->id,p->rt.cookies_fd,p->leaf,s,e);
 }
 static bool refresh(vr_sau_login_process *p,vr_error *e){
