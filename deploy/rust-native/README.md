@@ -1,6 +1,6 @@
 # Rust 独立部署与回滚
 
-> **已退役 / superseded：下文为历史部署与显式回滚参考，不是生产发布路径。** C 是唯一生产后端/队列消费者，使用 [C 部署](../c/README.md)。`run-role.sh`、`stage-release.sh`、`preflight.sh` 默认退出 2，只有 `VIDEOROLL_ALLOW_LEGACY_RUST=1` 才允许进入历史逻辑；回滚预检同时拒绝仍活跃的 C 角色。显式开关不能证明消费者已停净，仍需审核队列、租约和外部副作用。保留 Nginx/静态 Web/GPU/Index-Echo 配置作为独立资产，不应因目录名而删除；本次不修改前端或 SAU-native。推理适配器的保留边界见[退役记录](../c/RUST_RETIREMENT.md)。
+> **已退役 / superseded：下文为纯历史参考，不是生产发布路径。** C 是唯一生产后端/队列消费者，使用 [C 部署](../c/README.md)。Rust 运行件（`run-role.sh`、`stage-release.sh`、`build-web.sh`、`rust@` 单元模板与 `rust/` 源码）已全部删除，下文提及它们的段落仅作历史记录。本目录保留的活资产：Nginx/静态 Web 配置、GPU/nvidia 预检、Index-Echo 配置与 env 样例、`preflight.sh`/`wait-ready.sh`。推理适配器（`videoroll-native-inference` 二进制）的保留边界见[退役记录](../c/RUST_RETIREMENT.md)。
 
 **同一个库只能由一套调度系统接管。** 构建、隔离验证不需要生产凭据。首次切换前不得让新服务连接仍有旧消费者的数据库或存储目录。
 

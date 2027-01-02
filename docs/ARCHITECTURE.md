@@ -23,7 +23,7 @@ React 工作台 / 浏览器扩展 / 脚本
               └── 平台接口、浏览器执行器
 ```
 
-[C 程序入口](../backend/c/src/main.c)与 [Rust 后端](../rust/README.md)实现了不同范围的 API 和执行角色，使用兼容的 PostgreSQL 状态。库中 `runtime_owner='rust'`、`runtime_engine='rust-v2'` 等历史标识不能证明当前由 Rust 二进制执行。排查时核对实际启动命令、版本、配置、数据库与存储根目录。
+[C 程序入口](../backend/c/src/main.c)是唯一的生产后端，实现全部 API 和执行角色，使用 PostgreSQL 保存业务状态。库中 `runtime_owner='rust'`、`runtime_engine='rust-v2'` 等历史标识不能证明当前由 Rust 二进制执行（Rust 后端已移除）。排查时核对实际启动命令、版本、配置、数据库与存储根目录。
 
 | C 角色 | 职责 | 不代表什么 |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ React 工作台 / 浏览器扩展 / 脚本
 | `dubbing-worker`、`publish-worker` | 分别处理配音与发布阶段 | [单机模板](../deploy/systemd/)默认只处理应跳过的配音和发布，不代表真实执行已启用 |
 | 回执与投递角色 | 按事件类型处理远程渲染回执、发布批次与后续投递 | 五个基础单元不覆盖所有 outbox、清理和平台后续操作 |
 
-同一队列只由指定的一套消费者负责。切换时先暂停接入，核清在途操作、租约和历史回执，再移交；不能靠同时启动新旧实现来补齐能力。具体顺序见 [C 切换](../deploy/c/README.md)或 [Rust 部署](../deploy/rust-native/README.md)。
+同一队列只由指定的一套消费者负责。切换时先暂停接入，核清在途操作、租约和历史回执，再移交；不能靠同时启动新旧实现来补齐能力。具体顺序见 [C 切换](../deploy/c/README.md)。
 
 ## 2. 请求如何到达后端
 
@@ -86,6 +86,6 @@ React 工作台 / 浏览器扩展 / 脚本
 
 ## 6. 依赖边界
 
-- [数据库迁移](../rust/migrations/)供 Rust 和 C 的版本核对使用。向量检索可能需要 pgvector。不要把旧 Python 阶段的 Redis、Celery 或 Hatchet 当作当前队列恢复来源。
+- [数据库迁移](../migrations/sql/)供 C 构建嵌入与版本核对使用。向量检索可能需要 pgvector。不要把旧 Python 阶段的 Redis、Celery 或 Hatchet 当作当前队列恢复来源。
 - [媒体桥接](../scripts/native/)连接独立模型环境；[YouDub 源码](../vendor/youdub_webui/)随仓库维护。模型、运行库和设备权限需单独准备，见[媒体指南](MEDIA.md)。
 - `social-auto-upload` 是 [Git 子模块](../.gitmodules)，需要该浏览器引擎时用 `git submodule update --init --recursive -- social-auto-upload` 获取固定版本。[ffplayout](../services/ffplayout/UPSTREAM.md)在独立目录集成。升级这些组件时分别核对接口、配置、许可证和运行权限。

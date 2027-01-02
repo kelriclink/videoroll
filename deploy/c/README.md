@@ -77,7 +77,7 @@ schema check
 schema check && schema apply && schema verify
 ```
 
-[schema.py](schema.py) 固定接受[迁移目录](../../rust/migrations/)中 43 条基线及 161–163。`apply` 的会话锁只串行化本工具；两项并发索引和 `task_media_summary` 建表不在同一事务。核对索引定义与有效/就绪标志、列类型和非空性、主外键及权限后，才在事务中登记 SQLx 版本与校验和。`verify` 只读复查对象和 46 条记录。
+[schema.py](schema.py) 固定接受[迁移目录](../../migrations/sql/)中 43 条基线及 161–163。`apply` 的会话锁只串行化本工具；两项并发索引和 `task_media_summary` 建表不在同一事务。核对索引定义与有效/就绪标志、列类型和非空性、主外键及权限后，才在事务中登记 SQLx 版本与校验和。`verify` 只读复查对象和 46 条记录。
 
 中断可能已留下部分对象。先检查再重跑；发现无效索引、同名异构对象或新增迁移，停止并交 DBA 复核，不手工补账或删对象。
 

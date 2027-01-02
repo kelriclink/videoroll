@@ -1,7 +1,7 @@
 # 字幕、翻译、配音与渲染
 
-**先确认由哪个 Worker 领取任务。** 下文先列出 C 端的排查方法，第 1–5 节的具体选择和回退规则以 Rust 媒体管线为准。
-使用 [C 媒体消费者](../deploy/workers/README.md) 时，同一队列不能同时运行 Rust 消费者。
+**先确认由哪个 Worker 领取任务。** 下文先列出 C 端的排查方法，第 1–5 节的具体选择和回退规则以 C 媒体管线为准。
+使用 [C 媒体消费者](../deploy/workers/README.md) 时，同一队列只由 C 消费者负责（Rust 消费者已移除）。
 该部署方案要求本地执行，不含 Index-Echo；配音默认只处理明确无需配音的作业。
 真实 YouDub 还需独立运行环境和显式 `VIDEOROLL_V2_C_DUBBING_SKIP_ONLY=false`，不能只看进程存活。
 隔离验证见 [C 后端测试指南](../backend/c/tests/README.md)。

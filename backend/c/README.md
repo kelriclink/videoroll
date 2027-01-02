@@ -2,7 +2,7 @@
 
 从仓库根目录执行下文命令。只查旧接口或检查配置，用最小构建；开发 HTTP、数据库或媒体任务，用完整构建。要验证一次下载到成片的流程，优先用[隔离测试](tests/README.md)，无需手动启动一组服务。
 
-**生产实现归属：C 是唯一生产后端和队列消费者实现。** `rust/src` 已 superseded，仅保留历史协议、差分测试/oracle 和回滚参考；不应重新部署或与 C 消费同一队列。此声明不表示每个历史接口都已通过等价验收：`contract-audit` 中的 partial / verified 状态仍须如实处理。ASR/VAD/设备枚举使用 C 推理程序；本地 embedding 暂保留独立的 Rust-tokenizers/OpenVINO 适配器，详见[退役边界与证据](../../deploy/c/RUST_RETIREMENT.md)。
+**生产实现归属：C 是唯一生产后端和队列消费者实现。** Rust 后端已完全移除；数据库与队列中的 `runtime_owner='rust'`、`runtime_engine='rust-v2'` 等标识是遗留标签，不代表当前由 Rust 二进制执行。此声明不表示每个历史接口都已通过等价验收：`contract-audit` 中的 partial / verified 状态仍须如实处理。ASR/VAD/设备枚举使用 C 推理程序；本地 embedding 使用独立的 `videoroll-native-inference` 二进制，退役边界与证据见[退役记录](../../deploy/c/RUST_RETIREMENT.md)。
 
 ## 最小构建：查路由，不启动服务
 
@@ -42,7 +42,7 @@ build="$PWD/backend/c/.deps/cmake-backend"
 **配置失败时，先看以下三处：**
 
 - **HTTP 原始路径。** [依赖检测](cmake/Dependencies.cmake) 的最低版本不是最终要求。[HTTP 链接配置](CMakeLists.txt) 依赖 libwebsockets **4.3.5** 的静态归档及兼容 GNU ld 的 `--wrap=lws_parse`，以便在路径规范化前保留请求目标。只装共享库或换用其他小版本均不满足条件。
-- **迁移清单。** 完整构建从 [SQLx 迁移源](../../rust/migrations/) 生成 `vr_migrations.inc`，嵌入版本号与原始 SQL 的 SHA-384。不能只复制 C 子目录构建；缺文件、版本重复或命名不合规时应检查源码版本，不要补空迁移或改校验值。编译清单不会初始化数据库。
+- **迁移清单。** 完整构建从 [SQL 迁移源](../../migrations/sql/) 生成 `vr_migrations.inc`，嵌入版本号与原始 SQL 的 SHA-384。不能只复制 C 子目录构建；缺文件、版本重复或命名不合规时应检查源码版本，不要补空迁移或改校验值。编译清单不会初始化数据库。
 - **功能开关。** `VR_WITH_ASR_PROVIDER_TESTS` 默认开启，表示编入需鉴权的 ASR 诊断功能，依赖上面的三个 libav 开发包。若无需此功能，可执行 `VR_WITH_ASR_PROVIDER_TESTS=OFF sh backend/c/tools/build-backend.sh backend/c/.deps/no-asr-diag`。这不会替代媒体运行时的 FFmpeg。翻译诊断、向量诊断和知识写入分别由 `VR_WITH_TRANSLATE_PROVIDER_TESTS`、`VR_WITH_EMBEDDING_PROVIDER_TESTS`、`VR_WITH_KNOWLEDGE_WRITES` 控制，默认关闭。变更开关请用独立构建目录，避免复用旧的 CMake 缓存。
 
 若开发机只缺 libzip，Debian 13 amd64 可从离线包目录解出局部 SDK。准备 `libzip-dev_1.11.3-2_amd64.deb`；系统缺匹配运行库时再放入 `libzip5_1.11.3-2_amd64.deb`。[解包脚本](tools/unpack-libzip-debian.sh) 核对 SHA-256 后写入 `.deps`，不安装系统包。不传目录会调用 apt 下载，离线环境应显式指定目录。

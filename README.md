@@ -18,16 +18,18 @@ VideoRoll 把自有或已获授权的视频做成可审核、可发布的成片�
 
 没有可信语音片段时，任务可能复用原片并跳过配音。**成片可播放不等于平台已收稿。** 首次试用请在隔离实例关闭自动投稿，不配置真实平台凭据，先验证一段有对白的短片。
 
+## 架构
+
+C 后端（backend/c/）是唯一的生产实现：HTTP API、队列消费与媒体处理都在其中，PostgreSQL 保存业务状态和队列。SAU 原生执行是单个服务（videoroll-c-sau-native.service）：从 inbox 领任务、用 execveat 起 SAU CLI、自己收尸并写回执。Web 前端使用 releases/native-frontend 的预构建产物。social-auto-upload/ 是 SAU 引擎源码 submodule（SAU venv 的 editable 安装指向它），为唯一的非 C 代码例外。
+
 ## 选择开发入口
 
 | 要做的事 | 从这里开始 |
 | --- | --- |
 | 使用工作台、处理队列和发布审核 | [操作手册](docs/FEATURES.md) · [媒体与模型](docs/MEDIA.md) |
-| 用脚本或浏览器提交视频 | [远程 API](docs/REMOTE_API.md) · [浏览器扩展](extensions/videoroll-youtube-submit/README.md) |
-| 修改 API、队列或媒体处理 | [系统架构](docs/ARCHITECTURE.md) · [C 开发](backend/c/README.md) · [C 测试](backend/c/tests/README.md) · [Rust 与推理](rust/README.md) |
-| 建库、升级、切换或回滚 | [数据库](migrations/README.md) · [C 部署](deploy/c/README.md) · [Worker 运维](deploy/workers/README.md) · [Rust 部署](deploy/rust-native/README.md) |
-
-React 前端通过网关调用后端，PostgreSQL 保存工作流和执行记录。仓库同时维护 C 和 Rust 实现，两者的角色、开关和已验证能力不同。切换前要为每条队列指定唯一的消费方，不要把两套部署命令依次执行在同一个库上。
+| 用脚本或浏览器提交视频 | [远程 API](docs/REMOTE_API.md) |
+| 修改 API、队列或媒体处理 | [系统架构](docs/ARCHITECTURE.md) · [C 开发](backend/c/README.md) · [C 测试](backend/c/tests/README.md) |
+| 建库、升级、切换或回滚 | [数据库](migrations/README.md) · [C 部署](deploy/c/README.md) · [Worker 运维](deploy/workers/README.md) |
 
 ## 在开发机验证源码
 
@@ -45,13 +47,5 @@ build="$PWD/backend/c/.deps/cmake-backend"
 sh backend/c/tools/build-backend.sh "$build" &&
 ctest --test-dir "$build" --output-on-failure --no-tests=error
 ```
-
-前端使用 Node.js 22 和 npm。在独立检出目录安装锁定依赖并检查页面：
-
-```sh
-(cd src/web && npm ci && npm run lint && npm test && npm run build)
-```
-
-`npm run dev` 在前端目录启动 Vite。默认端口为 3000；[开发代理](src/web/vite.config.ts)转发到 `localhost:8000` 并去掉 `/api`，与原生部署的网关不同。联调前先核对代理和后端路由，不要指向生产实例。
 
 构建成功只验证源码和本机依赖。端到端测试还需隔离数据库、媒体目录及匹配的运行时。不要提交真实环境文件、Cookie、令牌、数据库备份、模型或媒体输出。

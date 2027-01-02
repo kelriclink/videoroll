@@ -2,7 +2,7 @@
 
 用 `POST` 提交单个视频，VideoRoll 会创建任务并启动自动流水线。只想在浏览器右键提交？参见 [Chrome / Edge 扩展安装指南](../extensions/videoroll-youtube-submit/README.md)。
 
-**提交前先核对自动投稿设置。** C 远程入口会把显式的 `auto_publish` 布尔值写入新工作流，省略或传 `null` 时沿用自动模式设置。Rust 远程入口校验该字段并计入幂等比较，但不把它传给工作流，仍使用服务端配置。需要人工审核时，请先在服务端关闭自动投稿，不能只依赖 `auto_publish: false`。
+**提交前先核对自动投稿设置。** C 远程入口会把显式的 `auto_publish` 布尔值写入新工作流，省略或传 `null` 时沿用自动模式设置（历史 Rust 入口的字段校验与幂等比较已随 Rust 后端移除）。需要人工审核时，请先在服务端关闭自动投稿，不能只依赖 `auto_publish: false`。
 
 ## 发送请求
 
@@ -27,7 +27,7 @@ curl -X POST 'https://video.example.org/api/remote/auto/youtube' \
 | `url` | 必填字符串。单个 YouTube 视频的 HTTP(S) 链接，不带账号密码。支持 `watch?v=`、`shorts/`、`live/`、`embed/` 和 `youtu.be/`；视频 ID 为 11 位英文字母、数字、`_` 或 `-`。 |
 | `license` | 可选字符串。`own`（自有）、`authorized`（已授权，默认）、`cc` 或 `unknown`。默认值不代表已核验授权。 |
 | `proof_url` | 可选字符串或 `null`。授权证明链接须为不含账号密码的 HTTP(S) URL，最多 2048 字节。证明链接会随新任务保存，不要附带密钥。 |
-| `auto_publish` | 可选布尔值或 `null`。见上方 C 与 Rust 的差异；开启不保证投稿成功。 |
+| `auto_publish` | 可选布尔值或 `null`。见上方说明；开启不保证投稿成功。 |
 
 ## 读取回执
 
