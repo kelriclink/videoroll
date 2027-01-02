@@ -18,7 +18,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[3]
 C = Path(os.environ.get("VIDEOROLL_C_TEST_BINARY",
                         ROOT / "backend/c/.deps/cmake-debug/videoroll-c"))
-RUST = Path(os.environ["VIDEOROLL_RUST_TEST_BINARY"])
+RUST = Path(os.environ.get("VIDEOROLL_RUST_TEST_BINARY", "/nonexistent/no-rust-needed"))
 CONTAINER = "videoroll-c-recovery-test-" + secrets.token_hex(5)
 PASSWORD, TOKEN = secrets.token_hex(16), secrets.token_hex(32)
 created = False
@@ -50,8 +50,8 @@ def initialize():
         time.sleep(.25)
     else:
         raise RuntimeError("disposable database not ready")
-    files = [ROOT / "rust/tests/bootstrap_legacy_for_integration.sql",
-             *sorted((ROOT / "rust/migrations").glob("*.sql"))]
+    files = [ROOT / "backend/c/tests/bootstrap_legacy_for_integration.sql",
+             *sorted((ROOT / "migrations/sql").glob("*.sql"))]
     for file in files:
         with file.open("rb") as source:
             result = subprocess.run(["docker", "exec", "-i", CONTAINER, "psql", "-U", "postgres",

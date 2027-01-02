@@ -319,7 +319,7 @@ def main():
             assert int(f.sql("SHOW server_version_num")) // 10000 == 18
             # Fixture.init applies every real migration via psql. Record checksums for the two preflight readers.
             versions = [(int(path.name.split("_", 1)[0]), hashlib.sha384(path.read_bytes()).hexdigest())
-                        for path in sorted((ROOT / "rust/migrations").glob("*.sql"))]
+                        for path in sorted((ROOT / "migrations/sql").glob("*.sql"))]
             assert versions
             f.sql("CREATE TABLE _sqlx_migrations(version bigint PRIMARY KEY, success boolean, checksum bytea); "
                   "INSERT INTO _sqlx_migrations VALUES " + ",".join(

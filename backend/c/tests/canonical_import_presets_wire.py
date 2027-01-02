@@ -82,8 +82,8 @@ class PrivatePG:
             time.sleep(.25)
         else:
             raise RuntimeError("private PG startup unavailable")
-        for file in [ROOT/"rust/tests/bootstrap_legacy_for_integration.sql",
-                     *sorted((ROOT/"rust/migrations").glob("*.sql"))]:
+        for file in [ROOT/"backend/c/tests/bootstrap_legacy_for_integration.sql",
+                     *sorted((ROOT/"migrations/sql").glob("*.sql"))]:
             with file.open("rb") as src:
                 self.docker("exec","-i",ident,"psql","-U","postgres","-q","-v","ON_ERROR_STOP=1",
                             stdin=src,stdout=subprocess.DEVNULL)

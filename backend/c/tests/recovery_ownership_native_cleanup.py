@@ -59,8 +59,8 @@ def main(root):
                 logs = run([*DOCKER, "logs", container], check=False)
                 raise AssertionError((ready.stderr, logs.stdout, logs.stderr))
             time.sleep(0.15)
-        migrations = [ROOT / "rust/tests/bootstrap_legacy_for_integration.sql",
-                      *sorted((ROOT / "rust/migrations").glob("*.sql"))]
+        migrations = [ROOT / "backend/c/tests/bootstrap_legacy_for_integration.sql",
+                      *sorted((ROOT / "migrations/sql").glob("*.sql"))]
         for migration in migrations:
             try:
                 sql(migration.read_text())

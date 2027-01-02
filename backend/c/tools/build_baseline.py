@@ -18,12 +18,9 @@ IMAGE = 'pgvector/pgvector:pg18'
 INPUTS = [C / name for name in ('CMakeLists.txt', 'cmake', 'include', 'src', 'contracts',
           'third_party', 'tests', 'tools/build-backend.sh', 'tools/build_baseline.py')] + [
     Path('scripts/native/cuda_asr.py'), Path('scripts/native/gpu_cooperative.py'),
-    Path('rust/resources/agent-skills'), Path('rust/migrations'),
-    Path('rust/tests/bootstrap_legacy_for_integration.sql'), Path('rust/tests/mock_youdub_bridge.py'),
-    Path('rust/src/subtitle_model_zip_v1.rs'), Path('rust/src/subtitle_models_v1.rs'),
-    # Static Rust-side contracts used by role_preflight_offline.py.
-    Path('rust/src/domain.rs'), Path('rust/src/native_deployment.rs'), Path('rust/src/outbox_dispatcher.rs'),
-    Path('deploy/rust-native/run-role.sh'), Path('deploy/rust-native/systemd/videoroll-rust.target')]
+    Path('skills/agent-skills'), Path('migrations/sql'),
+    Path('backend/c/tests/bootstrap_legacy_for_integration.sql'),
+    Path('backend/c/tests/mock_youdub_bridge.py')]
 
 
 def manifest(destination=None):
@@ -93,7 +90,7 @@ def matrix(args, work, evidence, record):
     os.environ.clear()
     os.environ.update(env)
     os.chdir(frozen)
-    migrations = sorted((frozen / 'rust/migrations').glob('*.sql'))
+    migrations = sorted((frozen / 'migrations/sql').glob('*.sql'))
     record('snapshot', hashlib.sha256(contents.encode()).hexdigest())
     record('migrations', len(migrations), migrations[0].name, migrations[-1].name)
     for tool in ['cc', 'cmake', 'ninja', 'rustc', 'ffmpeg', 'ffprobe']:

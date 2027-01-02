@@ -72,7 +72,7 @@ def main():
                 time.sleep(0.1)
             else:
                 raise AssertionError("fixture postgres not ready")
-            path = pathlib.Path("../../rust/tests/bootstrap_legacy_for_integration.sql")
+            path = pathlib.Path("../../backend/c/tests/bootstrap_legacy_for_integration.sql")
             psql(path.read_text())
             psql("""
                 ALTER TABLE tasks ADD COLUMN runtime_owner text, ADD COLUMN runtime_origin text;

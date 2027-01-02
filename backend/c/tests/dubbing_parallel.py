@@ -41,7 +41,7 @@ def run(root, db, server):
     runtime.mkdir()
     env = dict(f.env_for(root, db), SUBTITLE_EXTERNAL_WHISPER_API_KEY='test-whisper-key',
                VIDEOROLL_C_ASR_VAD='0', VIDEOROLL_V2_YOUDUB_PYTHON='/usr/bin/python3',
-               VIDEOROLL_V2_YOUDUB_BRIDGE=str(f.ROOT / 'rust/tests/mock_youdub_bridge.py'),
+               VIDEOROLL_V2_YOUDUB_BRIDGE=str(f.ROOT / 'backend/c/tests/mock_youdub_bridge.py'),
                VIDEOROLL_V2_YOUDUB_RUNTIME=str(runtime))
     setting('subtitle.auto_profile', {'auto_publish': False})
     setting('subtitle.asr', {'default_engine': 'external-whisper', 'default_model': 'large-v3',

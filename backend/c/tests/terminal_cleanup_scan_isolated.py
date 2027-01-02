@@ -179,7 +179,7 @@ def main(test=check):
         else:
             raise RuntimeError("disposable PostgreSQL 18 did not become ready")
         db = ["docker", "exec", name, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1"]
-        for path in [ROOT / "rust/tests/bootstrap_legacy_for_integration.sql", *sorted((ROOT / "rust/migrations").glob("*.sql"))]:
+        for path in [ROOT / "backend/c/tests/bootstrap_legacy_for_integration.sql", *sorted((ROOT / "migrations/sql").glob("*.sql"))]:
             with path.open("rb") as source:
                 subprocess.run([*db[:2], "-i", *db[2:], "-q"], stdin=source, check=True, capture_output=True, timeout=30)
         with tempfile.TemporaryDirectory(prefix="vr-terminal-scan-") as directory:

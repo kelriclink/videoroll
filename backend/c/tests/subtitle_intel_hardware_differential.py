@@ -251,8 +251,8 @@ class PrivatePG(wire.PrivatePG):
             if check.returncode==0 and (self.socket/".s.PGSQL.5432").is_socket():break
             time.sleep(.25)
         else:raise RuntimeError("private Unix PG not ready")
-        for file in [wire.ROOT/"rust/tests/bootstrap_legacy_for_integration.sql",
-                     *sorted((wire.ROOT/"rust/migrations").glob("*.sql"))]:
+        for file in [wire.ROOT/"backend/c/tests/bootstrap_legacy_for_integration.sql",
+                     *sorted((wire.ROOT/"migrations/sql").glob("*.sql"))]:
             with file.open("rb") as src:
                 self.docker("exec","-i",ident,"psql","-U","postgres","-q","-v","ON_ERROR_STOP=1",
                     stdin=src,stdout=subprocess.DEVNULL)

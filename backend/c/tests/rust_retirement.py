@@ -102,7 +102,7 @@ class Retirement(unittest.TestCase):
     def test_archived_rust_entrypoints_default_to_retired(self):
         env = dict(os.environ)
         env.pop('VIDEOROLL_ALLOW_LEGACY_RUST', None)
-        for script in ('run-role.sh', 'stage-release.sh', 'preflight.sh'):
+        for script in ('preflight.sh',):
             result = subprocess.run(['bash', str(ROOT / 'deploy/rust-native' / script)],
                                     env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 2, result)

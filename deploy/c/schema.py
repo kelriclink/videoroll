@@ -6,7 +6,7 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
-FILES = sorted((ROOT / 'rust/migrations').glob('*.sql'))
+FILES = sorted((ROOT / 'migrations/sql').glob('*.sql'))
 BASE = 20261205000043
 TARGET = [20261231000161, 20261231000162, 20261231000163]
 

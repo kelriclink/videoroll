@@ -13,7 +13,7 @@ from outbox_audit_isolated import snapshot, lit
 
 
 def exercise(f, c, minimal, rust):
-    files = sorted((ROOT / "rust/migrations").glob("*.sql"))
+    files = sorted((ROOT / "migrations/sql").glob("*.sql"))
     versions = [int(p.name.split("_")[0]) for p in files]
     assert f.sql("SHOW server_version_num").startswith("18")
     f.sql(f"CREATE ROLE preflight_reader LOGIN PASSWORD {lit(f.password)}")

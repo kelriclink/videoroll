@@ -18,10 +18,6 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
       - name: Install C and fixture dependencies
         run: |
           sudo apt-get update -qq
@@ -77,14 +73,10 @@ jobs:
           if report["verified"] == 0:
               print("::warning title=C cutover evidence missing::No legacy contracts verified; strict release audit blocks.")
           PY
-      - name: Prepare disposable PG18 and build the Rust comparison binary
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
+      - name: Prepare disposable PG18 image
         run: |
           docker pull pgvector/pgvector:pg18
-          cargo build --manifest-path rust/Cargo.toml --locked --bin videoroll-v2
-          echo "VIDEOROLL_RUST_TEST_BINARY=$GITHUB_WORKSPACE/rust/target/debug/videoroll-v2" >> "$GITHUB_ENV"
-      - name: Check Rust/C standalone preflight parity and C Outbox ownership
+      - name: Check standalone preflight and C Outbox ownership
         run: |
           python3 backend/c/tests/standalone_preflight_differential.py
           python3 backend/c/tests/cutover_queue_gate.py

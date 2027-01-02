@@ -24,7 +24,7 @@ def init(root):
         if subprocess.run(["docker","exec",f.CONTAINER,"pg_isready","-h","127.0.0.1","-U","postgres"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0 and (sock/".s.PGSQL.5432").exists():break
         time.sleep(.25)
     else:raise RuntimeError("private PG unavailable")
-    for file in [f.ROOT/"rust/tests/bootstrap_legacy_for_integration.sql",*sorted((f.ROOT/"rust/migrations").glob("*.sql"))]:
+    for file in [f.ROOT/"backend/c/tests/bootstrap_legacy_for_integration.sql",*sorted((f.ROOT/"migrations/sql").glob("*.sql"))]:
         with file.open("rb") as src:
             res=subprocess.run(["docker","exec","-i",f.CONTAINER,"psql","-U","postgres","-q","-v","ON_ERROR_STOP=1"],stdin=src,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
             if res.returncode:raise RuntimeError(("fixture migration",file.name))

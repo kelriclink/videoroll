@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import manual_dubbing_completion_differential as manual
 
-BRIDGE = HERE.parents[3] / 'rust/tests/mock_youdub_bridge.py'
+BRIDGE = HERE.parents[1] / 'tests/mock_youdub_bridge.py'
 SRT = '1\n00:00:00,000 --> 00:00:01,000\n配音测试\n\n'.encode()
 
 

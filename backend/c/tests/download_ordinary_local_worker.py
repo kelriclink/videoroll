@@ -48,8 +48,8 @@ def database(root):
         wait(lambda: subprocess.run(["docker", "exec", NAME, "pg_isready", "-h", "127.0.0.1",
                                      "-U", "postgres"], capture_output=True).returncode == 0, 40)
         assert sql("SHOW server_version_num").startswith("18")
-        for file in [ROOT / "rust/tests/bootstrap_legacy_for_integration.sql",
-                     *sorted((ROOT / "rust/migrations").glob("*.sql"))]:
+        for file in [ROOT / "backend/c/tests/bootstrap_legacy_for_integration.sql",
+                     *sorted((ROOT / "migrations/sql").glob("*.sql"))]:
             with file.open("rb") as source:
                 result = subprocess.run(["docker", "exec", "-i", NAME, "psql", "-Xq", "-U", "postgres",
                                          "-v", "ON_ERROR_STOP=1"], stdin=source, capture_output=True, timeout=40)

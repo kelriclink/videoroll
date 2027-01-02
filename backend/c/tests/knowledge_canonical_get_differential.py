@@ -99,7 +99,7 @@ class Fixture:
                 if p.returncode==0 and (self.sock/".s.PGSQL.5432").exists():break
             time.sleep(.25)
         else:raise RuntimeError("private final PostgreSQL unavailable")
-        for file in [ROOT/"rust/tests/bootstrap_legacy_for_integration.sql",*sorted((ROOT/"rust/migrations").glob("*.sql"))]:
+        for file in [ROOT/"backend/c/tests/bootstrap_legacy_for_integration.sql",*sorted((ROOT/"migrations/sql").glob("*.sql"))]:
             with file.open("rb") as source:
                 try:
                     checked(self.docker("exec","-i",self.container,"psql","-U","postgres","-q","-v","ON_ERROR_STOP=1"),

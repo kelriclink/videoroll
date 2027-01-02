@@ -60,7 +60,7 @@ def run(root, db, port, proxy, *, dubbing=False):
         runtime.mkdir()
         env.update(VIDEOROLL_C_ASR_VAD="0", VIDEOROLL_V2_YOUDUB_RUNTIME=str(runtime),
                    VIDEOROLL_V2_YOUDUB_PYTHON="/usr/bin/python3",
-                   VIDEOROLL_V2_YOUDUB_BRIDGE=str(f.ROOT / "rust/tests/mock_youdub_bridge.py"))
+                   VIDEOROLL_V2_YOUDUB_BRIDGE=str(f.ROOT / "backend/c/tests/mock_youdub_bridge.py"))
         profile.update(translate_enabled=True, translate_provider="mock", bilingual=True,
                        target_lang="zh", auto_dub_p2=True)
     setting("subtitle.auto_profile", profile)

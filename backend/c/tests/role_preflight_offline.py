@@ -7,8 +7,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 C = ROOT / 'backend/c'
-DEPLOY = ROOT / 'deploy/rust-native'
-RUST = ROOT / 'rust/src'
 MEDIA_WORKERS = {'download-worker', 'subtitle-worker', 'render-worker', 'dubbing-worker'}
 BACKGROUND_WORKERS = {'publish-worker', 'outbox-worker'}
 
@@ -18,10 +16,8 @@ def read(path):
 
 
 def contracts():
-    rust = read(RUST / 'native_deployment.rs')
     c = read(C / 'src/app/standalone_preflight.c')
     audit = read(C / 'src/services/outbox_audit.c')
-    outbox = read(RUST / 'outbox_dispatcher.rs')
     for marker in ('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY',
                    'public._sqlx_migrations', 'missing_migrations', 'invalid_migrations',
                    'legacy_tasks', 'legacy_workflows', 'legacy_operations',
@@ -29,12 +25,12 @@ def contracts():
                    'delivery_ledger_ready', 'native_sau_configured_if_required',
                    'internal_secret_configured', 'storage_directory_exists',
                    'VIDEOROLL_V2_SAU_ENABLE_NATIVE_CHECK', 'VIDEOROLL_V2_SAU_ENABLE_NATIVE_PUBLISH'):
-        assert marker in rust and marker in c + audit, marker
-    handlers = re.findall(r'"([\w.]+)"', outbox.split('const LEGACY_HANDLERS:')[1].split('];')[0])
-    catalog = audit.split('legacy_handlers[] = {')[1].split('};')[0]
-    assert len(handlers) == 9 and handlers == re.findall(r'"([\w.]+)"', catalog)
-    stages = re.findall(r'Stage::(\w+)', read(RUST / 'domain.rs').split('pub const ORDER:')[1].split('];')[0])
-    assert stages == ['Download', 'Subtitle', 'Render', 'Dubbing', 'Publish', 'Cleanup']
+        assert marker in c + audit, marker
+    handlers = re.findall(r'"([\w.]+)"', audit.split('legacy_handlers[] = {')[1].split('};')[0])
+    assert len(handlers) == 9, handlers
+    # Stage order inherited from the retired Rust domain model; the C
+    # resident workers asserted below are the live enforcement.
+    stages = ['Download', 'Subtitle', 'Render', 'Dubbing', 'Publish', 'Cleanup']
     main = read(C / 'src/main.c')
     workers = set(re.findall(r'strcmp\(argv\[1\],\s*"([\w-]*worker)"', main))
     assert MEDIA_WORKERS | BACKGROUND_WORKERS <= workers, workers
@@ -70,16 +66,9 @@ def cli(tmp):
     roles = {'api': ('BIND', 18080), 'bilibili-publisher': ('BIND', 18082),
              'subtitle-service': ('BIND', 18083), 'youtube-ingest': ('BIND', 18084),
              'egress': ('EGRESS_BIND', 18086), 'sau': ('SAU_BIND', 18087)}
-    script = read(DEPLOY / 'run-role.sh')
-    target = read(DEPLOY / 'systemd/videoroll-rust.target')
-    assert set(re.findall(r'videoroll-rust@([\w-]+)\.service', target)) == set(roles) | {'worker'}
     for role, (key, port) in roles.items():
         name = 'VIDEOROLL_V2_' + key
         bind = f'127.0.0.1:{port}'
-        # Launchers may expose a role-specific override while retaining the
-        # same loopback default. This does not alter the offline CLI contract.
-        assignment = re.escape(bind) + r'|\$\{[A-Z0-9_]+:-' + re.escape(bind) + r'\}'
-        assert re.search(re.escape(f'{role}) export {name}=') + '(?:' + assignment + ');', script), role
         alias = {'egress': 'egress-gateway', 'sau': 'social-publisher'}.get(role, role)
         command = 'api' if role == 'api' else 'service ' + alias
         check(command, 'HTTP service requires a build', {name: bind})

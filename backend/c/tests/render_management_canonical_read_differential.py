@@ -155,7 +155,7 @@ class PrivatePG:
             if ready.returncode==0 and (self.sock/".s.PGSQL.5432").exists():break
             time.sleep(.25)
         else:raise RuntimeError("owned private PG unavailable")
-        for path in [f.ROOT/"rust/tests/bootstrap_legacy_for_integration.sql",*sorted((f.ROOT/"rust/migrations").glob("*.sql"))]:
+        for path in [f.ROOT/"backend/c/tests/bootstrap_legacy_for_integration.sql",*sorted((f.ROOT/"migrations/sql").glob("*.sql"))]:
             with path.open("rb") as src:
                 self.call("exec","-i",self.container,"psql","-U","postgres","-q","-v","ON_ERROR_STOP=1",
                     stdin=src,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)

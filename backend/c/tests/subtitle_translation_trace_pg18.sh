@@ -27,5 +27,5 @@ INSERT INTO operation_inbox SELECT '00000000-0000-4000-8000-000000000003',task_i
     '00000000-0000-4000-8000-000000000004',clock_timestamp()+interval '5 minutes','rust-v2','running' FROM pipeline_runs;
 SQL
 docker exec -i "$name" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d videoroll_test \
-    < "$root/rust/migrations/20261123000034_original_agent_history.sql"
+    < "$root/migrations/sql/20261123000034_original_agent_history.sql"
 "$bin" "${port##*:}"

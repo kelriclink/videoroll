@@ -90,7 +90,7 @@ if __name__ == "__main__":
     try:
         db = fixture.initialize()
         assert 180000 <= int(fixture.sql("SHOW server_version_num")) < 190000
-        files = sorted((fixture.ROOT / "rust/migrations").glob("*.sql"))
+        files = sorted((fixture.ROOT / "migrations/sql").glob("*.sql"))
         entries = ",".join(f"({int(p.name.split('_', 1)[0])},true,"
                            f"decode('{hashlib.sha384(p.read_bytes()).hexdigest()}','hex'))" for p in files)
         fixture.sql("CREATE TABLE public._sqlx_migrations(version bigint PRIMARY KEY,success boolean,checksum bytea);"

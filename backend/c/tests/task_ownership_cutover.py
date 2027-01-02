@@ -96,7 +96,7 @@ def verify(f, binary, storage, rust):
     apply(plan["plan_token"], failure="complete verified migrations")
     f.sql("CREATE TABLE _sqlx_migrations(version bigint PRIMARY KEY, success boolean, checksum bytea)")
     rows = [(p.name.split("_")[0], hashlib.sha384(p.read_bytes()).hexdigest())
-            for p in sorted((ROOT / "rust/migrations").glob("*.sql"))]
+            for p in sorted((ROOT / "migrations/sql").glob("*.sql"))]
     f.sql("INSERT INTO _sqlx_migrations VALUES " + ",".join(f"({v},true,decode('{h}','hex'))" for v, h in rows))
     version, checksum = rows[0]
     f.sql(f"UPDATE _sqlx_migrations SET checksum=decode('00','hex') WHERE version={version}")

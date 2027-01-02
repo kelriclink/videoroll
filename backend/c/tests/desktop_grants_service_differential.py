@@ -28,7 +28,28 @@ from uuid import uuid4
 
 import canonical_import_presets_wire as wire
 import subtitle_retranslate_completion_differential as base
-from subtitle_embedding_dir_error_differential import namespace,binary_check
+import re
+
+def namespace():
+    parent = os.environ["VIDEOROLL_B67_PARENT_NETNS"]
+    assert re.fullmatch(r"net:\[[0-9]{1,20}\]", parent)
+    assert os.readlink("/proc/self/ns/net") not in (parent, os.readlink("/proc/1/ns/net"))
+    links = json.loads(subprocess.check_output(["ip", "-j", "link", "show"], text=True))
+    assert len(links) == 1 and links[0]["ifname"] == "lo" and "UP" in links[0]["flags"]
+    for af in ("-4", "-6"):
+        assert json.loads(subprocess.check_output(["ip", af, "-j", "route", "show"], text=True)) == []
+    assert not any(k.startswith(("PG", "DOCKER_")) or "proxy" in k.lower() for k in os.environ)
+
+
+def digest(p):
+    with p.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def binary_check(p, key):
+    assert p.is_absolute() and p.is_file()
+    expected = os.environ[key]
+    assert re.fullmatch(r"[0-9a-f]{64}", expected) and digest(p) == expected
 
 SECRET="desktop-grant-test-only-secret"
 PASSWORD="isolated-synthetic-password-hash"

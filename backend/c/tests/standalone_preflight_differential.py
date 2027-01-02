@@ -44,17 +44,18 @@ def main():
             nonlocal calls
             before = snapshot()
             config = env | (override or {})
-            reference = report(fixture.RUST, config, startup)
+            reference = report(fixture.RUST, config, startup) if fixture.RUST.is_file() else None
             native = report(fixture.C, config, startup)
             for group in native['outbox']['groups']:
                 assert group.pop('eligibility') in {'COMPLETED','CONSUMABLE','DEFERRED','UNSUPPORTED','RECONCILE_REQUIRED'}
-            assert reference == native, (name, reference, native)
+            if reference is not None:
+                assert reference == native, (name, reference, native)
             assert native["ready"] is ready, (name, native)
             assert snapshot() == before, (name, "preflight changed data")
             calls += 1
             return native
 
-        migrations = sorted((fixture.ROOT / "rust/migrations").glob("*.sql"))
+        migrations = sorted((fixture.ROOT / "migrations/sql").glob("*.sql"))
         versions = [int(file.name.split("_", 1)[0]) for file in migrations]
         assert check("no migration ledger")["missing_migrations"] == versions
         fixture.sql("CREATE TABLE _sqlx_migrations(version bigint PRIMARY KEY, success boolean, checksum bytea)")

@@ -42,7 +42,7 @@ python3 -B backend/c/tests/native_media_pipeline.py
 python3 -B backend/c/tests/native_media_pipeline.py --dubbing
 ```
 
-这些用例无需 Rust 可执行文件。每条脚本各自启动临时数据库，使用随机容器名、回环临时端口和临时存储；[初始化代码](source_recovery_differential.py) 先加载[集成测试基础表](../../../rust/tests/bootstrap_legacy_for_integration.sql)，再按文件名排序应用 [SQLx 迁移](../../../rust/migrations/)。`--pull=never` 只禁止拉镜像，并不隔离主机网络。**不要**把这组端口映射用例直接放进下一节的空网络命名空间，否则客户端连不上宿主机端口。
+这些用例无需 Rust 可执行文件。每条脚本各自启动临时数据库，使用随机容器名、回环临时端口和临时存储；[初始化代码](source_recovery_differential.py) 先加载[集成测试基础表](../../../backend/c/tests/bootstrap_legacy_for_integration.sql)，再按文件名排序应用 [SQLx 迁移](../../../migrations/sql/)。`--pull=never` 只禁止拉镜像，并不隔离主机网络。**不要**把这组端口映射用例直接放进下一节的空网络命名空间，否则客户端连不上宿主机端口。
 
 | 要验证的问题 | 用例及判断依据 |
 | --- | --- |

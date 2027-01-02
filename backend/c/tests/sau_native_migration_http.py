@@ -62,8 +62,8 @@ class Database:
                 time.sleep(.1)
             else:
                 raise RuntimeError("private PG18 did not become ready")
-            for path in [ROOT / "rust/tests/bootstrap_legacy_for_integration.sql",
-                         *sorted((ROOT / "rust/migrations").glob("*.sql"))]:
+            for path in [ROOT / "backend/c/tests/bootstrap_legacy_for_integration.sql",
+                         *sorted((ROOT / "migrations/sql").glob("*.sql"))]:
                 result = subprocess.run(["docker", "exec", "-i", self.ident, "psql", "-U", "postgres",
                                          "-q", "-v", "ON_ERROR_STOP=1"], input=path.read_bytes(), capture_output=True)
                 assert result.returncode == 0, (path.name, result.stderr[-2000:])

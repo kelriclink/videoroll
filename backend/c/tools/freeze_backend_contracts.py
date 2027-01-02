@@ -71,8 +71,10 @@ def main() -> int:
         legacy_read_keys.update(pattern.findall(legacy_source))
 
     rust_source_keys: set[str] = set()
-    for path in (ROOT / "rust/src").rglob("*.rs"):
-        rust_source_keys.update(RUST_ENV_READ.findall(path.read_text(encoding="utf-8", errors="ignore")))
+    rust_src = ROOT / "rust/src"
+    if rust_src.is_dir():
+        for path in rust_src.rglob("*.rs"):
+            rust_source_keys.update(RUST_ENV_READ.findall(path.read_text(encoding="utf-8", errors="ignore")))
 
     active_template = (ROOT / "deploy/rust-native/videoroll.env.example").read_text(encoding="utf-8")
     template_active = set(ENV_KEY.findall(active_template))
@@ -120,7 +122,7 @@ def main() -> int:
     migrations = []
     for group, base in (
         ("alembic", ROOT / "migrations/versions"),
-        ("sqlx", ROOT / "rust/migrations"),
+        ("sqlx", ROOT / "migrations/sql"),
     ):
         for path in sorted(base.glob("*.py" if group == "alembic" else "*.sql")):
             relative = path.relative_to(ROOT).as_posix()

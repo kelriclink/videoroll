@@ -398,7 +398,7 @@ if(VR_WITH_BACKEND_LIBRARIES)
     set_property(SOURCE src/services/dubbing_progress_projection.c src/services/render_event_cache.c APPEND PROPERTY COMPILE_OPTIONS
         $<$<C_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
     set_source_files_properties(src/services/subtitle_agent_skills.c PROPERTIES
-        COMPILE_DEFINITIONS "VR_BUILTIN_SKILLS_SOURCE_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/../../rust/resources/agent-skills\"")
+        COMPILE_DEFINITIONS "VR_BUILTIN_SKILLS_SOURCE_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/../../skills/agent-skills\"")
     target_sources(vr_services PRIVATE src/services/agent_tools.c
         src/services/agent_tools_retrieval.c src/services/agent_provider_cache.c
         src/services/agent_tools_page.c src/services/egress_resolver_stage.c
@@ -1677,9 +1677,9 @@ set_tests_properties(contract_audit_report PROPERTIES PASS_REGULAR_EXPRESSION "\
 if(VR_WITH_BACKEND_LIBRARIES)
     # Match sqlx::migrate!: include each raw migration checksum at build
     # time. Track edits as well as additions/removals; no runtime source tree.
-    file(GLOB migration_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../rust/migrations/*.sql")
+    file(GLOB migration_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../migrations/sql/*.sql")
     if(NOT migration_files)
-        message(FATAL_ERROR "Missing Rust SQL migration sources for standalone preflight")
+        message(FATAL_ERROR "Missing SQL migration sources for standalone preflight")
     endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${migration_files})
     set(migration_rows "")

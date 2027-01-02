@@ -42,24 +42,6 @@ class DeploymentPaths(unittest.TestCase):
         self.assertEqual(program, '/custom/api')
         self.assertEqual(child['VIDEOROLL_V2_SAU_BIND'], env['VIDEOROLL_V2_SAU_BIND'])
 
-    def test_release_root_and_role_bind(self):
-        with tempfile.TemporaryDirectory(prefix='vr configured release ') as tmp:
-            binary = Path(tmp) / 'bin/videoroll-v2'
-            binary.parent.mkdir()
-            binary.write_text('#!/bin/sh\nprintf "%s|%s\\n" "$VIDEOROLL_V2_BIND" "$*"\n')
-            binary.chmod(0o700)
-            env = dict(os.environ, VIDEOROLL_RELEASE_ROOT=tmp, VIDEOROLL_V2_API_BIND='127.0.0.1:29080',
-                       VIDEOROLL_ALLOW_LEGACY_RUST='1')
-            result = subprocess.check_output(['bash', str(ROOT / 'deploy/rust-native/run-role.sh'), 'api'],
-                                             env=env, text=True)
-            self.assertEqual(result.strip(), '127.0.0.1:29080|api')
-
-    def test_gpu_sampler_destination_only(self):
-        with mock.patch.dict(os.environ, {'GPU_MEMORY_SAMPLE_DIR': '/custom samples'}):
-            values = runpy.run_path(str(ROOT / 'deploy/rust-native/gpu-memory-sampler.py'),
-                                   run_name='sampler_test')
-        self.assertEqual(values['ROOT'], Path('/custom samples'))
-
 
 if __name__ == '__main__':
     unittest.main()

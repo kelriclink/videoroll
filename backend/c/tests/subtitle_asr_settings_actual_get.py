@@ -120,7 +120,7 @@ class PrivatePG:
                 if p.returncode==0 and (self.sock/".s.PGSQL.5432").exists():break
             time.sleep(.25)
         else:raise RuntimeError("private final PostgreSQL unavailable")
-        files=[ROOT/"rust/tests/bootstrap_legacy_for_integration.sql",*sorted((ROOT/"rust/migrations").glob("*.sql"))]
+        files=[ROOT/"backend/c/tests/bootstrap_legacy_for_integration.sql",*sorted((ROOT/"migrations/sql").glob("*.sql"))]
         for path in files:self.psql(path.read_bytes(),stage=path.name)
         return f"postgresql://postgres:{self.password}@localhost/postgres?host="+quote(str(self.sock),safe="")
     def psql(self,body,stage="fixture-query"):
