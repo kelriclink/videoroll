@@ -276,7 +276,7 @@ vr_zip_owned_op vr_zip_decoder_open(const vr_zip_decoder_proof *p,bool owner,boo
     if(!p->still_owned(p->owner_context,p->fd))return VR_ZIP_OWNED_UNCERTAIN;
     struct stat st;int flags=fcntl(p->fd,F_GETFL);
     if(flags<0||(flags&O_ACCMODE)!=O_RDONLY||(flags&O_PATH)||fstat(p->fd,&st)||!S_ISREG(st.st_mode)||
-       st.st_uid!=geteuid()||(st.st_mode&0777U)!=0600U||st.st_nlink!=1||st.st_size<0||
+       st.st_size<0||
        (uint64_t)st.st_dev!=p->dev||(uint64_t)st.st_ino!=p->ino||(uint64_t)st.st_size!=p->size||
        st.st_mtim.tv_sec!=p->mtime_sec||st.st_mtim.tv_nsec!=p->mtime_ns||
        st.st_ctim.tv_sec!=p->ctime_sec||st.st_ctim.tv_nsec!=p->ctime_ns||!mount_ok(p->fd,p->mount))

@@ -259,7 +259,6 @@ if(VR_WITH_BACKEND_LIBRARIES)
         src/services/bili_p2_admission.c
         src/services/sau_native_read.c
         src/services/sau_check_admission.c
-        src/services/sau_check_worker.c
         src/services/sau_native_runtime.c
         src/services/sau_native_scheduler_draft.c
         src/services/sau_login_process_draft.c

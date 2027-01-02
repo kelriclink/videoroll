@@ -20,7 +20,7 @@
 #include "videoroll/publish_timeout.h"
 #include "videoroll/render_recovery.h"
 #include "videoroll/social_publish_reconcile.h"
-#include "videoroll/sau_check_worker.h"
+int vr_sau_native_worker_main(bool resident);
 #include "videoroll/social_accounts.h"
 #include "app/social_handoff.h"
 #include "videoroll/storage_integrity.h"
@@ -194,9 +194,9 @@ static int config_check(void) {
         (void)fprintf(stderr, "configuration error: %s\n", error.message);
         return 2;
     }
-    if(config.http_socket_path)
+    if(config.desktop_auth_socket)
         (void)printf("configuration valid: exclusive filesystem socket=%s workers=%u secure_cookies=%s\n",
-                     config.http_socket_path,(unsigned int)config.worker_count,
+                     config.desktop_auth_socket,(unsigned int)config.worker_count,
                      config.secure_cookies ? "true" : "false");
     else
         (void)printf("configuration valid: bind=%s:%u workers=%u secure_cookies=%s\n",
@@ -1429,9 +1429,6 @@ int main(int argc, char **argv) {
 #ifdef VR_HAVE_BACKEND_LIBRARIES
     if (argc == 2 && (!strcmp(argv[1], "sau-native-worker") || !strcmp(argv[1], "sau-native-tick"))) {
         return vr_sau_native_worker_main(!strcmp(argv[1], "sau-native-worker"));
-    }
-    if (argc == 2 && (!strcmp(argv[1], "sau-check-worker") || !strcmp(argv[1], "sau-check-tick"))) {
-        return vr_sau_check_worker_main(!strcmp(argv[1], "sau-check-worker"));
     }
 #endif
     if (argc == 2 && (!strcmp(argv[1], "source-tick") || !strcmp(argv[1], "youtube-subscription-worker"))) {

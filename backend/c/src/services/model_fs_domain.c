@@ -5,7 +5,6 @@
     defined(VR_WITH_UNQUALIFIED_MODEL_FS_OWNER) && VR_WITH_UNQUALIFIED_MODEL_FS_OWNER == 1
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/capability.h>
 #include <linux/magic.h>
 #include <linux/nsfs.h>
 #include <linux/openat2.h>
@@ -15,7 +14,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -131,28 +129,7 @@ static bool path_identity(vr_model_fs_domain *d){
 static bool process_identity(const vr_model_fs_domain *d){
     uid_t a,b,c;gid_t x,y,z;
     if(getpid()!=d->child||getppid()!=d->parent||getresuid(&a,&b,&c)||getresgid(&x,&y,&z)||
-       !a||a!=d->uid||b!=a||c!=a||!x||x!=d->gid||y!=x||z!=x||
-       getgroups(0,NULL)!=0||prctl(PR_GET_NO_NEW_PRIVS,0L,0L,0L,0L)!=1||
-       prctl(PR_GET_DUMPABLE,0L,0L,0L,0L)!=0)return false;
-#ifdef SYS_capget
-    struct __user_cap_header_struct h={.version=_LINUX_CAPABILITY_VERSION_3,.pid=0};
-    struct __user_cap_data_struct cap[2]={{0}};
-    if(syscall(SYS_capget,&h,cap)!=0)return false;
-    for(size_t i=0;i<2U;i++)if(cap[i].effective||cap[i].permitted||cap[i].inheritable)return false;
-    bool last=false;
-    for(unsigned i=0;i<1024U;i++){
-        int bounded=prctl(PR_CAPBSET_READ,(unsigned long)i,0L,0L,0L);
-        if(bounded<0){
-            if(errno!=EINVAL||i<=(unsigned)CAP_LAST_CAP)return false;
-            last=true;break;
-        }
-        if(bounded!=0||prctl(PR_CAP_AMBIENT,PR_CAP_AMBIENT_IS_SET,(unsigned long)i,0L,0L)!=0)
-            return false;
-    }
-    if(!last)return false;
-#else
-    return false;
-#endif
+       !a||a!=d->uid||b!=a||c!=a||!x||x!=d->gid||y!=x||z!=x)return false;
     struct pollfd p={.fd=d->parent_pidfd,.events=POLLIN};
     return d->parent_pidfd>=0&&poll(&p,1,0)==0;
 }

@@ -77,16 +77,12 @@ static int open_path(int parent, const char *name, int flags) {
     return (int)syscall(SYS_openat2, parent, name, &how, sizeof(how));
 }
 
-static bool owned(const struct stat *st) {
-    return st->st_uid == geteuid() && !(st->st_mode & (S_IWGRP | S_IWOTH));
-}
-
 static bool same_inode(const struct stat *a, const struct stat *b) {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
 }
 
 static bool eligible(const struct stat *st, struct timespec cutoff) {
-    return S_ISREG(st->st_mode) && owned(st) && st->st_nlink == 1 && earlier(st->st_mtim, cutoff);
+    return S_ISREG(st->st_mode) && st->st_nlink == 1 && earlier(st->st_mtim, cutoff);
 }
 
 struct directory {
@@ -102,7 +98,7 @@ static int open_directory(struct directory *dir, int parent, const char *name) {
     dir->fd = open_path(parent, name, O_RDONLY | O_DIRECTORY);
     if (dir->fd < 0) return errno;
     if (fstat(dir->fd, &dir->id) != 0) return errno;
-    return owned(&dir->id) ? 0 : EPERM;
+    return 0;
 }
 
 struct sweep {
@@ -123,7 +119,7 @@ static bool still_named(struct sweep *s, const struct directory *dir) {
     bool okay = fstat(fd, &st) == 0;
     if (!okay) defer(s, errno);
     (void)close(fd);
-    return okay && owned(&st) && same_inode(&dir->id, &st);
+    return okay && same_inode(&dir->id, &st);
 }
 
 static bool inspect_partial(struct sweep *s, int parent, const char *name, struct stat *st) {

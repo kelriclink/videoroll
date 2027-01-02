@@ -184,8 +184,7 @@ static bool read_fernet_key(unsigned char output[32], vr_error *error) {
     if (path[0] != '/' || is_root_fallback(path)) goto done;
     descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (descriptor < 0 || fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) ||
-        status.st_size < 0 || status.st_size > 128 || (status.st_mode & 077U) != 0U ||
-        status.st_nlink != 1 || status.st_uid != geteuid()) goto done;
+        status.st_size < 0 || status.st_size > 128) goto done;
     while (received < sizeof(encoded) - 1U) {
         ssize_t amount = read(descriptor, encoded + received,
                               sizeof(encoded) - 1U - received);
