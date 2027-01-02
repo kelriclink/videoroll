@@ -1,0 +1,19 @@
+[Unit]
+Description=VideoRoll C SAU native worker
+Wants=network-online.target
+After=network-online.target docker.service videoroll-c-social-publisher.service
+
+[Service]
+Type=exec
+User=videoroll
+Group=videoroll
+WorkingDirectory=/opt/videoroll
+EnvironmentFile=/opt/videoroll/config/rust.env
+ExecStart=/opt/videoroll/bin/videoroll-c sau-native-worker
+Restart=on-failure
+RestartSec=5
+UMask=0027
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
